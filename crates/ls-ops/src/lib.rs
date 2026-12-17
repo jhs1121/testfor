@@ -598,14 +598,14 @@ fn analyze_pcap_file(path:String,include_manual:bool)->Result<serde_json::Value>
             let cached=db.load_module_results(&existing)?;
             let cache_version=db.get_setting(&format!("cache_version:{existing}"))?.and_then(|v|v.as_str().map(|x|x.to_string())).unwrap_or_default();
             if cache_version=="2"&&cached.as_array().map(|x|!x.is_empty()).unwrap_or(false){
-                return Ok(json!({"session_id":existing,"db_path":db_path,"packets":capture.packets.len(),"cached":true,"overview":db.packet_overview(&existing)?,"streams":db.list_streams(&existing)?,"modules":cached,"capture_metadata":db.get_setting(&format!("capture_meta:{existing}"))?.unwrap_or(json!({}))}))
+                return Ok(json!({"session_id":existing,"db_path":db_path,"packets":capture.packets.len(),"cached":true,"overview":db.packet_overview(&existing)?,"streams":db.list_streams(&existing)?,"modules":cached,"artifacts":db.query_artifacts(&existing,None).unwrap_or(json!({"artifacts":[]}))["artifacts"].clone(),"capture_metadata":db.get_setting(&format!("capture_meta:{existing}"))?.unwrap_or(json!({}))}))
             }
         }
     }
     let session_id=uuid::Uuid::new_v4().to_string();
     db.create_session(&session_id,&path,SourceType::Pcap)?;db.insert_capture(&session_id,&capture.packets)?;db.set_setting(&format!("cache_version:{session_id}"),json!("2"))?;if !capture.metadata.is_null(){db.set_setting(&format!("capture_meta:{session_id}"),capture.metadata.clone())?;}
     let results=ls_analyzers::run_analyzers_with_options(&db,&session_id,include_manual)?;
-    Ok(json!({"session_id":session_id,"db_path":db_path,"packets":capture.packets.len(),"cached":false,"overview":db.packet_overview(&session_id)?,"streams":db.list_streams(&session_id)?,"modules":results.iter().map(|r|json!({"module_id":r.module_id,"summary":r.summary,"data":r.data})).collect::<Vec<_>>(),"capture_metadata":capture.metadata}))
+    Ok(json!({"session_id":session_id,"db_path":db_path,"packets":capture.packets.len(),"cached":false,"overview":db.packet_overview(&session_id)?,"streams":db.list_streams(&session_id)?,"artifacts":db.query_artifacts(&session_id,None).unwrap_or(json!({"artifacts":[]}))["artifacts"].clone(),"modules":results.iter().map(|r|json!({"module_id":r.module_id,"summary":r.summary,"data":r.data})).collect::<Vec<_>>(),"capture_metadata":capture.metadata}))
 }
 
 fn list_packet_comments_op(args:&serde_json::Value,archived_only:bool)->Result<serde_json::Value>{
