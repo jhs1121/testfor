@@ -55,6 +55,19 @@ async fn real_main() -> ls_core::Result<()> {
         println!("{}",serde_json::to_string_pretty(&json!({"session_id":session_id,"db_path":db_path,"entries":entries,"modules":results.iter().map(|r|json!({"module_id":r.module_id,"summary":r.summary,"data":r.data})).collect::<Vec<_>>()})).unwrap());
         return Ok(());
     }
+    if command == "--evtx" {
+        let path = args.next().ok_or_else(|| ls_core::CoreError::InvalidInput("missing evtx path".into()))?;
+        let input = std::path::PathBuf::from(&path);
+        let mut db_name = input.as_os_str().to_os_string(); db_name.push(".db");
+        let db_path = std::path::PathBuf::from(db_name);
+        let db = ls_db::SessionDb::open(&db_path)?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        db.create_session(&session_id,&path,SourceType::Log)?;
+        let records = ls_logs::import_evtx_file(&db,&session_id,&input)?;
+        let results = ls_logs::analyze_evtx(&db,&session_id)?;
+        println!("{}",serde_json::to_string_pretty(&json!({"session_id":session_id,"db_path":db_path,"records":records,"modules":results.iter().map(|r|json!({"module_id":r.module_id,"summary":r.summary,"data":r.data})).collect::<Vec<_>>()})).unwrap());
+        return Ok(());
+    }
     if command == "--export-json" || command == "--export-html" {
         let db_path = std::path::PathBuf::from(args.next().ok_or_else(|| ls_core::CoreError::InvalidInput("missing db path".into()))?);
         let session_id = args.next().ok_or_else(|| ls_core::CoreError::InvalidInput("missing session id".into()))?;
