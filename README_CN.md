@@ -154,6 +154,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
 9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
 10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；游戏/医疗/部分无线协议多数仍是识别级。
+11. 已验证 linktype：Ethernet(1)、raw IP(101)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、usbmon(189/220)、USBPcap(249)。ICMP 隐写支持 echo 字节流重组+hex 嵌套解码（真实样本自动恢复 flag{5217a99f...} 与 zip 内 flag{053395a7...}）。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 
 ## 安全边界

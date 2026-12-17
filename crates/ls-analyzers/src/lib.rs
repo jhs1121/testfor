@@ -240,16 +240,19 @@ struct IcmpAnalyzer;
 impl PcapAnalyzer for IcmpAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"icmp", name:"ICMP", group:AnalyzerGroup::Network, description:"ICMP 包统计、隧道/隐写 payload 线索和可打印数据重组", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
-        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload,summary_json FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<u8>>::new();
         for row in rows {
-            let (packet_no,src,dst,len,payload) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
-            let icmp_type=payload.first().copied().unwrap_or(0);let code=payload.get(1).copied().unwrap_or(0);
-            let data=if payload.len()>8{&payload[8..]}else{&[]};
+            let (packet_no,src,dst,len,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            let icmp_type=sum["icmp_type"].as_u64().unwrap_or(0) as u8;let code=sum["icmp_code"].as_u64().unwrap_or(0) as u8;let data:&[u8]=&payload;
             let printable=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count() as f64/data.len() as f64};
-            if printable>0.65&&!data.is_empty(){
+            if printable>0.65&&!data.is_empty()&&icmp_type!=8{
                 if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+            if icmp_type==8&&!data.is_empty(){
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+            }
             }
             packets.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"icmp_type":icmp_type,"code":code,"payload_len":len,"data_len":data.len(),"printable_ratio":printable,"preview":lossy_preview(data,96)}));
         }

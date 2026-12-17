@@ -203,6 +203,10 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
     } else if linktype == 113 {
         if cur.len() < 16 { return Err(CoreError::Parse("short linux cooked frame".into())); }
         cur = &cur[16..];
+    } else if linktype == 0 || linktype == 108 {
+        // BSD loopback/null: 4-byte address family header (host endianness, usually LE)
+        if cur.len() < 4 { return Err(CoreError::Parse("short null frame".into())); }
+        cur = &cur[4..];
     } else if linktype != 101 {
         return Ok(PacketRecord { protocol: format!("linktype_{linktype}"), payload: cur.to_vec(), ..Default::default() });
     }
