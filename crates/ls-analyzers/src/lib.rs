@@ -568,7 +568,7 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
             let _=pno;let _=payload;
         }
         fn printable_ratio(b:&[u8])->f64{if b.is_empty(){return 0.0}b.iter().filter(|x|**x>=32&&**x<=126).count() as f64/b.len() as f64}
-        fn try_decode(map:&BTreeMap<String,Vec<u8>>,channel:&str,out:&mut Vec<serde_json::Value>){
+        fn try_decode(map:&BTreeMap<String,Vec<u8>>,channel:&str,out:&mut Vec<serde_json::Value>,db:&SessionDb,session_id:&str){
             for (key,vals) in map{
                 if vals.len()<12{continue}
                 let uniq:std::collections::BTreeSet<u8>=vals.iter().copied().collect();
@@ -580,20 +580,31 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
                 // skip natural incrementing counters (ip_id/seq increment by small constant deltas)
                 let incr=vals.windows(2).filter(|w|{let d=(w[1] as i32)-(w[0] as i32);(1..=4).contains(&d)}).count();
                 if incr*5>vals.len().saturating_sub(1)*4{continue}
+                // file carving: binary channels carrying images/zips are common (multi-field byte assembly)
+                let mut carved=None;
+                if let Some((offset,ext,mime))=detect_file_magic(vals){
+                    let blob=&vals[offset..];
+                    if blob.len()>=16{
+                        let name=format!("covert_{}_{}.{}",channel,key.replace(['>','.',':'],"_"),ext);
+                        if let Ok(_a)=db.store_file_artifact(session_id,"covert_file",&name,Some(mime),blob,serde_json::json!({"flow":key,"channel":channel})){
+                            carved=Some(name);
+                        }
+                    }
+                }
                 let pr=printable_ratio(vals);
-                if pr>0.7{
+                if pr>0.7||carved.is_some(){
                     let text:String=vals.iter().map(|b|if *b>=32&&*b<=126{*b as char}else{'.'}).collect();
-                    out.push(json!({"flow":key,"channel":channel,"packets":vals.len(),"printable_ratio":pr,"text":text.chars().take(500).collect::<String>()}));
+                    out.push(json!({"flow":key,"channel":channel,"packets":vals.len(),"printable_ratio":pr,"text":text.chars().take(500).collect::<String>(),"carved_file":carved}));
                 }
             }
         }
         let mut channels=Vec::new();
-        try_decode(&ipids,"ip_id_low_byte",&mut channels);
-        try_decode(&ttls,"ip_ttl",&mut channels);
-        try_decode(&seqs,"tcp_seq_low_byte",&mut channels);
-        try_decode(&cksums,"icmp_checksum_low_byte",&mut channels);
-        try_decode(&icmpids,"icmp_id_low_byte",&mut channels);
-        try_decode(&icmpseqs,"icmp_seq_low_byte",&mut channels);
+        try_decode(&ipids,"ip_id_low_byte",&mut channels,db,session_id);
+        try_decode(&ttls,"ip_ttl",&mut channels,db,session_id);
+        try_decode(&seqs,"tcp_seq_low_byte",&mut channels,db,session_id);
+        try_decode(&cksums,"icmp_checksum_low_byte",&mut channels,db,session_id);
+        try_decode(&icmpids,"icmp_id_low_byte",&mut channels,db,session_id);
+        try_decode(&icmpseqs,"icmp_seq_low_byte",&mut channels,db,session_id);
         // timing channel: icmp flows with two distinct inter-arrival clusters -> bits
         let mut timing=Vec::new();
         for (key,tss) in &times{
