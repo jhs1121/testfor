@@ -57,9 +57,15 @@ fn save_artifact_op(args:&serde_json::Value)->Result<serde_json::Value>{
 
 fn follow_stream_segments_op(args:&serde_json::Value)->Result<serde_json::Value>{
     let db=open_db(args)?;let sid=arg_str(args,&["session_id","session"])?;let stream_id=arg_u64(args,&["stream_id","stream"])? as i64;
-    let chunks=db.stream_payloads(&sid,stream_id)?;
     use base64::Engine;
-    let segs=chunks.iter().map(|(d,p)|json!({"direction":d,"len":p.len(),"bytes_b64":base64::engine::general_purpose::STANDARD.encode(p)})).collect::<Vec<_>>();
+    // time-interleaved: order by first_packet so conversation reads in real order
+    let mut stmt=db.conn.prepare("SELECT direction,seq,first_packet,payload FROM stream_chunks WHERE session_id=?1 AND stream_id=?2 ORDER BY first_packet,seq").map_err(|e|CoreError::Database(e.to_string()))?;
+    let rows=stmt.query_map(rusqlite::params![sid,stream_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|CoreError::Database(e.to_string()))?;
+    let mut segs=Vec::new();
+    for row in rows{
+        let (d,seq,fp,p)=row.map_err(|e|CoreError::Database(e.to_string()))?;
+        segs.push(json!({"direction":d,"seq":seq,"first_packet":fp,"len":p.len(),"bytes_b64":base64::engine::general_purpose::STANDARD.encode(&p)}));
+    }
     Ok(json!({"stream_id":stream_id,"segments":segs,"count":segs.len()}))
 }
 
