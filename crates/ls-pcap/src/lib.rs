@@ -230,9 +230,29 @@ fn parse_ipv4(cur: &[u8]) -> Result<PacketRecord> {
     let dst = ipv4_addr(&cur[16..20]);
     let ip_id=u16::from_be_bytes([cur[4],cur[5]]);
     let ttl=cur[8];
+    let frag_raw=if cur.len()>=8{u16::from_be_bytes([cur[6],cur[7]])}else{0};
+    let frag_offset=(frag_raw&0x1fff)*8;
+    // non-first fragments have no transport header: keep raw ip payload for defrag reassembly
+    if frag_offset>0{
+        let mut rec=PacketRecord::default();
+        rec.protocol="ip_fragment".to_string();
+        rec.src=Some(src.clone());rec.dst=Some(dst.clone());
+        rec.payload=cur[ihl..].to_vec();
+        rec.summary["ip_proto"]=json!(proto);
+        rec.summary["ip_id"]=json!(ip_id);
+        rec.summary["ttl"]=json!(ttl);
+        rec.summary["ip_frag_offset"]=json!(frag_offset);
+        rec.summary["ip_frag_mf"]=json!(frag_raw&0x2000!=0);
+        return Ok(rec)
+    }
     let mut rec=parse_transport(&cur[ihl..], proto, src, dst)?;
     rec.summary["ip_id"]=json!(ip_id);
     rec.summary["ttl"]=json!(ttl);
+    if cur.len()>=8{
+        let frag=u16::from_be_bytes([cur[6],cur[7]]);
+        rec.summary["ip_frag_offset"]=json!((frag&0x1fff)*8);
+        rec.summary["ip_frag_mf"]=json!(frag&0x2000!=0);
+    }
     Ok(rec)
 }
 

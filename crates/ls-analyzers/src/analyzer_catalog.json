@@ -279,7 +279,7 @@
   "default_enabled": true,
   "heavy": false
  },
- {"id":"tftp_files","name":"TFTP 文件重组","group":"Files","description":"TFTP RRQ/WRQ 传输按块号重组文件导出","default_enabled":true,"heavy":false},{"id":"gtp","name":"GTP/5G 隧道","group":"Network","description":"GTP-U 隧道解包内层流量透视与文件提取","default_enabled":true,"heavy":false},{"id":"rtp","name":"RTP/VoIP","group":"Media","description":"RTP 音视频流识别、G.711 u-law/A-law 解码导出 WAV","default_enabled":true,"heavy":false},{
+ {"id":"tftp_files","name":"TFTP 文件重组","group":"Files","description":"TFTP RRQ/WRQ 传输按块号重组文件导出","default_enabled":true,"heavy":false},{"id":"ip_defrag","name":"IP 分片重组","group":"Network","description":"IPv4 分片按 ip_id 重组扫描 flag 与文件 carving","default_enabled":true,"heavy":false},{"id":"gtp","name":"GTP/5G 隧道","group":"Network","description":"GTP-U 隧道解包内层流量透视与文件提取","default_enabled":true,"heavy":false},{"id":"rtp","name":"RTP/VoIP","group":"Media","description":"RTP 音视频流识别、G.711 u-law/A-law 解码导出 WAV","default_enabled":true,"heavy":false},{
   "id": "sip",
   "name": "SIP",
   "group": "webapp",

@@ -23,7 +23,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "ip_defrag", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -40,6 +40,7 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(IcmpAnalyzer),
         Box::new(RtpAnalyzer),
         Box::new(TftpAnalyzer),
+        Box::new(IpDefragAnalyzer),
         Box::new(FtpAnalyzer),
         Box::new(FileCarvingAnalyzer),
         Box::new(FlagsAnalyzer),
@@ -536,6 +537,71 @@ impl PcapAnalyzer for IcmpAnalyzer {
     }
 }
 
+
+
+struct IpDefragAnalyzer;
+impl PcapAnalyzer for IpDefragAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"ip_defrag", name:"IP 分片重组", group:AnalyzerGroup::Network, description:"IPv4 分片按 ip_id 重组,内容扫描 flag/文件 carving", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        // first fragments: protocol udp/tcp/icmp with mf flag set; later fragments: protocol ip_fragment
+        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,protocol,payload,summary_json FROM packets WHERE session_id=?1 AND (protocol='ip_fragment' OR summary_json LIKE '%ip_frag_mf\":true%') ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        use std::collections::BTreeMap;
+        struct Frag{offset:usize,data:Vec<u8>,first:bool,hlen:usize}
+        let mut groups=BTreeMap::<String,Vec<Frag>>::new();
+        for row in rows{
+            let (_pno,src,dst,sport,dport,proto,payload,sumtxt)=row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            let ip_id=sum["ip_id"].as_u64().unwrap_or(0);
+            let offset=sum["ip_frag_offset"].as_u64().unwrap_or(0) as usize;
+            let mf=sum["ip_frag_mf"].as_bool().unwrap_or(false);
+            let first=offset==0;
+            if first&&!mf{continue}
+            let iproto=if proto=="ip_fragment"{sum["ip_proto"].as_u64().unwrap_or(0) as u8}else{match proto.as_str(){"tcp"=>6,"udp"=>17,"icmp"=>1,_=>0}};
+            let hlen=match iproto{17|1=>8,6=>20,_=>8};
+            let key=format!("{}>{}:id{}",src.clone().unwrap_or_default(),dst.clone().unwrap_or_default(),ip_id);
+            let _=(sport,dport);
+            groups.entry(key).or_default().push(Frag{offset,data:payload,first,hlen});
+        }
+        let flag_re=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+        let mut out=Vec::new();let mut saved=0usize;
+        for (key,frags) in &groups{
+            if frags.len()<2{continue}
+            // payload-space sparse buffer: first fragment payload starts at hlen in datagram space
+            let mut buf=BTreeMap::<usize,u8>::new();
+            let mut minstart=None;
+            for f in frags{
+                if f.first{
+                    minstart=Some(f.hlen);
+                    for (i,b) in f.data.iter().enumerate(){buf.insert(f.hlen+i,*b);}
+                }else{
+                    let start=f.offset;
+                    for (i,b) in f.data.iter().enumerate(){buf.insert(start+i,*b);}
+                }
+            }
+            let hlen=minstart.unwrap_or(8);
+            // contiguous transport-payload reconstruction starting at hlen
+            let mut data=Vec::new();
+            let mut pos=hlen;
+            while let Some(b)=buf.get(&pos){data.push(*b);pos+=1}
+            if data.len()<8{continue}
+            let flags_found:Vec<String>=flag_re.find_iter(&data).take(3).map(|m|String::from_utf8_lossy(m.as_bytes()).to_string()).collect();
+            let pr=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/data.len() as f64};
+            let mut carved=None;
+            if let Some((offset,ext,mime))=detect_file_magic(&data){
+                let blob=&data[offset..];
+                if blob.len()>=16{
+                    let name=format!("defrag_{}.{}",key.replace(['>','.',':'],"_"),ext);
+                    if let Ok(_a)=db.store_file_artifact(session_id,"defrag_file",&name,Some(mime),blob,serde_json::json!({"group":key})){
+                        saved+=1;carved=Some(name);
+                    }
+                }
+            }
+            out.push(json!({"group":key,"fragments":frags.len(),"reassembled_bytes":data.len(),"printable_ratio":pr,"preview":lossy_preview(&data,300),"flags":flags_found,"carved_file":carved}));
+        }
+        Ok(result("ip_defrag", json!({"groups":out.len(),"files_saved":saved}), json!({"groups":out,"files_saved":saved})))
+    }
+}
 
 struct CovertChannelAnalyzer;
 impl PcapAnalyzer for CovertChannelAnalyzer {
