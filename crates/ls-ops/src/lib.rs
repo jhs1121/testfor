@@ -555,7 +555,36 @@ fn crack_zip_op(args:&serde_json::Value)->Result<serde_json::Value>{
     }
     if let Some(arr)=args["passwords"].as_array(){passwords.extend(arr.iter().filter_map(|v|v.as_str().map(|s|s.to_string())))}
     if let Ok(p)=arg_str(args,&["password","pass"]){passwords.push(p)}
+    // auto-harvest password candidates from the capture itself when db/session provided
+    if let (Ok(db),Ok(sid))=(open_db(args),arg_str(args,&["session_id","session"])){
+        if let Ok(payloads)=db.payloads(&sid){
+            let text=payloads.iter().map(|p|String::from_utf8_lossy(p).to_string()).collect::<Vec<_>>().join("
+");
+            // user/pass-style key-values
+            if let Ok(re)=regex::Regex::new(r#"(?i)(?:pass(?:word)?|pwd|token|secret)[\s:="']{1,12}([^\s&
+]{2,160})"#){
+                for cap in re.captures_iter(&text){if let Some(v)=cap.get(1){passwords.push(v.as_str().to_string())}}
+            }
+            // ftp PASS / smtp auth lines
+            if let Ok(re2)=regex::Regex::new(r"(?im)^PASS[ 	]+([^
+]{1,80})"){
+                for cap in re2.captures_iter(&text){if let Some(v)=cap.get(1){passwords.push(v.as_str().trim().to_string())}}
+            }
+        }
+        // artifact filenames without extension (common ctf password hints)
+        if let Ok(mut stmt)=db.conn.prepare("SELECT DISTINCT name FROM artifacts WHERE session_id=?1"){
+            if let Ok(mapped)=stmt.query_map(rusqlite::params![sid.clone()],|r|r.get::<_,String>(0)){
+                for n in mapped.flatten(){
+                    if let Some(stem)=n.rsplit('.').nth(1){if stem.len()>=3&&stem.len()<=40{passwords.push(stem.to_string())}}
+                    passwords.push(n.clone());
+                }
+            }
+        }
+    }
+    passwords.sort();passwords.dedup();
     if passwords.is_empty(){passwords=["123456","password","12345678","admin","flag","ctf","qwerty","letmein","123456789","111111"].iter().map(|s|s.to_string()).collect()}
+    // always append weak defaults as fallback after candidates
+    for d in ["123456","password","12345678","flag","ctf","admin"]{if !passwords.contains(&d.to_string()){passwords.push(d.to_string())}}
     ls_extract::crack_zip(&data,&passwords)
 }
 

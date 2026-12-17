@@ -22,7 +22,7 @@ target\release\lovelyspark-clone-app.exe
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
-| 加密压缩包 | `crack_zip` op：ZipCrypto+WinZipAES 字典爆破（字典用大文件避免命令行过长） |
+| 加密压缩包 | `crack_zip` op：传 db+session_id 自动收割本抓包密码候选（FTP PASS/HTTP表单/文件名），ZipCrypto+WinZipAES |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确） |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
