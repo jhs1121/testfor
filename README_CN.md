@@ -25,6 +25,15 @@
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
+## 前端功能（round 11）
+
+- 概览页：协议分布条形图 + flag 自动汇总
+- 模块页：折叠式模块结果浏览；Streams 页点击行 follow stream
+- Packets 页：Wireshark 风格显示过滤表达式（`icmp.type == 8`、`tcp.port == 80`、`ip.addr contains` 等），点击行查看 hex dump
+- Flags 页自动汇总；Artifacts 页列表 + 点击查看内容（文本/hex 自动识别）
+- 报告导出：HTML（writeup 级，flags 高亮）/ JSON / Markdown / IOC CSV
+- Operation 下拉 + JSON 参数执行器（161 个 operations）
+
 ## 构建
 
 Windows 下需要先进入 MSVC 环境：
