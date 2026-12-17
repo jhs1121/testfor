@@ -21,13 +21,15 @@ impl PcapAnalyzer for PortTextAnalyzer {
                 let pa=s["port_a"].as_i64().unwrap_or(-1) as i32;
                 let pb=s["port_b"].as_i64().unwrap_or(-1) as i32;
                 let port_match=self.ports.iter().any(|p|pa==*p as i32||pb==*p as i32);
-                if !self.ports.is_empty()&&!port_match{continue}
                 let sid=s["stream_id"].as_i64().unwrap_or(0);
                 let chunks=db.stream_payloads(session_id,sid)?;
                 let mut data=Vec::new();
                 for (_,p) in chunks.iter() { data.extend_from_slice(p); if data.len()>65536{break} }
                 let text=lossy_preview(&data,65536);
-                if port_match || self.keywords.iter().any(|k|!k.is_empty()&&text.to_ascii_lowercase().contains(&k.to_ascii_lowercase())) {
+                let kw_match=self.keywords.iter().any(|k|!k.is_empty()&&text.to_ascii_lowercase().contains(&k.to_ascii_lowercase()));
+                // keyword match can rescue nonstandard-port deployments; skip only when neither hits
+                if !port_match&&!kw_match{continue}
+                if port_match || kw_match {
                     let lines:Vec<String>=text.lines().take(120).map(|x|x.chars().take(500).collect()).collect();
                     sessions.push(json!({"stream_id":sid,"endpoint_a":s["endpoint_a"],"port_a":s["port_a"],"endpoint_b":s["endpoint_b"],"port_b":s["port_b"],"lines":lines,"preview":lossy_preview(&data,1024)}));
                 }

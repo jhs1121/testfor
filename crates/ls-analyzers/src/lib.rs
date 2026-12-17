@@ -156,7 +156,20 @@ impl PcapAnalyzer for HttpAnalyzer {
                     let ctype=ctype_re.captures(tail).map(|x|x[1].trim().to_string());
                     let referer=referer_re.captures(tail).map(|x|x[1].trim().to_string());
                     let body_start=text.as_bytes()[cap.get(0).unwrap().end()..].windows(4).position(|w|w==[13u8,10,13,10]).map(|p|cap.get(0).unwrap().end()+p+4);
-                    let req_body=body_start.map(|bp|lossy_preview(&text.as_bytes()[bp..(bp+2048).min(text.len())],2048));
+                    let gzip_ce=tail.to_ascii_lowercase().contains("content-encoding: gzip")||tail.to_ascii_lowercase().contains("content-encoding:gzip");
+                    let req_body=if gzip_ce{
+                        // locate gzip magic in the RAW stream bytes (lossy text corrupts binary bodies)
+                        let raw_full:&[u8]=&c2s;
+                        let gzpos=raw_full.windows(3).position(|w|w==[0x1f,0x8b,0x08]);
+                        gzpos.and_then(|gp|{
+                            use std::io::Read;
+                            let mut dec=flate2::read::GzDecoder::new(&raw_full[gp..]);
+                            let mut buf=Vec::new();
+                            if dec.read_to_end(&mut buf).is_ok()&&!buf.is_empty(){Some(lossy_preview(&buf,2048))}else{None}
+                        }).or_else(||body_start.map(|bp|lossy_preview(&text.as_bytes()[bp..(bp+2048).min(text.len())],2048)))
+                    }else{
+                        body_start.map(|bp|lossy_preview(&text.as_bytes()[bp..(bp+2048).min(text.len())],2048))
+                    };
                     exchanges.push(json!({"stream_id":sid,"request_index":idx+1,"method":cap[1].to_string(),"uri":cap[2].to_string(),"http_version":cap[3].to_string(),"host":host,"user_agent":ua,"content_type":ctype,"referer":referer,"request_body":req_body,"status":statuses.get(idx).copied().or_else(||statuses.first().copied()),"request_preview":lossy_preview(&c2s,512),"response_preview":lossy_preview(&s2c,512)}));
                 }
             }
