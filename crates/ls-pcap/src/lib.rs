@@ -63,31 +63,37 @@ fn parse_pcapng(data: &[u8]) -> Result<CaptureData> {
     let mut packets = Vec::new();
     let mut keylogs=Vec::<String>::new();
     let mut packet_comments=0u64;
+    let mut be=false;
     while off + 12 <= data.len() {
-        let block_type = u32::from_le_bytes(data[off..off+4].try_into().unwrap());
-        let block_len = u32::from_le_bytes(data[off+4..off+8].try_into().unwrap()) as usize;
+        // block type 0x0a0d0d0a is endianness-neutral (palindrome); other types depend on current endianness
+        let block_type_ne = u32::from_le_bytes(data[off..off+4].try_into().unwrap());
+        if block_type_ne==0x0a0d0d0a{
+            // determine endianness from byte-order magic before interpreting lengths
+            if off+12<=data.len(){
+                let bom=&data[off+8..off+12];
+                be=bom==[0x1a,0x2b,0x3c,0x4d];
+            }
+        }
+        let u32e=|b:&[u8]|->u32{if be{u32::from_be_bytes(b.try_into().unwrap())}else{u32::from_le_bytes(b.try_into().unwrap())}};
+        let u16e=|b:&[u8]|->u16{if be{u16::from_be_bytes(b.try_into().unwrap())}else{u16::from_le_bytes(b.try_into().unwrap())}};
+        let block_type = if block_type_ne==0x0a0d0d0a{0x0a0d0d0a}else{u32e(&data[off..off+4])};
+        let block_len = u32e(&data[off+4..off+8]) as usize;
         if block_len < 12 || off + block_len > data.len() { break; }
         let body = &data[off+8..off+block_len-4];
         match block_type {
             0x0a0d0d0a => {
-                if body.len() >= 4 && body[0..4] == [0x1a,0x2b,0x3c,0x4d] {
-                    return Err(CoreError::Parse("big-endian pcapng not implemented".into()));
-                }
-                if body.len() >= 4 && body[0..4] != [0x4d,0x3c,0x2b,0x1a] {
-                    return Err(CoreError::Parse("invalid pcapng byte-order magic".into()));
-                }
                 linktypes.clear();
             }
             1 => {
-                if body.len() >= 2 { linktypes.push(u16::from_le_bytes(body[0..2].try_into().unwrap()) as u32); }
+                if body.len() >= 2 { linktypes.push(u16e(&body[0..2]) as u32); }
             }
             6 => {
                 if body.len() >= 20 {
-                    let iface = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-                    let ts_high = u32::from_le_bytes(body[4..8].try_into().unwrap()) as i64;
-                    let ts_low = u32::from_le_bytes(body[8..12].try_into().unwrap()) as i64;
-                    let caplen = u32::from_le_bytes(body[12..16].try_into().unwrap());
-                    let origlen = u32::from_le_bytes(body[16..20].try_into().unwrap());
+                    let iface = u32e(&body[0..4]) as usize;
+                    let ts_high = u32e(&body[4..8]) as i64;
+                    let ts_low = u32e(&body[8..12]) as i64;
+                    let caplen = u32e(&body[12..16]);
+                    let origlen = u32e(&body[16..20]);
                     let avail = body.len() - 20;
                     let take = (caplen as usize).min(avail);
                     let frame = &body[20..20+take];
@@ -104,10 +110,10 @@ fn parse_pcapng(data: &[u8]) -> Result<CaptureData> {
                     if body.len()>20+padded+4{
                         let mut q=20+padded;
                         while q+4<=body.len(){
-                            let code=u16::from_le_bytes(body[q..q+2].try_into().unwrap());let len=u16::from_le_bytes(body[q+2..q+4].try_into().unwrap()) as usize;q+=4;
+                            let code=u16e(&body[q..q+2]);let len=u16e(&body[q+2..q+4]) as usize;q+=4;
                             if code==0{break}
                             if q+len>body.len(){break}
-                            if code==1{if let Ok(c)=std::str::from_utf8(&body[q..q+len]){p.summary["pcapng_comment"]=json!(c.trim_end_matches('\0'));packet_comments+=1}}
+                            if code==1{if let Ok(c)=std::str::from_utf8(&body[q..q+len]){p.summary["pcapng_comment"]=json!(c.trim_end_matches(char::from(0)));packet_comments+=1}}
                             q+=(len+3)&!3;
                         }
                     }
@@ -116,19 +122,19 @@ fn parse_pcapng(data: &[u8]) -> Result<CaptureData> {
             }
             10 => {
                 if body.len()>=8{
-                    let secret_type=u32::from_le_bytes(body[0..4].try_into().unwrap());
-                    let secret_len=u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+                    let secret_type=u32e(&body[0..4]);
+                    let secret_len=u32e(&body[4..8]) as usize;
                     let end=(8+secret_len).min(body.len());
                     let raw=&body[8..end];
                     if let Ok(text)=std::str::from_utf8(raw){
-                        if text.contains("CLIENT_RANDOM")||text.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET"){keylogs.push(text.trim_end_matches('\0').to_string())}
+                        if text.contains("CLIENT_RANDOM")||text.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET"){keylogs.push(text.trim_end_matches(char::from(0)).to_string())}
                     }
                     let _=secret_type;
                 }
             }
             3 => {
                 if body.len() >= 4 {
-                    let origlen = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let origlen = u32e(&body[0..4]);
                     let frame = &body[4..];
                     let linktype = linktypes.first().copied().unwrap_or(1);
                     let mut p = parse_frame(frame, linktype).unwrap_or_default();
@@ -145,7 +151,7 @@ fn parse_pcapng(data: &[u8]) -> Result<CaptureData> {
         off += block_len;
     }
     if packets.is_empty() { return Err(CoreError::Parse("no packets decoded".into())); }
-    Ok(CaptureData { linktype: linktypes.first().copied().unwrap_or(1), packets, metadata: json!({"pcapng":{"tls_keylog":keylogs.concat(),"tls_keylog_blocks":keylogs.len(),"packet_comments":packet_comments}}) })
+    Ok(CaptureData { linktype: linktypes.first().copied().unwrap_or(1), packets, metadata: json!({"pcapng":{"tls_keylog":keylogs.concat(),"tls_keylog_blocks":keylogs.len(),"packet_comments":packet_comments,"big_endian":be}}) })
 }
 
 pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
@@ -217,6 +223,7 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
         v => Err(CoreError::Parse(format!("unsupported ip version {v}"))),
     }
 }
+
 
 fn ipv4_addr(b: &[u8]) -> String { format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]) }
 fn mac_addr(b:&[u8])->String{b.iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join(":")}
