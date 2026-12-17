@@ -383,6 +383,10 @@ impl PcapAnalyzer for FlagsAnalyzer {
         for payload in payloads.iter() {
             for m in re.find_iter(payload) {
                 let value = String::from_utf8_lossy(m.as_bytes()).to_string();
+                // filter CSS-selector false positives like `flag{max-width:70px}` / `key{padding:2px}`
+                let inner=&value[value.find('{').map(|i|i+1).unwrap_or(0)..value.len().saturating_sub(1)];
+                let css_like=inner.contains(';')||inner.contains("px")||inner.contains("padding")||inner.contains("width")||inner.contains("margin")||inner.contains("color:")||inner.contains("background");
+                if css_like{continue}
                 if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
             }
         }

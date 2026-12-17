@@ -202,7 +202,12 @@ impl PcapAnalyzer for SqliAnalyzer{
 fn url_decode(s:&str)->String{
     let bytes=s.as_bytes();let mut out=Vec::new();let mut i=0;
     while i<bytes.len(){
-        if bytes[i]==b'%'&&i+2<bytes.len(){if let Ok(v)=u8::from_str_radix(&s[i+1..i+3],16){out.push(v);i+=3;continue}}
+        if bytes[i]==b'%'&&i+2<bytes.len(){
+            let hb=&bytes[i+1..i+3];
+            if hb.iter().all(|b|b.is_ascii_hexdigit()){
+                if let Ok(v)=u8::from_str_radix(std::str::from_utf8(hb).unwrap_or(""),16){out.push(v);i+=3;continue}
+            }
+        }
         if bytes[i]==b'+'{out.push(b' ')}else{out.push(bytes[i])}i+=1;
     }
     String::from_utf8_lossy(&out).to_string()
