@@ -67,6 +67,96 @@ impl PcapAnalyzer for SmtpAnalyzer{
     }
 }
 
+
+fn crlf()->String{String::from_utf8(vec![13u8,10u8]).unwrap()}
+fn crlfdot()->String{String::from_utf8(vec![13u8,10u8,46,13u8,10u8]).unwrap()}
+fn dcrlf()->String{String::from_utf8(vec![13u8,10u8,13u8,10u8]).unwrap()}
+pub struct Pop3Analyzer;
+impl PcapAnalyzer for Pop3Analyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"pop3_mail",name:"POP3 邮件提取",group:AnalyzerGroup::Remote,description:"POP3 RETR 响应完整邮件 MIME 提取落盘",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut sessions=Vec::new();let mut saved=0usize;
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
+            if ![110,995].contains(&(port_a as u16))&&![110,995].contains(&(port_b as u16)){continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_events(session_id,sid)?;
+            let mut server=Vec::new();let mut creds=Vec::new();
+            for (d,p) in chunks.iter(){
+                if *d==1{server.extend_from_slice(p)}
+                // creds from client side
+                let text=String::from_utf8_lossy(p);
+                for line in text.lines(){
+                    let up=line.to_ascii_uppercase();
+                    if up.starts_with("USER ")||up.starts_with("PASS "){creds.push(line.trim().chars().take(120).collect::<String>())}
+                }
+            }
+            let text=String::from_utf8_lossy(&server).to_string();
+            let mut mails=Vec::new();
+            // RETR response extraction
+            let mut search=0usize;
+            let upper=text.to_ascii_uppercase();
+            while let Some(pos)=upper[search..].find("+OK").map(|x|x+search){
+                let line_end=text[pos..].find(&crlf()).map(|x|pos+x+2).unwrap_or(pos+3);
+                // heuristic: mail data starts with headers like From/To/Subject/Date/Content-Type within next 200 bytes
+                let window=&text[line_end..(line_end+400).min(text.len())];
+                let looks_mime=window.contains("From:")||window.contains("Subject:")||window.contains("Content-Type:")||window.contains("Date:");
+                if looks_mime{
+                    if let Some(endrel)=text[line_end..].find(&crlfdot()){
+                        let end=line_end+endrel;
+                        let mail=text[line_end..end].as_bytes().to_vec();
+                        if mail.len()>30{
+                            let name=format!("pop3_{}_{}.eml",sid,mails.len()+1);
+                            if let Ok(a)=db.store_file_artifact(session_id,"mail",&name,Some("message/rfc822"),&mail,serde_json::json!({"stream_id":sid})){saved+=1;mails.push(a.get("name").cloned().unwrap_or(serde_json::json!(name)))}
+                        }
+                        search=end+5;continue;
+                    }
+                }
+                search=pos+3;
+            }
+            if !creds.is_empty()||!mails.is_empty(){
+                sessions.push(json!({"stream_id":sid,"creds":creds,"mail_artifacts":mails}))
+            }
+        }}
+        Ok(result("pop3_mail",json!({"sessions":sessions.len(),"mails":saved}),json!({"sessions":sessions,"mails_saved":saved})))
+    }
+}
+
+pub struct ImapAnalyzer;
+impl PcapAnalyzer for ImapAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"imap_mail",name:"IMAP 邮件提取",group:AnalyzerGroup::Remote,description:"IMAP FETCH 响应 MIME 块提取落盘",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut sessions=Vec::new();let mut saved=0usize;
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
+            if ![143,993].contains(&(port_a as u16))&&![143,993].contains(&(port_b as u16)){continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_events(session_id,sid)?;
+            let mut server=Vec::new();
+            for (d,p) in chunks.iter(){if *d==1{server.extend_from_slice(p)}}
+            let text=String::from_utf8_lossy(&server).to_string();
+            let mut mails=Vec::new();
+            // carve mime blocks: find "Content-Type:" anchored segments bounded reasonably
+            let mut search=0usize;
+            while let Some(pos)=text[search..].find("Content-Type:").map(|x|x+search){
+                // backtrack to start of headers (blank line boundaries)
+                let start=text[..pos].rfind(&dcrlf()).map(|x|x+4).unwrap_or(pos);
+                let window_start=if pos-start>400{pos}else{start};
+                let end=text[pos..].find(&dcrlf()).map(|x|pos+x+4).unwrap_or((pos+4000).min(text.len()));
+                let seg=text[window_start..end.min(text.len())].as_bytes().to_vec();
+                if seg.len()>60{
+                    let name=format!("imap_{}_{}.eml",sid,mails.len()+1);
+                    if let Ok(a)=db.store_file_artifact(session_id,"mail",&name,Some("message/rfc822"),&seg,serde_json::json!({"stream_id":sid,"partial":true})){saved+=1;mails.push(a.get("name").cloned().unwrap_or(serde_json::json!(name)))}
+                }
+                search=end.max(pos+13);
+                if mails.len()>=8{break}
+            }
+            if !mails.is_empty(){sessions.push(json!({"stream_id":sid,"mail_artifacts":mails}))}
+        }}
+        Ok(result("imap_mail",json!({"sessions":sessions.len(),"mails":saved}),json!({"sessions":sessions,"mails_saved":saved})))
+    }
+}
+
 pub struct TlsAnalyzer;
 impl PcapAnalyzer for TlsAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta{id:"tls",name:"TLS",group:AnalyzerGroup::Threat,description:"TLS ClientHello、SNI、版本和加密流统计",default_enabled:true,heavy:false} }
@@ -307,6 +397,7 @@ pub fn generic_protocol_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(PortTextAnalyzer{id:"ssh",name:"SSH",group:AnalyzerGroup::Remote,ports:&[22],keywords:&["SSH-"]}),
         Box::new(SmtpAnalyzer),
         Box::new(PortTextAnalyzer{id:"pop3",name:"POP3",group:AnalyzerGroup::Remote,ports:&[110,995],keywords:&["+OK","USER "]}),
+        Box::new(Pop3Analyzer),Box::new(ImapAnalyzer),
         Box::new(PortTextAnalyzer{id:"imap",name:"IMAP",group:AnalyzerGroup::Remote,ports:&[143,993],keywords:&[" LOGIN "," SELECT "]}),
         Box::new(PortTextAnalyzer{id:"tftp",name:"TFTP",group:AnalyzerGroup::Remote,ports:&[69],keywords:&[]}),
         Box::new(PortTextAnalyzer{id:"snmp",name:"SNMP",group:AnalyzerGroup::Remote,ports:&[161,162],keywords:&["public","private"]}),
