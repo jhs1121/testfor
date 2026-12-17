@@ -228,7 +228,12 @@ fn parse_ipv4(cur: &[u8]) -> Result<PacketRecord> {
     let proto = cur[9];
     let src = ipv4_addr(&cur[12..16]);
     let dst = ipv4_addr(&cur[16..20]);
-    parse_transport(&cur[ihl..], proto, src, dst)
+    let ip_id=u16::from_be_bytes([cur[4],cur[5]]);
+    let ttl=cur[8];
+    let mut rec=parse_transport(&cur[ihl..], proto, src, dst)?;
+    rec.summary["ip_id"]=json!(ip_id);
+    rec.summary["ttl"]=json!(ttl);
+    Ok(rec)
 }
 
 fn ipv6_addr(b: &[u8]) -> String {
@@ -270,7 +275,10 @@ fn parse_transport(data: &[u8], proto: u8, src: String, dst: String) -> Result<P
         1 | 58 => {
             p.protocol = "icmp".into();
             p.payload = if data.len() > 8 { data[8..].to_vec() } else { data.to_vec() };
-            p.summary = json!({"transport":"icmp","icmp_type":data.first(),"icmp_code":data.get(1),"payload_len":p.payload.len()});
+            let cksum=if data.len()>=4{u16::from_be_bytes([data[2],data[3]])}else{0};
+            let icmp_id=if data.len()>=6{u16::from_be_bytes([data[4],data[5]])}else{0};
+            let icmp_seq=if data.len()>=8{u16::from_be_bytes([data[6],data[7]])}else{0};
+            p.summary = json!({"transport":"icmp","icmp_type":data.first(),"icmp_code":data.get(1),"payload_len":p.payload.len(),"icmp_checksum":cksum,"icmp_id":icmp_id,"icmp_seq":icmp_seq});
         }
         n => {
             p.protocol = format!("ip_proto_{n}");

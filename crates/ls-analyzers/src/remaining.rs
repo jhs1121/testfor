@@ -56,6 +56,30 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
 fn extension_for_mime(m:&str)->&'static str{match m{"text/html"=>"html","text/plain"=>"txt","application/json"=>"json","image/png"=>"png","image/jpeg"=>"jpg","application/zip"=>"zip","application/pdf"=>"pdf",_=>"bin"}}
 fn find_subslice(hay:&[u8],needle:&[u8])->Option<usize>{hay.windows(needle.len()).position(|w|w==needle)}
 
+
+fn base32_decode(input:&str)->Option<Vec<u8>>{
+    let alphabet=b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut table=[255u8;256];
+    for (i,c) in alphabet.iter().enumerate(){table[*c as usize]=i as u8;table[(*c).to_ascii_lowercase() as usize]=i as u8}
+    let clean:Vec<u8>=input.bytes().filter(|b|*b!=b'=').collect();
+    if clean.is_empty(){return None}
+    let mut out=Vec::new();let mut acc:u64=0;let mut nbits=0u32;
+    for b in &clean{
+        let v=table[*b as usize];if v==255{return None}
+        acc=(acc<<5)|(v as u64);nbits+=5;
+        if nbits>=8{nbits-=8;out.push((acc>>nbits) as u8);acc&=(1u64<<nbits)-1}
+    }
+    if out.is_empty(){None}else{Some(out)}
+}
+fn base64url_decode(input:&str)->Option<Vec<u8>>{
+    use base64::Engine;
+    let std=input.replace('-',"+").replace('_',"/");
+    for pad in 0..3{
+        let mut t=std.clone();t.push_str(&"=".repeat(pad));
+        if let Ok(b)=base64::engine::general_purpose::STANDARD.decode(&t){if !b.is_empty(){return Some(b)}}
+    }
+    None
+}
 pub struct TunnelAnalyzer;
 impl PcapAnalyzer for TunnelAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"tunnel",name:"隧道检测",group:AnalyzerGroup::Files,description:"IPIP/GRE/VXLAN/DNS 隧道线索，重组 DNS 子域名 hex/base32 风格载荷",default_enabled:true,heavy:false}}
@@ -92,6 +116,24 @@ impl PcapAnalyzer for TunnelAnalyzer{
             let hexonly:String=joined.chars().filter(|c|c.is_ascii_hexdigit()).collect();
             if hexonly.len()>=16&&hexonly.len()%2==0&&hexonly.len()*100>=joined.len()*80{
                 if let Ok(bytes)=hex::decode(&hexonly){decoded=Some(bytes);encoding=json!("hex")}
+            }
+            if decoded.is_none()&&joined.len()>=16&&joined.chars().all(|c|c.is_ascii_alphanumeric()||c=='='){
+                let b32ish=joined.chars().filter(|c|matches!(c,'a'..='z'|'A'..='Z'|'2'..='7')).count()*100>=joined.len()*92;
+                if b32ish{
+                    if let Some(bytes)=base32_decode(&joined){
+                        // sanity: decoded should be shorter than encoded and have some printable or known magic
+                        let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
+                        let magic=bytes.starts_with(b"PK")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||bytes.starts_with(b"ELF")||pr>0.6;
+                        if magic{decoded=Some(bytes);encoding=json!("base32")}
+                    }
+                }
+                if decoded.is_none(){
+                    if let Some(bytes)=base64url_decode(&joined){
+                        let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
+                        let magic=bytes.starts_with(b"PK")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||pr>0.6;
+                        if magic{decoded=Some(bytes);encoding=json!("base64")}
+                    }
+                }
             }
             if let Some(bytes)=decoded{
                 let printable=String::from_utf8_lossy(&bytes).chars().filter(|c|c.is_ascii_graphic()||*c==' ').collect::<String>();

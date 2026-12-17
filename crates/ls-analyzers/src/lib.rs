@@ -22,7 +22,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "sip", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "sip", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -40,6 +40,7 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(FtpAnalyzer),
         Box::new(FileCarvingAnalyzer),
         Box::new(FlagsAnalyzer),
+        Box::new(CovertChannelAnalyzer),
     ];
     base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).collect()
 }
@@ -283,6 +284,90 @@ impl PcapAnalyzer for IcmpAnalyzer {
             len_channels.push(json!({"src":src,"dst":dst,"channel":"icmp_payload_length","packets":lens.len(),"printable_prefix":prefix,"text":text}));
         }
         Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len(),"len_channels":len_channels.len()}), json!({"packets":packets,"reassembled_flows":reassembled,"len_channels":len_channels})))
+    }
+}
+
+
+struct CovertChannelAnalyzer;
+impl PcapAnalyzer for CovertChannelAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"covert_channel", name:"Covert Channels", group:AnalyzerGroup::Network, description:"侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序通道", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let mut stmt = db.conn.prepare("SELECT packet_no,ts_ns,src,dst,protocol,tcp_seq,payload,summary_json FROM packets WHERE session_id=?1 ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<i64>>(5)?,row.get::<_,Vec<u8>>(6)?,row.get::<_,String>(7)?))
+        }).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        use std::collections::BTreeMap;
+        // per-flow collectors: (src,dst,proto) -> values
+        let mut ipids=BTreeMap::<String,Vec<u8>>::new();
+        let mut ttls=BTreeMap::<String,Vec<u8>>::new();
+        let mut seqs=BTreeMap::<String,Vec<u8>>::new();
+        let mut cksums=BTreeMap::<String,Vec<u8>>::new();
+        let mut icmpids=BTreeMap::<String,Vec<u8>>::new();
+        let mut icmpseqs=BTreeMap::<String,Vec<u8>>::new();
+        let mut times=BTreeMap::<String,Vec<i64>>::new();
+        let mut total=0usize;
+        for row in rows {
+            let (pno,ts,src,dst,proto,tcp_seq,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            total+=1;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            let key=format!("{}>{}",src.clone().unwrap_or_default(),dst.clone().unwrap_or_default());
+            if let Some(id)=sum["ip_id"].as_u64(){
+                // skip incremental ids (normal stacks increment); collect low byte
+                ipids.entry(key.clone()).or_default().push((id&0xff) as u8);
+            }
+            if let Some(t)=sum["ttl"].as_u64(){ttls.entry(key.clone()).or_default().push(t as u8)}
+            if proto=="tcp"{if let Some(sq)=tcp_seq{seqs.entry(key.clone()).or_default().push((sq&0xff) as u8)}}
+            if proto=="icmp"{
+                if let Some(c)=sum["icmp_checksum"].as_u64(){cksums.entry(key.clone()).or_default().push((c&0xff) as u8)}
+                if let Some(i)=sum["icmp_id"].as_u64(){icmpids.entry(key.clone()).or_default().push((i&0xff) as u8)}
+                if let Some(q)=sum["icmp_seq"].as_u64(){icmpseqs.entry(key.clone()).or_default().push((q&0xff) as u8)}
+                if sum["icmp_type"].as_u64()==Some(8){times.entry(key).or_default().push(ts)}
+            }
+            let _=pno;let _=payload;
+        }
+        fn printable_ratio(b:&[u8])->f64{if b.is_empty(){return 0.0}b.iter().filter(|x|**x>=32&&**x<=126).count() as f64/b.len() as f64}
+        fn try_decode(map:&BTreeMap<String,Vec<u8>>,channel:&str,out:&mut Vec<serde_json::Value>){
+            for (key,vals) in map{
+                if vals.len()<12{continue}
+                let uniq:std::collections::BTreeSet<u8>=vals.iter().copied().collect();
+                if uniq.len()<4{continue} // constant fields aren't channels
+                // skip natural incrementing counters (ip_id/seq increment by small constant deltas)
+                let incr=vals.windows(2).filter(|w|{let d=(w[1] as i32)-(w[0] as i32);(1..=4).contains(&d)}).count();
+                if incr*5>vals.len().saturating_sub(1)*4{continue}
+                let pr=printable_ratio(vals);
+                if pr>0.7{
+                    let text:String=vals.iter().map(|b|if *b>=32&&*b<=126{*b as char}else{'.'}).collect();
+                    out.push(json!({"flow":key,"channel":channel,"packets":vals.len(),"printable_ratio":pr,"text":text.chars().take(500).collect::<String>()}));
+                }
+            }
+        }
+        let mut channels=Vec::new();
+        try_decode(&ipids,"ip_id_low_byte",&mut channels);
+        try_decode(&ttls,"ip_ttl",&mut channels);
+        try_decode(&seqs,"tcp_seq_low_byte",&mut channels);
+        try_decode(&cksums,"icmp_checksum_low_byte",&mut channels);
+        try_decode(&icmpids,"icmp_id_low_byte",&mut channels);
+        try_decode(&icmpseqs,"icmp_seq_low_byte",&mut channels);
+        // timing channel: icmp flows with two distinct inter-arrival clusters -> bits
+        let mut timing=Vec::new();
+        for (key,tss) in &times{
+            if tss.len()<16{continue}
+            let mut gaps:Vec<i64>=tss.windows(2).map(|w|w[1]-w[0]).filter(|g|*g>0).collect();
+            if gaps.len()<15{continue}
+            gaps.sort();
+            let med=gaps[gaps.len()/2];
+            // binary scheme: gap > 1.5*median = 1 else 0 (or inverse); require both populations exist
+            let long_count=gaps.iter().filter(|g|**g>med*3/2).count();
+            if long_count==0||long_count*4<gaps.len(){continue}
+            let bits:String=tss.windows(2).map(|w|if w[1]-w[0]>med*3/2{'1'}else{'0'}).collect();
+            let bytes:Vec<u8>=bits.as_bytes().chunks(8).filter(|c|c.len()==8).map(|c|u8::from_str_radix(std::str::from_utf8(c).unwrap_or(""),2).unwrap_or(0)).collect();
+            if printable_ratio(&bytes)>0.6{
+                let text:String=bytes.iter().map(|b|if *b>=32&&*b<=126{*b as char}else{'.'}).collect();
+                timing.push(json!({"flow":key,"channel":"icmp_timing_binary","packets":tss.len(),"text":text.chars().take(300).collect::<String>()}));
+            }
+        }
+        channels.extend(timing);
+        Ok(result("covert_channel", json!({"packets_scanned":total,"channels":channels.len()}), json!({"channels":channels})))
     }
 }
 

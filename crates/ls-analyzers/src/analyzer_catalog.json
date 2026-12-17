@@ -1,1106 +1,1114 @@
 [
-  {
-    "id": "wireshark_adapter",
-    "name": "Wireshark 适配",
-    "group": "overview",
-    "description": "用 tshark dissector 盘点未适配协议, 并给出解密/爆破入口",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "asset_profile",
-    "name": "资产画像",
-    "group": "overview",
-    "description": "按主机 / 网站 / 网络设备汇总 IP、MAC、主机名、角色、开放端口与活跃时间（关联 ARP、DHCP、NBNS、DNS、HTTP、TLS SNI、NTLM、CDP）",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "capture_correlation",
-    "name": "多点时钟与会话",
-    "group": "overview",
-    "description": "按需读取原始捕获接口，拟合分段时钟，关联输入与主机见证，核对 SCTP I-DATA / I-FORWARD-TSN 的 MID、FSN 与回绕证据",
-    "default_enabled": false,
-    "heavy": true
-  },
-  {
-    "id": "packet_loss",
-    "name": "丢包分析",
-    "group": "overview",
-    "description": "TCP 重传/缺失与丢包位置（与 Wireshark 专家信息一致）、RTP 序号丢包、Ping 无应答",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "arp",
-    "name": "ARP",
-    "group": "network",
-    "description": "ARP 欺骗/风暴",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "icmp",
-    "name": "ICMP",
-    "group": "network",
-    "description": "ICMP 消息分析",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "dhcp",
-    "name": "DHCP",
-    "group": "network",
-    "description": "DHCP/BOOTP 设备 + 租约重构 + 流氓服务器/饥饿/主机名注入",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "dhcpv6",
-    "name": "DHCPv6",
-    "group": "network",
-    "description": "RFC 8415 IPv6 DHCP 13 种消息类型, IA_NA/IA_PD/IAADDR 租约 + Client/Server DUID + DNS Servers + Vendor Class",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "dns",
-    "name": "DNS",
-    "group": "network",
-    "description": "DNS 查询与应答",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ntp",
-    "name": "NTP",
-    "group": "network",
-    "description": "NTP v3/v4 + Mode 6/7 控制包, monlist 放大攻击 (CVE-2013-5211) + 时间偏差",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "lldp",
-    "name": "LLDP",
-    "group": "network",
-    "description": "IEEE 802.1AB L2 邻居发现, Chassis/Port ID + System Name/Description + 管理地址 + LLDP-MED VoIP VLAN",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ssdp",
-    "name": "SSDP / UPnP",
-    "group": "network",
-    "description": "UDP/1900 多播 UPnP 发现, M-SEARCH/NOTIFY alive/byebye + LOCATION URL + SERVER 固件版本",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "stun",
-    "name": "STUN / TURN",
-    "group": "network",
-    "description": "RFC 5389 magic-cookie 检测（不依赖端口） + Binding/Allocate/Refresh/ChannelBind + XOR-MAPPED-ADDRESS / USERNAME / SOFTWARE / MESSAGE-INTEGRITY",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "network_control",
-    "name": "路由控制面",
-    "group": "network",
-    "description": "STP/LLDP/CDP/LACP/UDLD/DTP/VTP/IS-IS/OSPF/BGP/EIGRP/RIP/HSRP/VRRP/GLBP/PIM/IGMP/BFD/MPLS/GRE/ERSPAN/L2TP/PPPoE 路由与控制面",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ospf",
-    "name": "OSPF 路由协议",
-    "group": "network",
-    "description": "IP 协议 89 深度解码, 网段网络类型推断(广播/P2P/NBMA/P2MP) + LSDB 重建 + 明文口令与 MD5 摘要提取 + 序列号重放/提前老化/默认路由注入检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cdp",
-    "name": "CDP 思科发现协议",
-    "group": "network",
-    "description": "原生 TLV 解码(不依赖 tshark), 邻居/端口/IOS 版本/平台/管理地址/Native VLAN/VTP 域, 指纹泄露与邻居泛洪、伪造检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "loopback",
-    "name": "以太网环回 (LOOP/MOP)",
-    "group": "network",
-    "description": "EtherType 0x9000 自寻址保活清点接口(含不跑 IP 的接口) + 保活中断即链路闪断 + 转发链二层环路放大 + 填充区隐蔽信道; 附带解码 Wireshark 不解的 DEC MOP 0x6001/0x6002",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "zabbix",
-    "name": "Zabbix 监控",
-    "group": "network",
-    "description": "TCP 10050/10051 的 ZBXD 帧解码(含 zlib 压缩与大包变体), 代理配置推送展开成主机/监控项/宏, 并抽出其中的明文凭据(TLS PSK、IPMI 口令、SNMPv3 口令、宏值)与高风险监控项",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "network_services",
-    "name": "网络服务",
-    "group": "network",
-    "description": "SSDP/WS-Discovery/STUN/PCP/OCSP/NetFlow/IPMI/TACACS+/LDP/IPP/LPD/HKP/Zabbix/WHOIS/echo/discard/daytime/chargen/time/Wake-on-LAN",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "network_facts",
-    "name": "网络设备取证",
-    "group": "network",
-    "description": "思科网络设备取证(tshark)— 独立子页签:CDP 邻居 / STP-PVST 根桥与拓扑变化 / HSRP 组 / ICMPv6 邻居发现 / SNMP 接口查询 / TFTP 恢复的设备配置(NVRAM·RADIUS·NTP·SNMP)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "radius",
-    "name": "RADIUS",
-    "group": "network",
-    "description": "Access-Request/Accept/Reject + EAP, 凭据爆破/PAP/弱共享密钥",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ike",
-    "name": "IKE / IPsec",
-    "group": "network",
-    "description": "IKEv1/v2 + Aggressive Mode PSK + 弱算法 (DES/3DES/MD5/DH 1-2-5)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "udp",
-    "name": "UDP",
-    "group": "network",
-    "description": "UDP 流量与异常检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "kcp",
-    "name": "KCP",
-    "group": "network",
-    "description": "KCP 协议",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "lan_naming",
-    "name": "NBNS / LLMNR",
-    "group": "network",
-    "description": "NBT-NS / LLMNR 解析 + 投毒 + Responder/Inveigh bait 命中",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "vpn",
-    "name": "VPN",
-    "group": "network",
-    "description": "WireGuard/OpenVPN/IPSec",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "wireguard",
-    "name": "WireGuard",
-    "group": "network",
-    "description": "WireGuard UDP 形态指纹 + 重握手风暴",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "tunnel_decap",
-    "name": "Geneve / VXLAN 隧道",
-    "group": "network",
-    "description": "VXLAN (UDP/4789) + Geneve (UDP/6081) 解包: 外层 5 元组 + VNI + 内层协议 + 内层 IP 样本",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "port_scan",
-    "name": "端口扫描",
-    "group": "network",
-    "description": "端口扫描检测 (SYN/FIN/XMAS/NULL)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "http",
-    "name": "HTTP",
-    "group": "webapp",
-    "description": "HTTP 请求/响应/文件",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "http_objects",
-    "name": "HTTP 对象",
-    "group": "webapp",
-    "description": "从 HTTP 流提取文件",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "quic",
-    "name": "QUIC",
-    "group": "webapp",
-    "description": "QUIC/HTTP3",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "grpc",
-    "name": "gRPC / HTTP2",
-    "group": "webapp",
-    "description": "HTTP/2 gRPC 服务路径、状态码、h2c 明文、消息尺寸与元数据风险",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "rtsp",
-    "name": "RTSP",
-    "group": "webapp",
-    "description": "IP 摄像头控制平面, 默认凭据 + 401 暴破 + SDP",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "rtmp",
-    "name": "RTMP",
-    "group": "webapp",
-    "description": "直播推流, AMF0 命令 + Stream Key 提取 + 推流劫持",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "sip",
-    "name": "SIP",
-    "group": "webapp",
-    "description": "SIP/RTP VoIP",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "video_streams",
-    "name": "视频流 (MPEG-TS / H.264)",
-    "group": "webapp",
-    "description": "MPEG-TS PAT/PMT, H.264 NAL 单元分类, SPS 解码分辨率与 profile/level",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mqtt",
-    "name": "MQTT",
-    "group": "webapp",
-    "description": "MQTT 消息",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "coap",
-    "name": "CoAP",
-    "group": "webapp",
-    "description": "CoAP IoT 请求/响应, Observe/Blockwise, 代理/写操作/组播扫描",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "irc",
-    "name": "IRC",
-    "group": "webapp",
-    "description": "IRC 聊天/C2 信道",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "wechat",
-    "name": "微信 (MMTLS)",
-    "group": "webapp",
-    "description": "微信自有的 MMTLS 协议(443 上跑的不是 TLS, 版本号 0xF104): 记录层拆分、短连接 HTTP 信封(会话号/X-Online-Host/上传下载字节数)、握手里的明文时间戳与 X25519 公钥、客户端内置固定密钥指纹",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "qq",
-    "name": "腾讯 QQ (QQNT)",
-    "group": "webapp",
-    "description": "QQ 自有 MSF/SSO 长连接帧解析(端口是 80/443/8080, 不是 HTTP 也不是 TLS): 明文 QQ 号、encrypt_type=0x02 的全零密钥 TEA 解密还原登录握手与设备指纹(GUID/QIMEI/客户端与系统版本)、SSO 命令清单、明文 HTTP 头像请求与腾讯服务端点",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cms",
-    "name": "CMS 识别",
-    "group": "webapp",
-    "description": "Web 框架指纹",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "smtp",
-    "name": "SMTP",
-    "group": "remote",
-    "description": "SMTP 邮件与凭证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "imap",
-    "name": "IMAP",
-    "group": "remote",
-    "description": "IMAP 邮件收取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "pop3",
-    "name": "POP3",
-    "group": "remote",
-    "description": "POP3 邮件收取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ftp",
-    "name": "FTP",
-    "group": "remote",
-    "description": "FTP 传输与凭证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "tftp",
-    "name": "TFTP",
-    "group": "remote",
-    "description": "TFTP 文件传输",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ssh",
-    "name": "SSH / 国密 CSSH",
-    "group": "remote",
-    "description": "SSH 握手、GM/T 0129 协商、SM2/SM4 解密与认证检查",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "telnet",
-    "name": "Telnet",
-    "group": "remote",
-    "description": "Telnet 会话与凭证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "rdp",
-    "name": "RDP",
-    "group": "remote",
-    "description": "RDP 远程桌面",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "vnc",
-    "name": "VNC / RFB",
-    "group": "remote",
-    "description": "VNC/RFB (5900) 与 noVNC/PVE WebSocket 远程桌面握手、DES 挑战验证、键鼠/剪贴板与操作画面回放",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "snmp",
-    "name": "SNMP",
-    "group": "remote",
-    "description": "v1/v2c/v3 BER + Community 提取 + 默认凭据/暴破/敏感 OID/Cisco config-copy 写",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "syslog",
-    "name": "Syslog",
-    "group": "remote",
-    "description": "RFC 3164 + 5424 双格式, 日志注入/凭据外泄/级别异常",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "rmcp",
-    "name": "RMCP+ / IPMI",
-    "group": "remote",
-    "description": "IPMI 1.5/2.0 RMCP+, RAKP 哈希提取与离线破解 (CVE-2013-4786) + SOL 串口解密",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mysql",
-    "name": "MySQL",
-    "group": "database",
-    "description": "MySQL/MSSQL 查询",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "postgresql",
-    "name": "PostgreSQL",
-    "group": "database",
-    "description": "PostgreSQL 查询, 会话与认证凭据",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mongodb",
-    "name": "MongoDB",
-    "group": "database",
-    "description": "MongoDB 查询",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "redis",
-    "name": "Redis",
-    "group": "database",
-    "description": "Redis 命令",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "opcua",
-    "name": "OPC UA",
-    "group": "ics_iot",
-    "description": "opc.tcp 二进制协议解码: 安全通道与 SecurityPolicy 分级(None/已弃用/当前推荐)、服务调用(Read/Write/Call/Browse/订阅)、会话与用户身份令牌(策略为 None 时可直接读出用户名口令)、端点 URL 与证书尺寸",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mctp",
-    "name": "MCTP / NVMe-MI",
-    "group": "ics_iot",
-    "description": "服务器带外管理总线(不走 IP): Linux cooked(0x00FA) 与 I2C/SMBus 两种封装、多包重组、MCTP 控制命令与 NVMe-MI/Admin 命令解码、端点清点, 并标记格式化/Sanitize/固件提交这类破坏性命令与缺失的 SPDM 认证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "zigbee",
-    "name": "Zigbee / 802.15.4",
-    "group": "ics_iot",
-    "description": "智能家居无线抓包(DLT 195/215/230/283, 不走 IP): 802.15.4 MAC 与 Zigbee NWK/APS/ZCL/ZDP 全层解码, 用网络密钥做 AES-CCM* 解密(密钥可手填、自动读取抓包同目录的 key.txt, 或从空中传输的 Transport Key 里恢复), 还原设备清单与角色、开关/亮度/色温/温湿度等属性时间线、门锁 PIN、Touchlink 与帧计数器倒退(重放)痕迹; 同时识别 Thread / 6LoWPAN",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "modbus",
-    "name": "Modbus",
-    "group": "ics_iot",
-    "description": "Modbus/ICS 工控协议",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "iec104",
-    "name": "IEC 60870-5-104",
-    "group": "ics_iot",
-    "description": "电力 SCADA 协议 (TCP 2404, 含 IOA 自动重组)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cotp",
-    "name": "COTP / TPKT",
-    "group": "ics_iot",
-    "description": "ISO-on-TCP 传输层, CR/CC/DT、TSAP、TPDU、S7 payload 形态与 CTF 载荷",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "s7",
-    "name": "S7Comm / 西门子",
-    "group": "ics_iot",
-    "description": "TPKT+COTP+S7, PLC Stop / Block 下载-上传 / Write Var / SZL CPU 信息",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mms",
-    "name": "IEC 61850 MMS",
-    "group": "ics_iot",
-    "description": "ISO 9506 变电站 MMS (TCP/102): 对象模型(逻辑设备/节点/数据)、getNameList/read/write、文件服务(目录/open/read/close)与「谎报长度藏数据」文件还原",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "dnp3",
-    "name": "DNP3",
-    "group": "ics_iot",
-    "description": "DNP3 SCADA 读写/Select/Operate/Restart/Unsolicited Response 检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "bacnet",
-    "name": "BACnet/IP",
-    "group": "ics_iot",
-    "description": "BACnet 楼宇自控 Who-Is/I-Am、Read/WriteProperty、Reinitialize/DCC 命令",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ethernetip",
-    "name": "EtherNet/IP",
-    "group": "ics_iot",
-    "description": "EtherNet/IP + CIP 会话、ListIdentity、Read/Write Tag、Forward Open",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "omron_fins",
-    "name": "Omron FINS",
-    "group": "ics_iot",
-    "description": "欧姆龙 PLC FINS/TCP/FINS/UDP, 控制器型号、内存读写和异常命令",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "profinet",
-    "name": "PROFINET DCP / RT",
-    "group": "ics_iot",
-    "description": "EtherType 0x8892, DCP 站名/IP/设备发现 + Set 改名/改 IP + RT cyclic 计数",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "goose",
-    "name": "IEC 61850 GOOSE",
-    "group": "ics_iot",
-    "description": "EtherType 0x88B8 变电站事件总线, BER goosePdu + 数据集解码、控制块归组、stNum 回退/重放、伪造发布者、仿真位与数据集结构漂移隐写提取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "lte",
-    "name": "LTE / EPC 信令",
-    "group": "ics_iot",
-    "description": "S1AP / NAS-EPS / Diameter S6a / GTPv2-C 控制面 (MME / HSS / S-GW)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "sim_card",
-    "name": "SIM / UICC 卡接口",
-    "group": "ics_iot",
-    "description": "GSMTAP (UDP/4729) 承载的 ISO 7816 APDU: 3GPP 文件目录与 EF 内容解码 (ICCID/IMSI/SPN/短信中心/紧急号码/PLMN 选择表), 位置上下文 (TMSI/GUTI/LAI/TAI), 卡上密钥 (Kc/CK/IK/K_ASME), PIN 重试计数与卡应用工具箱 (STK) 会话",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "wifi",
-    "name": "Wi-Fi (802.11)",
-    "group": "ics_iot",
-    "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / 探针 PNL / Deauth 攻击",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "bluetooth",
-    "name": "蓝牙",
-    "group": "ics_iot",
-    "description": "HCI/L2CAP/ATT/GATT/OBEX/SMP 轻量识别, OBEX 文件/PIN/Nordic UART/公钥候选",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "bluetooth_le",
-    "name": "蓝牙 BLE 广播",
-    "group": "ics_iot",
-    "description": "btmon 适配器溯源(BD_ADDR/总线/HCI 厂商) + BLE 广播设备清单, 广播字段解码与仿冒识别",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "can_pcap",
-    "name": "CAN bus (PCAP)",
-    "group": "ics_iot",
-    "description": "SocketCAN linktype 227-229, UDS/OBD-II + ECU Reset + 总线泛洪",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "gnss_track",
-    "name": "GNSS / 地图轨迹",
-    "group": "ics_iot",
-    "description": "NMEA 0183 / 北斗短报文 ($GxGGA/$GxRMC/$GxGLL/$PTXT/$PBDSS) 与 GPX/KML 地图轨迹解码, 自动还原经纬度规则点阵绘制的文字或 Flag",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "mavlink",
-    "name": "MAVLink 无人机",
-    "group": "ics_iot",
-    "description": "MAVLink v1/v2 无人机遥测、三维航迹重建、MISSION 航点劫持审计、STATUSTEXT 告警与 FILE_TRANSFER_PROTOCOL (BBX1 黑匣子) 文件重组解压",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "someip",
-    "name": "SOME/IP 车载以太网",
-    "group": "ics_iot",
-    "description": "AUTOSAR SOME/IP 服务调用与事件通知、SOME/IP-SD 服务发现 (Offer/StopOffer)、SOME/IP-TP 分片重组、VIN/ECU 提取与幽灵服务劫持检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "dicom",
-    "name": "DICOM",
-    "group": "ics_iot",
-    "description": "医学影像协议 (CT/MRI/X光)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "hl7",
-    "name": "HL7",
-    "group": "ics_iot",
-    "description": "医疗数据交换 (HL7 v2)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "private_protocols",
-    "name": "私有协议",
-    "group": "ics_iot",
-    "description": "非标准 EtherType / raw data 流量的通用指纹、字符串/JSON/TLV/候选密钥提取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "pn_ptcp",
-    "name": "PN-PTCP",
-    "group": "ics_iot",
-    "description": "PROFINET 精密时钟同步 (IEEE 1588 变体): Sync/Announce/FollowUp/DelayReq/DelayResp + 主从角色 + 子域 UUID + 多主时钟告警",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "sqli",
-    "name": "SQL 注入",
-    "group": "attack",
-    "description": "SQL 注入流量检测与提取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "webshell",
-    "name": "Webshell",
-    "group": "attack",
-    "description": "Webshell 流量检测 (含 sqli/cmdi/xss/xxe/ssrf/upload/ssti/deserialize 子检测)",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cmdi",
-    "name": "命令注入",
-    "group": "attack",
-    "description": "OS command injection 检测（shell metacharacters / RCE payload / response 中的 uid/gid 回显）",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "var_overwrite",
-    "name": "变量覆盖",
-    "group": "attack",
-    "description": "PHP 超全局变量覆盖（_SESSION/_COOKIE/GLOBALS 参数注入）—— register_globals / extract() 类漏洞造出的认证态伪造",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "crs",
-    "name": "OWASP CRS",
-    "group": "attack",
-    "description": "OWASP ModSecurity Core Rule Set 规则匹配（SQLi/XSS/RCE/LFI/RFI/PHP/Java/扫描器/协议攻击 等规则族, 默认关闭, 需手动勾选）",
-    "default_enabled": false,
-    "heavy": true
-  },
-  {
-    "id": "web_brute_force",
-    "name": "Web 后台爆破",
-    "group": "attack",
-    "description": "登录爆破识别 (Basic Auth + Form + JSON), 自动定位成功凭证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "secrets",
-    "name": "泄露秘钥扫描",
-    "group": "attack",
-    "description": "响应里的 API key / cloud cred / DB 串 / PEM 私钥",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "reverse_shell",
-    "name": "反弹 Shell",
-    "group": "attack",
-    "description": "明文 bash -i / nc -e + cron/sudoers/authorized_keys 持久化",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "scanner",
-    "name": "扫描器识别",
-    "group": "attack",
-    "description": "gobuster/dirb/ffuf/nikto/sqlmap UA + 行为指纹",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "app_server_abuse",
-    "name": "应用后台滥用",
-    "group": "attack",
-    "description": "Tomcat Manager / Jenkins Script / WP 插件 上传识别",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "idor",
-    "name": "IDOR / 越权",
-    "group": "attack",
-    "description": "JWT 解码 + 跨 tenant 资源访问检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "clickfix",
-    "name": "ClickFix 钓鱼",
-    "group": "attack",
-    "description": "SmartApeSG / 伪 Cloudflare CAPTCHA → 剪贴板 PowerShell → ZIP loader 链解析 + IOC 命中",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "upload_spoof",
-    "name": "上传仿冒",
-    "group": "attack",
-    "description": "声明 .png 实际是 PHP/ZIP/PE 的多态上传",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "websocket",
-    "name": "WebSocket",
-    "group": "attack",
-    "description": "RFC 6455 帧分析, CSWSH/credential leak/smuggling/C2 beaconing",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "graphql",
-    "name": "GraphQL",
-    "group": "attack",
-    "description": "GraphQL 注入 / introspection 滥用 / nesting DoS",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "tls",
-    "name": "TLS/SSL",
-    "group": "threat",
-    "description": "TLS 握手, JA3/JA3S/JA4/JA4S 指纹",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cookie",
-    "name": "Cookie",
-    "group": "threat",
-    "description": "Cookie 分析",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "flags",
-    "name": "Flag 检测",
-    "group": "threat",
-    "description": "CTF Flag 多编码检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "c2",
-    "name": "C2 信标",
-    "group": "threat",
-    "description": "C2 信标行为检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cs_beacon",
-    "name": "CS Beacon",
-    "group": "threat",
-    "description": "Cobalt Strike Beacon 解密",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cs_callback",
-    "name": "CS Beacon 回调",
-    "group": "threat",
-    "description": "Cobalt Strike 心跳 + .beacon_keys 解密",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "modern_c2",
-    "name": "现代 C2 框架",
-    "group": "threat",
-    "description": "HTTP / TLS / 原始 TCP C2 指纹 + DNS-as-C2 + 云平台 (Discord/Telegram/GitHub) C2 滥用",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "c2_sessions",
-    "name": "C2 会话解析",
-    "group": "threat",
-    "description": "NimPlant / Villain / CALDERA / AdaptixC2 / FudgeC2 / Empire / TrevorC2 / Tuoni / SharpC2 / Mythic / Merlin / BRC4 / Havoc 会话深度解析（提取 agent ID、AES 密钥、Authorization 三元组、X-Beacon-Id 等），+ TLS 隧道与原始 TCP 框架元数据",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "cn_rat",
-    "name": "国产远控分析",
-    "group": "threat",
-    "description": "国产远控家族分类分析(按家族逐个识别, 记录带家族标注)。当前支持 xy 系(未定名, 与灰鸽子/大灰狼同代): 整条信道被单字节仿射掩码(异或+加法)盖住, 掩码由报文头解出而非预置, 解出后还原上线包(主机名/用户名/版本/木马落地路径)、远程 CMD 会话、聊天、剪贴板窃取与下发的插件 DLL",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "vshell",
-    "name": "vshell C2",
-    "group": "threat",
-    "description": "vshell（nps 系国产 C2）任意端口识别：encrypted-stream 帧指纹 + nonce 方向位 + 握手长度签名；抓到植入体下载时解出 XOR 编码的二进制并提取内嵌配置（server / vkey / salt），再用 salt 解密全部会话，还原上线主机、mux 隧道与操作端每条指令",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "fake_smb_c2",
-    "name": "伪 SMB C2",
-    "group": "threat",
-    "description": "伪装在 445/139 端口的 C2 信道识别：非真实 SMB（无 \\xffSMB/\\xfeSMB 头）、假日志行框包装的加密载荷，抽取 blob",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "fake_tls",
-    "name": "伪 TLS (443)",
-    "group": "threat",
-    "description": "443 端口上并非 TLS 的流量：首个客户端报文缺少合法 TLS 记录头。识别明文 HTTP 冒充 HTTPS（抽取 Host/URI）与无法识别的非 TLS 二进制协议",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "xor_payload",
-    "name": "XOR 解混淆",
-    "group": "threat",
-    "description": "单字节 XOR 混淆载荷：对 TCP/UDP（含 HTTP body）做 0 到 255 全爆破，按字符频率与跨包一致性还原未知密钥并解出明文",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "proxy_tunnels",
-    "name": "代理隧道",
-    "group": "threat",
-    "description": "Shadowsocks / VMess / V2Ray / opaque proxy tunnel 指纹",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "udp_exfil",
-    "name": "UDP 隐通道",
-    "group": "threat",
-    "description": "高密度等长 UDP 包流（多播 SSDP / mDNS / 自定义端口）：先按载荷长度分类，再剥掉包内 1/2/4 字节序号按号重排（同流的诱饵包因此不会混进来），以及按帧序拼接 + base64/hex 解码 + 尾部 ASCII 提取 + 嵌入文件魔数识别。专治 \"一堆 UDP 包藏一个文件 / 密码 / Flag\" 的套路。",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "client_crypto",
-    "name": "客户端加密",
-    "group": "threat",
-    "description": "页面自带的加密配方：响应头声明的算法、脚本里的密钥/IV 字面量，配上抓包里的密文，直接给出解密后的明文。密钥的 base64 / hex / 原文三种写法都会按合法密钥长度自动判读。",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "jndi",
-    "name": "JNDI / Log4Shell",
-    "group": "threat",
-    "description": "Log4Shell ${jndi:...} 注入扫描 (URI/Header/Body), 4 类协议 (LDAP/RMI/DNS/IIOP) + 混淆解码",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "yinhu",
-    "name": "银狐流量分析",
-    "group": "threat",
-    "description": "winos 4.0 / gh0st 0.0.1 银狐 RAT 帧识别 + XOR 解密",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "threat_intel",
-    "name": "威胁情报",
-    "group": "threat",
-    "description": "IP 信誉, IOC 匹配",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "k8s",
-    "name": "Kubernetes",
-    "group": "threat",
-    "description": "K8s API 流量",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "attack_timeline",
-    "name": "攻击时间线",
-    "group": "threat",
-    "description": "MITRE ATT&CK 映射 (默认关闭, 需手动勾选)",
-    "default_enabled": false,
-    "heavy": true
-  },
-  {
-    "id": "suricata",
-    "name": "Suricata IDS",
-    "group": "threat",
-    "description": "调用外部 Suricata 引擎按规则库检测并汇总告警 (默认关闭, 需手动勾选; 需在设置中配置 Suricata 路径与规则目录)",
-    "default_enabled": false,
-    "heavy": true
-  },
-  {
-    "id": "ntlm",
-    "name": "NTLM",
-    "group": "threat",
-    "description": "NTLM 认证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "kerberos",
-    "name": "Kerberos",
-    "group": "threat",
-    "description": "Kerberos 认证",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ldap",
-    "name": "LDAP",
-    "group": "threat",
-    "description": "LDAP 目录操作",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ldap_seal",
-    "name": "LDAP/ADWS 解密",
-    "group": "threat",
-    "description": "LDAP SASL/GSS-API Privacy · NTLMSSP SEAL 解密 · unicodePwd 修改提取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "smb",
-    "name": "SMB / SMB2/3",
-    "group": "threat",
-    "description": "SMB 文件共享、SMB2/SMB3 会话与加密 Transform 识别",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "smb3",
-    "name": "SMB2/3 解密",
-    "group": "threat",
-    "description": "SMB2/3 Transform 解密 · PTH 横向移动 · 文件 carve",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "winrm",
-    "name": "WinRM 解密",
-    "group": "threat",
-    "description": "NTLMSSP SEAL 解密 · SOAP 命令还原（/wsman POST）",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "ad_domain",
-    "name": "AD 域攻击",
-    "group": "threat",
-    "description": "Active Directory 攻击",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "tunnel",
-    "name": "隧道检测",
-    "group": "files",
-    "description": "VPN/隧道协议检测",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "usb_keyboard",
-    "name": "USB 键盘",
-    "group": "files",
-    "description": "HID 键盘击键还原",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "usb_mouse",
-    "name": "USB 鼠标",
-    "group": "files",
-    "description": "鼠标轨迹重建",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "usb_hid_reports",
-    "name": "USB HID 通用",
-    "group": "files",
-    "description": "数位板 / 触控笔 / 手柄 report 分类与轨迹/axis 提取",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "gamepad",
-    "name": "游戏手柄",
-    "group": "files",
-    "description": "XInput / GIP / DualSense / 蓝牙手柄解码，摇杆轨迹、按键序列与震动信道",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "file_carving",
-    "name": "文件雕刻",
-    "group": "files",
-    "description": "流内文件提取（结果页按需运行）",
-    "default_enabled": true,
-    "heavy": false
-  },
-  {
-    "id": "entropy",
-    "name": "熵分析",
-    "group": "files",
-    "description": "数据包熵值分布（结果页按需运行）",
-    "default_enabled": true,
-    "heavy": false
-  }
+ {
+  "id": "wireshark_adapter",
+  "name": "Wireshark 适配",
+  "group": "overview",
+  "description": "用 tshark dissector 盘点未适配协议, 并给出解密/爆破入口",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "asset_profile",
+  "name": "资产画像",
+  "group": "overview",
+  "description": "按主机 / 网站 / 网络设备汇总 IP、MAC、主机名、角色、开放端口与活跃时间（关联 ARP、DHCP、NBNS、DNS、HTTP、TLS SNI、NTLM、CDP）",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "capture_correlation",
+  "name": "多点时钟与会话",
+  "group": "overview",
+  "description": "按需读取原始捕获接口，拟合分段时钟，关联输入与主机见证，核对 SCTP I-DATA / I-FORWARD-TSN 的 MID、FSN 与回绕证据",
+  "default_enabled": false,
+  "heavy": true
+ },
+ {
+  "id": "packet_loss",
+  "name": "丢包分析",
+  "group": "overview",
+  "description": "TCP 重传/缺失与丢包位置（与 Wireshark 专家信息一致）、RTP 序号丢包、Ping 无应答",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "arp",
+  "name": "ARP",
+  "group": "network",
+  "description": "ARP 欺骗/风暴",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "icmp",
+  "name": "ICMP",
+  "group": "network",
+  "description": "ICMP 消息分析",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "dhcp",
+  "name": "DHCP",
+  "group": "network",
+  "description": "DHCP/BOOTP 设备 + 租约重构 + 流氓服务器/饥饿/主机名注入",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "dhcpv6",
+  "name": "DHCPv6",
+  "group": "network",
+  "description": "RFC 8415 IPv6 DHCP 13 种消息类型, IA_NA/IA_PD/IAADDR 租约 + Client/Server DUID + DNS Servers + Vendor Class",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "dns",
+  "name": "DNS",
+  "group": "network",
+  "description": "DNS 查询与应答",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ntp",
+  "name": "NTP",
+  "group": "network",
+  "description": "NTP v3/v4 + Mode 6/7 控制包, monlist 放大攻击 (CVE-2013-5211) + 时间偏差",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "lldp",
+  "name": "LLDP",
+  "group": "network",
+  "description": "IEEE 802.1AB L2 邻居发现, Chassis/Port ID + System Name/Description + 管理地址 + LLDP-MED VoIP VLAN",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ssdp",
+  "name": "SSDP / UPnP",
+  "group": "network",
+  "description": "UDP/1900 多播 UPnP 发现, M-SEARCH/NOTIFY alive/byebye + LOCATION URL + SERVER 固件版本",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "stun",
+  "name": "STUN / TURN",
+  "group": "network",
+  "description": "RFC 5389 magic-cookie 检测（不依赖端口） + Binding/Allocate/Refresh/ChannelBind + XOR-MAPPED-ADDRESS / USERNAME / SOFTWARE / MESSAGE-INTEGRITY",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "network_control",
+  "name": "路由控制面",
+  "group": "network",
+  "description": "STP/LLDP/CDP/LACP/UDLD/DTP/VTP/IS-IS/OSPF/BGP/EIGRP/RIP/HSRP/VRRP/GLBP/PIM/IGMP/BFD/MPLS/GRE/ERSPAN/L2TP/PPPoE 路由与控制面",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ospf",
+  "name": "OSPF 路由协议",
+  "group": "network",
+  "description": "IP 协议 89 深度解码, 网段网络类型推断(广播/P2P/NBMA/P2MP) + LSDB 重建 + 明文口令与 MD5 摘要提取 + 序列号重放/提前老化/默认路由注入检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cdp",
+  "name": "CDP 思科发现协议",
+  "group": "network",
+  "description": "原生 TLV 解码(不依赖 tshark), 邻居/端口/IOS 版本/平台/管理地址/Native VLAN/VTP 域, 指纹泄露与邻居泛洪、伪造检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "loopback",
+  "name": "以太网环回 (LOOP/MOP)",
+  "group": "network",
+  "description": "EtherType 0x9000 自寻址保活清点接口(含不跑 IP 的接口) + 保活中断即链路闪断 + 转发链二层环路放大 + 填充区隐蔽信道; 附带解码 Wireshark 不解的 DEC MOP 0x6001/0x6002",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "zabbix",
+  "name": "Zabbix 监控",
+  "group": "network",
+  "description": "TCP 10050/10051 的 ZBXD 帧解码(含 zlib 压缩与大包变体), 代理配置推送展开成主机/监控项/宏, 并抽出其中的明文凭据(TLS PSK、IPMI 口令、SNMPv3 口令、宏值)与高风险监控项",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "network_services",
+  "name": "网络服务",
+  "group": "network",
+  "description": "SSDP/WS-Discovery/STUN/PCP/OCSP/NetFlow/IPMI/TACACS+/LDP/IPP/LPD/HKP/Zabbix/WHOIS/echo/discard/daytime/chargen/time/Wake-on-LAN",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "network_facts",
+  "name": "网络设备取证",
+  "group": "network",
+  "description": "思科网络设备取证(tshark)— 独立子页签:CDP 邻居 / STP-PVST 根桥与拓扑变化 / HSRP 组 / ICMPv6 邻居发现 / SNMP 接口查询 / TFTP 恢复的设备配置(NVRAM·RADIUS·NTP·SNMP)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "radius",
+  "name": "RADIUS",
+  "group": "network",
+  "description": "Access-Request/Accept/Reject + EAP, 凭据爆破/PAP/弱共享密钥",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ike",
+  "name": "IKE / IPsec",
+  "group": "network",
+  "description": "IKEv1/v2 + Aggressive Mode PSK + 弱算法 (DES/3DES/MD5/DH 1-2-5)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "udp",
+  "name": "UDP",
+  "group": "network",
+  "description": "UDP 流量与异常检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "kcp",
+  "name": "KCP",
+  "group": "network",
+  "description": "KCP 协议",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "lan_naming",
+  "name": "NBNS / LLMNR",
+  "group": "network",
+  "description": "NBT-NS / LLMNR 解析 + 投毒 + Responder/Inveigh bait 命中",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "vpn",
+  "name": "VPN",
+  "group": "network",
+  "description": "WireGuard/OpenVPN/IPSec",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "wireguard",
+  "name": "WireGuard",
+  "group": "network",
+  "description": "WireGuard UDP 形态指纹 + 重握手风暴",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "tunnel_decap",
+  "name": "Geneve / VXLAN 隧道",
+  "group": "network",
+  "description": "VXLAN (UDP/4789) + Geneve (UDP/6081) 解包: 外层 5 元组 + VNI + 内层协议 + 内层 IP 样本",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "port_scan",
+  "name": "端口扫描",
+  "group": "network",
+  "description": "端口扫描检测 (SYN/FIN/XMAS/NULL)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "http",
+  "name": "HTTP",
+  "group": "webapp",
+  "description": "HTTP 请求/响应/文件",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "http_objects",
+  "name": "HTTP 对象",
+  "group": "webapp",
+  "description": "从 HTTP 流提取文件",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "quic",
+  "name": "QUIC",
+  "group": "webapp",
+  "description": "QUIC/HTTP3",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "grpc",
+  "name": "gRPC / HTTP2",
+  "group": "webapp",
+  "description": "HTTP/2 gRPC 服务路径、状态码、h2c 明文、消息尺寸与元数据风险",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "rtsp",
+  "name": "RTSP",
+  "group": "webapp",
+  "description": "IP 摄像头控制平面, 默认凭据 + 401 暴破 + SDP",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "rtmp",
+  "name": "RTMP",
+  "group": "webapp",
+  "description": "直播推流, AMF0 命令 + Stream Key 提取 + 推流劫持",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "sip",
+  "name": "SIP",
+  "group": "webapp",
+  "description": "SIP/RTP VoIP",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "video_streams",
+  "name": "视频流 (MPEG-TS / H.264)",
+  "group": "webapp",
+  "description": "MPEG-TS PAT/PMT, H.264 NAL 单元分类, SPS 解码分辨率与 profile/level",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mqtt",
+  "name": "MQTT",
+  "group": "webapp",
+  "description": "MQTT 消息",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "coap",
+  "name": "CoAP",
+  "group": "webapp",
+  "description": "CoAP IoT 请求/响应, Observe/Blockwise, 代理/写操作/组播扫描",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "irc",
+  "name": "IRC",
+  "group": "webapp",
+  "description": "IRC 聊天/C2 信道",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "wechat",
+  "name": "微信 (MMTLS)",
+  "group": "webapp",
+  "description": "微信自有的 MMTLS 协议(443 上跑的不是 TLS, 版本号 0xF104): 记录层拆分、短连接 HTTP 信封(会话号/X-Online-Host/上传下载字节数)、握手里的明文时间戳与 X25519 公钥、客户端内置固定密钥指纹",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "qq",
+  "name": "腾讯 QQ (QQNT)",
+  "group": "webapp",
+  "description": "QQ 自有 MSF/SSO 长连接帧解析(端口是 80/443/8080, 不是 HTTP 也不是 TLS): 明文 QQ 号、encrypt_type=0x02 的全零密钥 TEA 解密还原登录握手与设备指纹(GUID/QIMEI/客户端与系统版本)、SSO 命令清单、明文 HTTP 头像请求与腾讯服务端点",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cms",
+  "name": "CMS 识别",
+  "group": "webapp",
+  "description": "Web 框架指纹",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "smtp",
+  "name": "SMTP",
+  "group": "remote",
+  "description": "SMTP 邮件与凭证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "imap",
+  "name": "IMAP",
+  "group": "remote",
+  "description": "IMAP 邮件收取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "pop3",
+  "name": "POP3",
+  "group": "remote",
+  "description": "POP3 邮件收取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ftp",
+  "name": "FTP",
+  "group": "remote",
+  "description": "FTP 传输与凭证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "tftp",
+  "name": "TFTP",
+  "group": "remote",
+  "description": "TFTP 文件传输",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ssh",
+  "name": "SSH / 国密 CSSH",
+  "group": "remote",
+  "description": "SSH 握手、GM/T 0129 协商、SM2/SM4 解密与认证检查",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "telnet",
+  "name": "Telnet",
+  "group": "remote",
+  "description": "Telnet 会话与凭证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "rdp",
+  "name": "RDP",
+  "group": "remote",
+  "description": "RDP 远程桌面",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "vnc",
+  "name": "VNC / RFB",
+  "group": "remote",
+  "description": "VNC/RFB (5900) 与 noVNC/PVE WebSocket 远程桌面握手、DES 挑战验证、键鼠/剪贴板与操作画面回放",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "snmp",
+  "name": "SNMP",
+  "group": "remote",
+  "description": "v1/v2c/v3 BER + Community 提取 + 默认凭据/暴破/敏感 OID/Cisco config-copy 写",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "syslog",
+  "name": "Syslog",
+  "group": "remote",
+  "description": "RFC 3164 + 5424 双格式, 日志注入/凭据外泄/级别异常",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "rmcp",
+  "name": "RMCP+ / IPMI",
+  "group": "remote",
+  "description": "IPMI 1.5/2.0 RMCP+, RAKP 哈希提取与离线破解 (CVE-2013-4786) + SOL 串口解密",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mysql",
+  "name": "MySQL",
+  "group": "database",
+  "description": "MySQL/MSSQL 查询",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "postgresql",
+  "name": "PostgreSQL",
+  "group": "database",
+  "description": "PostgreSQL 查询, 会话与认证凭据",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mongodb",
+  "name": "MongoDB",
+  "group": "database",
+  "description": "MongoDB 查询",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "redis",
+  "name": "Redis",
+  "group": "database",
+  "description": "Redis 命令",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "opcua",
+  "name": "OPC UA",
+  "group": "ics_iot",
+  "description": "opc.tcp 二进制协议解码: 安全通道与 SecurityPolicy 分级(None/已弃用/当前推荐)、服务调用(Read/Write/Call/Browse/订阅)、会话与用户身份令牌(策略为 None 时可直接读出用户名口令)、端点 URL 与证书尺寸",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mctp",
+  "name": "MCTP / NVMe-MI",
+  "group": "ics_iot",
+  "description": "服务器带外管理总线(不走 IP): Linux cooked(0x00FA) 与 I2C/SMBus 两种封装、多包重组、MCTP 控制命令与 NVMe-MI/Admin 命令解码、端点清点, 并标记格式化/Sanitize/固件提交这类破坏性命令与缺失的 SPDM 认证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "zigbee",
+  "name": "Zigbee / 802.15.4",
+  "group": "ics_iot",
+  "description": "智能家居无线抓包(DLT 195/215/230/283, 不走 IP): 802.15.4 MAC 与 Zigbee NWK/APS/ZCL/ZDP 全层解码, 用网络密钥做 AES-CCM* 解密(密钥可手填、自动读取抓包同目录的 key.txt, 或从空中传输的 Transport Key 里恢复), 还原设备清单与角色、开关/亮度/色温/温湿度等属性时间线、门锁 PIN、Touchlink 与帧计数器倒退(重放)痕迹; 同时识别 Thread / 6LoWPAN",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "modbus",
+  "name": "Modbus",
+  "group": "ics_iot",
+  "description": "Modbus/ICS 工控协议",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "iec104",
+  "name": "IEC 60870-5-104",
+  "group": "ics_iot",
+  "description": "电力 SCADA 协议 (TCP 2404, 含 IOA 自动重组)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cotp",
+  "name": "COTP / TPKT",
+  "group": "ics_iot",
+  "description": "ISO-on-TCP 传输层, CR/CC/DT、TSAP、TPDU、S7 payload 形态与 CTF 载荷",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "s7",
+  "name": "S7Comm / 西门子",
+  "group": "ics_iot",
+  "description": "TPKT+COTP+S7, PLC Stop / Block 下载-上传 / Write Var / SZL CPU 信息",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mms",
+  "name": "IEC 61850 MMS",
+  "group": "ics_iot",
+  "description": "ISO 9506 变电站 MMS (TCP/102): 对象模型(逻辑设备/节点/数据)、getNameList/read/write、文件服务(目录/open/read/close)与「谎报长度藏数据」文件还原",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "dnp3",
+  "name": "DNP3",
+  "group": "ics_iot",
+  "description": "DNP3 SCADA 读写/Select/Operate/Restart/Unsolicited Response 检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "bacnet",
+  "name": "BACnet/IP",
+  "group": "ics_iot",
+  "description": "BACnet 楼宇自控 Who-Is/I-Am、Read/WriteProperty、Reinitialize/DCC 命令",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ethernetip",
+  "name": "EtherNet/IP",
+  "group": "ics_iot",
+  "description": "EtherNet/IP + CIP 会话、ListIdentity、Read/Write Tag、Forward Open",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "omron_fins",
+  "name": "Omron FINS",
+  "group": "ics_iot",
+  "description": "欧姆龙 PLC FINS/TCP/FINS/UDP, 控制器型号、内存读写和异常命令",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "profinet",
+  "name": "PROFINET DCP / RT",
+  "group": "ics_iot",
+  "description": "EtherType 0x8892, DCP 站名/IP/设备发现 + Set 改名/改 IP + RT cyclic 计数",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "goose",
+  "name": "IEC 61850 GOOSE",
+  "group": "ics_iot",
+  "description": "EtherType 0x88B8 变电站事件总线, BER goosePdu + 数据集解码、控制块归组、stNum 回退/重放、伪造发布者、仿真位与数据集结构漂移隐写提取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "lte",
+  "name": "LTE / EPC 信令",
+  "group": "ics_iot",
+  "description": "S1AP / NAS-EPS / Diameter S6a / GTPv2-C 控制面 (MME / HSS / S-GW)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "sim_card",
+  "name": "SIM / UICC 卡接口",
+  "group": "ics_iot",
+  "description": "GSMTAP (UDP/4729) 承载的 ISO 7816 APDU: 3GPP 文件目录与 EF 内容解码 (ICCID/IMSI/SPN/短信中心/紧急号码/PLMN 选择表), 位置上下文 (TMSI/GUTI/LAI/TAI), 卡上密钥 (Kc/CK/IK/K_ASME), PIN 重试计数与卡应用工具箱 (STK) 会话",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "wifi",
+  "name": "Wi-Fi (802.11)",
+  "group": "ics_iot",
+  "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / 探针 PNL / Deauth 攻击",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "bluetooth",
+  "name": "蓝牙",
+  "group": "ics_iot",
+  "description": "HCI/L2CAP/ATT/GATT/OBEX/SMP 轻量识别, OBEX 文件/PIN/Nordic UART/公钥候选",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "bluetooth_le",
+  "name": "蓝牙 BLE 广播",
+  "group": "ics_iot",
+  "description": "btmon 适配器溯源(BD_ADDR/总线/HCI 厂商) + BLE 广播设备清单, 广播字段解码与仿冒识别",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "can_pcap",
+  "name": "CAN bus (PCAP)",
+  "group": "ics_iot",
+  "description": "SocketCAN linktype 227-229, UDS/OBD-II + ECU Reset + 总线泛洪",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "gnss_track",
+  "name": "GNSS / 地图轨迹",
+  "group": "ics_iot",
+  "description": "NMEA 0183 / 北斗短报文 ($GxGGA/$GxRMC/$GxGLL/$PTXT/$PBDSS) 与 GPX/KML 地图轨迹解码, 自动还原经纬度规则点阵绘制的文字或 Flag",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "mavlink",
+  "name": "MAVLink 无人机",
+  "group": "ics_iot",
+  "description": "MAVLink v1/v2 无人机遥测、三维航迹重建、MISSION 航点劫持审计、STATUSTEXT 告警与 FILE_TRANSFER_PROTOCOL (BBX1 黑匣子) 文件重组解压",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "someip",
+  "name": "SOME/IP 车载以太网",
+  "group": "ics_iot",
+  "description": "AUTOSAR SOME/IP 服务调用与事件通知、SOME/IP-SD 服务发现 (Offer/StopOffer)、SOME/IP-TP 分片重组、VIN/ECU 提取与幽灵服务劫持检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "dicom",
+  "name": "DICOM",
+  "group": "ics_iot",
+  "description": "医学影像协议 (CT/MRI/X光)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "hl7",
+  "name": "HL7",
+  "group": "ics_iot",
+  "description": "医疗数据交换 (HL7 v2)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "private_protocols",
+  "name": "私有协议",
+  "group": "ics_iot",
+  "description": "非标准 EtherType / raw data 流量的通用指纹、字符串/JSON/TLV/候选密钥提取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "pn_ptcp",
+  "name": "PN-PTCP",
+  "group": "ics_iot",
+  "description": "PROFINET 精密时钟同步 (IEEE 1588 变体): Sync/Announce/FollowUp/DelayReq/DelayResp + 主从角色 + 子域 UUID + 多主时钟告警",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "sqli",
+  "name": "SQL 注入",
+  "group": "attack",
+  "description": "SQL 注入流量检测与提取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "webshell",
+  "name": "Webshell",
+  "group": "attack",
+  "description": "Webshell 流量检测 (含 sqli/cmdi/xss/xxe/ssrf/upload/ssti/deserialize 子检测)",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cmdi",
+  "name": "命令注入",
+  "group": "attack",
+  "description": "OS command injection 检测（shell metacharacters / RCE payload / response 中的 uid/gid 回显）",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "var_overwrite",
+  "name": "变量覆盖",
+  "group": "attack",
+  "description": "PHP 超全局变量覆盖（_SESSION/_COOKIE/GLOBALS 参数注入）—— register_globals / extract() 类漏洞造出的认证态伪造",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "crs",
+  "name": "OWASP CRS",
+  "group": "attack",
+  "description": "OWASP ModSecurity Core Rule Set 规则匹配（SQLi/XSS/RCE/LFI/RFI/PHP/Java/扫描器/协议攻击 等规则族, 默认关闭, 需手动勾选）",
+  "default_enabled": false,
+  "heavy": true
+ },
+ {
+  "id": "web_brute_force",
+  "name": "Web 后台爆破",
+  "group": "attack",
+  "description": "登录爆破识别 (Basic Auth + Form + JSON), 自动定位成功凭证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "secrets",
+  "name": "泄露秘钥扫描",
+  "group": "attack",
+  "description": "响应里的 API key / cloud cred / DB 串 / PEM 私钥",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "reverse_shell",
+  "name": "反弹 Shell",
+  "group": "attack",
+  "description": "明文 bash -i / nc -e + cron/sudoers/authorized_keys 持久化",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "scanner",
+  "name": "扫描器识别",
+  "group": "attack",
+  "description": "gobuster/dirb/ffuf/nikto/sqlmap UA + 行为指纹",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "app_server_abuse",
+  "name": "应用后台滥用",
+  "group": "attack",
+  "description": "Tomcat Manager / Jenkins Script / WP 插件 上传识别",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "idor",
+  "name": "IDOR / 越权",
+  "group": "attack",
+  "description": "JWT 解码 + 跨 tenant 资源访问检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "clickfix",
+  "name": "ClickFix 钓鱼",
+  "group": "attack",
+  "description": "SmartApeSG / 伪 Cloudflare CAPTCHA → 剪贴板 PowerShell → ZIP loader 链解析 + IOC 命中",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "upload_spoof",
+  "name": "上传仿冒",
+  "group": "attack",
+  "description": "声明 .png 实际是 PHP/ZIP/PE 的多态上传",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "websocket",
+  "name": "WebSocket",
+  "group": "attack",
+  "description": "RFC 6455 帧分析, CSWSH/credential leak/smuggling/C2 beaconing",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "graphql",
+  "name": "GraphQL",
+  "group": "attack",
+  "description": "GraphQL 注入 / introspection 滥用 / nesting DoS",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "tls",
+  "name": "TLS/SSL",
+  "group": "threat",
+  "description": "TLS 握手, JA3/JA3S/JA4/JA4S 指纹",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cookie",
+  "name": "Cookie",
+  "group": "threat",
+  "description": "Cookie 分析",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "flags",
+  "name": "Flag 检测",
+  "group": "threat",
+  "description": "CTF Flag 多编码检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "c2",
+  "name": "C2 信标",
+  "group": "threat",
+  "description": "C2 信标行为检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cs_beacon",
+  "name": "CS Beacon",
+  "group": "threat",
+  "description": "Cobalt Strike Beacon 解密",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cs_callback",
+  "name": "CS Beacon 回调",
+  "group": "threat",
+  "description": "Cobalt Strike 心跳 + .beacon_keys 解密",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "modern_c2",
+  "name": "现代 C2 框架",
+  "group": "threat",
+  "description": "HTTP / TLS / 原始 TCP C2 指纹 + DNS-as-C2 + 云平台 (Discord/Telegram/GitHub) C2 滥用",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "c2_sessions",
+  "name": "C2 会话解析",
+  "group": "threat",
+  "description": "NimPlant / Villain / CALDERA / AdaptixC2 / FudgeC2 / Empire / TrevorC2 / Tuoni / SharpC2 / Mythic / Merlin / BRC4 / Havoc 会话深度解析（提取 agent ID、AES 密钥、Authorization 三元组、X-Beacon-Id 等），+ TLS 隧道与原始 TCP 框架元数据",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "cn_rat",
+  "name": "国产远控分析",
+  "group": "threat",
+  "description": "国产远控家族分类分析(按家族逐个识别, 记录带家族标注)。当前支持 xy 系(未定名, 与灰鸽子/大灰狼同代): 整条信道被单字节仿射掩码(异或+加法)盖住, 掩码由报文头解出而非预置, 解出后还原上线包(主机名/用户名/版本/木马落地路径)、远程 CMD 会话、聊天、剪贴板窃取与下发的插件 DLL",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "vshell",
+  "name": "vshell C2",
+  "group": "threat",
+  "description": "vshell（nps 系国产 C2）任意端口识别：encrypted-stream 帧指纹 + nonce 方向位 + 握手长度签名；抓到植入体下载时解出 XOR 编码的二进制并提取内嵌配置（server / vkey / salt），再用 salt 解密全部会话，还原上线主机、mux 隧道与操作端每条指令",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "fake_smb_c2",
+  "name": "伪 SMB C2",
+  "group": "threat",
+  "description": "伪装在 445/139 端口的 C2 信道识别：非真实 SMB（无 \\xffSMB/\\xfeSMB 头）、假日志行框包装的加密载荷，抽取 blob",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "fake_tls",
+  "name": "伪 TLS (443)",
+  "group": "threat",
+  "description": "443 端口上并非 TLS 的流量：首个客户端报文缺少合法 TLS 记录头。识别明文 HTTP 冒充 HTTPS（抽取 Host/URI）与无法识别的非 TLS 二进制协议",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "xor_payload",
+  "name": "XOR 解混淆",
+  "group": "threat",
+  "description": "单字节 XOR 混淆载荷：对 TCP/UDP（含 HTTP body）做 0 到 255 全爆破，按字符频率与跨包一致性还原未知密钥并解出明文",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "proxy_tunnels",
+  "name": "代理隧道",
+  "group": "threat",
+  "description": "Shadowsocks / VMess / V2Ray / opaque proxy tunnel 指纹",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "udp_exfil",
+  "name": "UDP 隐通道",
+  "group": "threat",
+  "description": "高密度等长 UDP 包流（多播 SSDP / mDNS / 自定义端口）：先按载荷长度分类，再剥掉包内 1/2/4 字节序号按号重排（同流的诱饵包因此不会混进来），以及按帧序拼接 + base64/hex 解码 + 尾部 ASCII 提取 + 嵌入文件魔数识别。专治 \"一堆 UDP 包藏一个文件 / 密码 / Flag\" 的套路。",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "client_crypto",
+  "name": "客户端加密",
+  "group": "threat",
+  "description": "页面自带的加密配方：响应头声明的算法、脚本里的密钥/IV 字面量，配上抓包里的密文，直接给出解密后的明文。密钥的 base64 / hex / 原文三种写法都会按合法密钥长度自动判读。",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "jndi",
+  "name": "JNDI / Log4Shell",
+  "group": "threat",
+  "description": "Log4Shell ${jndi:...} 注入扫描 (URI/Header/Body), 4 类协议 (LDAP/RMI/DNS/IIOP) + 混淆解码",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "yinhu",
+  "name": "银狐流量分析",
+  "group": "threat",
+  "description": "winos 4.0 / gh0st 0.0.1 银狐 RAT 帧识别 + XOR 解密",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "threat_intel",
+  "name": "威胁情报",
+  "group": "threat",
+  "description": "IP 信誉, IOC 匹配",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "k8s",
+  "name": "Kubernetes",
+  "group": "threat",
+  "description": "K8s API 流量",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "attack_timeline",
+  "name": "攻击时间线",
+  "group": "threat",
+  "description": "MITRE ATT&CK 映射 (默认关闭, 需手动勾选)",
+  "default_enabled": false,
+  "heavy": true
+ },
+ {
+  "id": "suricata",
+  "name": "Suricata IDS",
+  "group": "threat",
+  "description": "调用外部 Suricata 引擎按规则库检测并汇总告警 (默认关闭, 需手动勾选; 需在设置中配置 Suricata 路径与规则目录)",
+  "default_enabled": false,
+  "heavy": true
+ },
+ {
+  "id": "ntlm",
+  "name": "NTLM",
+  "group": "threat",
+  "description": "NTLM 认证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "kerberos",
+  "name": "Kerberos",
+  "group": "threat",
+  "description": "Kerberos 认证",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ldap",
+  "name": "LDAP",
+  "group": "threat",
+  "description": "LDAP 目录操作",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ldap_seal",
+  "name": "LDAP/ADWS 解密",
+  "group": "threat",
+  "description": "LDAP SASL/GSS-API Privacy · NTLMSSP SEAL 解密 · unicodePwd 修改提取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "smb",
+  "name": "SMB / SMB2/3",
+  "group": "threat",
+  "description": "SMB 文件共享、SMB2/SMB3 会话与加密 Transform 识别",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "smb3",
+  "name": "SMB2/3 解密",
+  "group": "threat",
+  "description": "SMB2/3 Transform 解密 · PTH 横向移动 · 文件 carve",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "winrm",
+  "name": "WinRM 解密",
+  "group": "threat",
+  "description": "NTLMSSP SEAL 解密 · SOAP 命令还原（/wsman POST）",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "ad_domain",
+  "name": "AD 域攻击",
+  "group": "threat",
+  "description": "Active Directory 攻击",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "tunnel",
+  "name": "隧道检测",
+  "group": "files",
+  "description": "VPN/隧道协议检测",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "usb_keyboard",
+  "name": "USB 键盘",
+  "group": "files",
+  "description": "HID 键盘击键还原",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "usb_mouse",
+  "name": "USB 鼠标",
+  "group": "files",
+  "description": "鼠标轨迹重建",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "usb_hid_reports",
+  "name": "USB HID 通用",
+  "group": "files",
+  "description": "数位板 / 触控笔 / 手柄 report 分类与轨迹/axis 提取",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "gamepad",
+  "name": "游戏手柄",
+  "group": "files",
+  "description": "XInput / GIP / DualSense / 蓝牙手柄解码，摇杆轨迹、按键序列与震动信道",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "file_carving",
+  "name": "文件雕刻",
+  "group": "files",
+  "description": "流内文件提取（结果页按需运行）",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "entropy",
+  "name": "熵分析",
+  "group": "files",
+  "description": "数据包熵值分布（结果页按需运行）",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
+  "id": "covert_channel",
+  "name": "Covert Channels",
+  "group": "tunnel",
+  "description": "侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序",
+  "default_enabled": true,
+  "heavy": false
+ }
 ]
