@@ -71,19 +71,30 @@ fn follow_stream_segments_op(args:&serde_json::Value)->Result<serde_json::Value>
 
 fn render_usb_mouse_op(args:&serde_json::Value)->Result<serde_json::Value>{
     let db=open_db(args)?;let sid=arg_str(args,&["session_id","session"])?;
-    let mods=db.load_module_results(&sid)?;
+    // parse usb packets directly for full fidelity (module output truncates)
+    let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|CoreError::Database(e.to_string()))?;
+    let rows=stmt.query_map(rusqlite::params![sid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|CoreError::Database(e.to_string()))?;
     let mut events=Vec::new();
-    if let Some(arr)=mods.as_array(){
-        for m in arr{
-            if m["module_id"].as_str()==Some("usb_mouse")||m["module_id"].as_str()==Some("usb_hid_reports"){
-                if let Some(ev)=m["data"]["events"].as_array(){events=ev.clone();break}
-                // data stored directly as result json in some paths
+    for r in rows{
+        let (pn,p,sumtxt)=r.map_err(|e|CoreError::Database(e.to_string()))?;
+        let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+        let transfer=sum["usbpcap_transfer"].as_i64().unwrap_or(-1);
+        let endpoint=sum["usbpcap_endpoint"].as_i64().unwrap_or(-1);
+        if transfer>=0{
+            let is_interrupt=transfer==1;
+            let in_dir=endpoint<0||endpoint>=0x80;
+            if !is_interrupt||!in_dir{continue}
+            if p.len()==8&&p[0]==0x80&&(p[1]==6||p[1]==9){continue}
+        }
+        if p.len()>=3&&p.len()<=8{
+            let buttons=p[0] as i64;let x=p[1] as i8 as i64;let y=p[2] as i8 as i64;
+            if x!=0||y!=0||buttons!=0{
+                events.push(json!({"packet_no":pn,"buttons":buttons,"dx":x,"dy":y}));
             }
         }
     }
     if events.is_empty(){
-        // fallback: query usb packets directly is complex; report empty
-        return Ok(json!({"error":"no usb mouse events found in module results","hint":"run full analysis first"}));
+        return Ok(json!({"error":"no usb mouse movement packets found","hint":"capture may not contain usb mouse traffic"}));
     }
     // integrate movement; draw only while left button (bit0) pressed; also record all positions
     let mut x=0f64;let mut y=0f64;
@@ -97,8 +108,9 @@ fn render_usb_mouse_op(args:&serde_json::Value)->Result<serde_json::Value>{
         x+=dx;y+=dy;
         minx=minx.min(x);miny=miny.min(y);maxx=maxx.max(x);maxy=maxy.max(y);
         let big_jump=dx.abs()>20.0||dy.abs()>20.0;
-        let drawing=if any_button{btn&1==1}else{!big_jump};
-        if drawing&&!big_jump{
+        // continuous-drawing model: movement IS the drawing; breaks on teleports and click lifts
+        let drawing=!big_jump&&btn==0;
+        if drawing{
             cur.push((x,y));
         }else{
             if cur.len()>1{strokes.push(std::mem::take(&mut cur))}else{cur.clear()}
