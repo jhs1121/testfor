@@ -358,7 +358,11 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
             for (key,vals) in map{
                 if vals.len()<12{continue}
                 let uniq:std::collections::BTreeSet<u8>=vals.iter().copied().collect();
-                if uniq.len()<4{continue} // constant fields aren't channels
+                if uniq.len()<8{continue} // real messages have byte variety; constant-ish fields are noise
+                // filter long repeated runs (natural constant fields like fixed TTL/seq)
+                let mut maxrun=1usize;let mut run=1usize;
+                for w in vals.windows(2){if w[0]==w[1]{run+=1;maxrun=maxrun.max(run)}else{run=1}}
+                if maxrun*2>vals.len(){continue}
                 // skip natural incrementing counters (ip_id/seq increment by small constant deltas)
                 let incr=vals.windows(2).filter(|w|{let d=(w[1] as i32)-(w[0] as i32);(1..=4).contains(&d)}).count();
                 if incr*5>vals.len().saturating_sub(1)*4{continue}
