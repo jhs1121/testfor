@@ -152,7 +152,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 6. Suricata 模块只有在本机安装/配置 Suricata 后可用，默认关闭。
 7. YARA 已接入完整 yara-x 引擎；Sigma 为简化 YAML 引擎（单 selection 条件），完整多条件逻辑尚未实现。
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
-9. SMB3 密钥派生已实现，但 SMB2 加密消息本体 AES-CCM 解密还需借助 tshark（密钥表已可生成）。
+9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
 10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；无线/游戏/医疗协议多数仍是识别级。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 

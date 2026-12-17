@@ -659,19 +659,34 @@ impl PcapAnalyzer for S7Analyzer{
                     let rosctr=payload[pos+1];
                     let rname=match rosctr{1=>"job",2=>"ack",3=>"ack_data",7=>"userdata",x=>"unknown"};
                     *rosctr_counts.entry(rname.to_string()).or_insert(0)+=1;
-                    let pdu_ref=u16::from_be_bytes([payload[pos+6],payload[pos+7]]);
-                    let param_len=u16::from_be_bytes([payload[pos+8],payload[pos+9]]) as usize;
-                    let mut msg=json!({"packet_no":pn,"rosctr":rname,"pdu_reference":pdu_ref,"param_len":param_len});
-                    if rosctr==1&&payload.len()>pos+12{
-                        let func=payload[pos+12];
+                    let pdu_ref=u16::from_be_bytes([payload[pos+4],payload[pos+5]]);
+                    let param_len=u16::from_be_bytes([payload[pos+6],payload[pos+7]]) as usize;
+                    let data_len=u16::from_be_bytes([payload[pos+8],payload[pos+9]]) as usize;
+                    let mut msg=json!({"packet_no":pn,"rosctr":rname,"pdu_reference":pdu_ref,"param_len":param_len,"data_len":data_len});
+                    if rosctr==1&&payload.len()>pos+10{
+                        let func=payload[pos+10];
                         msg["function"]=json!(match func{0x04=>"read_var",0x05=>"write_var",0x1a=>"request_download",0x1b=>"download_block",0x1c=>"download_end",0x1d=>"start_upload",0x1e=>"upload",0x1f=>"end_upload",0x28=>"plc_control",0x29=>"plc_stop",0xf0=>"setup_communication",x=>"other"});
                         if func==0x04||func==0x05{
-                            let param=&payload[pos+12..payload.len().min(pos+12+param_len)];
-                            let text=String::from_utf8_lossy(param);
-                            if let Some(dbstart)=text.find("DB"){
-                                msg["db_hint"]=json!(text[dbstart..text.len().min(dbstart+12)].trim_end_matches(|c:char|!c.is_ascii_alphanumeric()&&c!='.').to_string())
+                            let param=&payload[pos+10..payload.len().min(pos+10+param_len+2)];
+                            let mut items=Vec::new();
+                            if param.len()>=2{
+                                let count=param[1] as usize;
+                                let mut ip=2usize;
+                                for _ in 0..count{
+                                    if ip+12>param.len(){break}
+                                    let syntaxid=param[ip+2];
+                                    let area=param[ip+8];
+                                    let dbnum=u16::from_be_bytes([param[ip+6],param[ip+7]]);
+                                    let addr=((param[ip+9] as u32)<<16)|((param[ip+10] as u32)<<8)|(param.get(ip+11).copied().unwrap_or(0) as u32);
+                                    let area_name=match area{0x81=>"inputs",0x82=>"outputs",0x83=>"flags",0x84=>"db",0x1c=>"counter",0x1d=>"timer",_=>"other"};
+                                    let bit=addr&7;let byte=addr>>3;
+                                    let addr_text=if area==0x84{format!("DB{}.DB{}{}{}",dbnum,if syntaxid==0x10||syntaxid==0x02{"X"}else{"B"},byte,if syntaxid==0x10{format!(".{}",bit)}else{String::new()})}else{format!("{} byte {}",area_name,byte)};
+                                    items.push(json!({"area":area_name,"db":dbnum,"address":addr_text}));
+                                    ip+=12;
+                                }
                             }
-                            jobs.push(msg.clone())
+                            if !items.is_empty(){msg["items"]=json!(items);}
+                            jobs.push(msg.clone());
                         }
                     }
                     messages.push(msg);
@@ -703,7 +718,7 @@ impl PcapAnalyzer for Iec104Analyzer{
                     let typeid=payload[pos+6];let vsq=payload[pos+7];
                     let tname=type_names.iter().find(|(c,_)|*c==typeid).map(|(_,n)|*n).unwrap_or("other");
                     *type_counts.entry(tname.to_string()).or_insert(0)+=1;
-                    let ioa=if len>=12{u32::from_le_bytes([payload[pos+12+2],payload[pos+12+3],payload[pos+12+4],0])}else{0};
+                    let ioa=if pos+15<=payload.len(){u32::from_le_bytes([payload[pos+12],payload[pos+13],payload[pos+14],0])}else{0};
                     frames.push(json!({"packet_no":pn,"frame_type":frame_type,"type":tname,"type_id":typeid,"count":vsq&0x7f,"ioa_first":ioa}));
                     if typeid>=45&&typeid<=48{commands.push(json!({"packet_no":pn,"type":tname,"ioa":ioa}))}
                 }else{

@@ -327,3 +327,130 @@ pub fn wireshark_smb_key_table(session_id_hex:&str,keys:&serde_json::Value)->Str
         keys["server_to_client_key"].as_str().unwrap_or(""),
         keys["client_to_server_key"].as_str().unwrap_or(""))
 }
+
+// SMB2 Transform Header decryption (SMB3 AES-128-CCM)
+// Header: protocol(4)=FD 'SMB', signature(16), nonce(16, uses rightmost 11), orig_size(4), reserved(2), flags(2), session_id(8) = 52 bytes
+
+use ccm::aead::{Aead,Payload};
+use ccm::consts::{U11,U16};
+
+type Aes128Ccm = ccm::Ccm<aes::Aes128,U16,U11>;
+
+pub fn smb2_decrypt_transform(packet:&[u8],key:&[u8])->Option<(u64,Vec<u8>)>{
+    let pos=packet.windows(4).position(|w|w==[0xfd,0x53,0x4d,0x42])?;
+    let hdr=&packet[pos..];
+    if hdr.len()<52{return None}
+    let nonce=&hdr[20+5..20+16]; // rightmost 11 bytes of 16-byte nonce field (offset 20)
+    let orig_size=u32::from_le_bytes([hdr[36],hdr[37],hdr[38],hdr[39]]) as usize;
+    let session_id=u64::from_le_bytes([hdr[44],hdr[45],hdr[46],hdr[47],hdr[48],hdr[49],hdr[50],hdr[51]]);
+    let aad=&hdr[36..52];
+    let cipher_data=&hdr[52..];
+    let cipher=match Aes128Ccm::new_from_slice(key){Ok(c)=>c,Err(_)=>return None};
+    let out=cipher.decrypt(nonce.into(),Payload{msg:cipher_data,aad}).ok()?;
+    if orig_size>0&&out.len()>orig_size{return Some((session_id,out[..orig_size].to_vec()))}
+    Some((session_id,out))
+}
+
+pub fn smb2_is_transform(packet:&[u8])->bool{
+    packet.windows(4).any(|w|w==[0xfd,0x53,0x4d,0x42])
+}
+
+pub fn smb2_commands(decrypted:&[u8])->Vec<(u8,u16,u64,u64,usize)>{
+    // returns (command, flags, message_id, session_id, offset) for each SMB2 header (starts FE 'SMB', 64 bytes)
+    let mut out=Vec::new();
+    let mut pos=0usize;
+    while pos+68<=decrypted.len(){
+        if decrypted[pos..pos+4]!=[0xfe,0x53,0x4d,0x42]{pos+=1;continue}
+        // NetBIOS session prefix may precede: check 4-byte length prefix too
+        let cmd=u16::from_le_bytes([decrypted[pos+12],decrypted[pos+13]]);
+        let flags=u32::from_le_bytes([decrypted[pos+16],decrypted[pos+17],decrypted[pos+18],decrypted[pos+19]]);
+        let msg_id=u64::from_le_bytes([decrypted[pos+24],decrypted[pos+25],decrypted[pos+26],decrypted[pos+27],decrypted[pos+28],decrypted[pos+29],decrypted[pos+30],decrypted[pos+31]]);
+        let sid=u64::from_le_bytes([decrypted[pos+40],decrypted[pos+41],decrypted[pos+42],decrypted[pos+43],decrypted[pos+44],decrypted[pos+45],decrypted[pos+46],decrypted[pos+47]]);
+        out.push((0u8,cmd,msg_id,sid,pos));
+        pos+=64;
+    }
+    out
+}
+
+// Simple SMB2 file data extractor from decrypted stream bytes.
+// Tracks: CREATE responses (name not in response; name from CREATE request path),
+// WRITE request data (offset 64+16?), READ response data.
+pub fn smb2_parse_message(msg:&[u8])->Option<serde_json::Value>{
+    if msg.len()<68||msg[0..4]!=[0xfe,0x53,0x4d,0x42]{return None}
+    let cmd=u16::from_le_bytes([msg[12],msg[13]]);
+    let flags=u32::from_le_bytes([msg[16],msg[17],msg[18],msg[19]]);
+    let is_response=flags&1!=0;
+    let cmd_name=match cmd{0=>"negotiate",1=>"session_setup",2=>"logoff",3=>"tree_connect",4=>"tree_disconnect",5=>"create",6=>"close",7=>"flush",8=>"read",9=>"write",10=>"lock",11=>"ioctl",12=>"cancel",13=>"echo",14=>"query_directory",15=>"change_notify",16=>"query_info",17=>"set_info",18=>"oplock_break",_=>"other"};
+    let mut v=json!({"command":cmd_name,"is_response":is_response});
+    match cmd{
+        5=>{
+            // CREATE
+            if !is_response&&msg.len()>120{
+                let name_off=u16::from_le_bytes([msg[120],msg[121]]) as usize;
+                let name_len=u16::from_le_bytes([msg[122],msg[123]]) as usize;
+                if name_off>0&&name_len>0&&name_off+name_len<=msg.len(){
+                    let __units=msg[name_off..name_off+name_len].chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect::<Vec<u16>>();
+                    let __name=String::from_utf16_lossy(&__units);
+                    v["file_name"]=json!(__name.trim_end_matches(char::from(0)).replace(char::from(92),"/"));
+                }
+            }else if is_response&&msg.len()>152{
+                let fid=&msg[132..148];
+                v["file_id"]=json!(hex::encode(fid));
+            }
+        }
+        8=>{
+            // READ response: data_offset u16 at 66, data_len u32 at 68? per spec response: struct_size 66, data_offset at +2(=68), data_length at +4
+            if is_response&&msg.len()>=72{
+                let data_off=u16::from_le_bytes([msg[66],msg[67]]) as usize;
+                let data_len=u32::from_le_bytes([msg[68],msg[69],msg[70],msg[71]]) as usize;
+                if data_off>0&&data_len>0&&data_off+data_len<=msg.len(){
+                    v["data_len"]=json!(data_len);
+                    v["data_hex"]=json!(hex::encode(&msg[data_off..data_off+data_len]));
+                }
+            }
+        }
+        9=>{
+            // WRITE request: data_offset at 66, data_len at 68, offset(file) at 72, file_id at 80
+            if !is_response&&msg.len()>=112{
+                let data_off=u16::from_le_bytes([msg[66],msg[67]]) as usize;
+                let data_len=u32::from_le_bytes([msg[68],msg[69],msg[70],msg[71]]) as usize;
+                let file_off=u64::from_le_bytes([msg[72],msg[73],msg[74],msg[75],msg[76],msg[77],msg[78],msg[79]]);
+                if data_off>0&&data_len>0&&data_off+data_len<=msg.len(){
+                    v["data_len"]=json!(data_len);
+                    v["file_offset"]=json!(file_off);
+                    v["file_id"]=json!(hex::encode(&msg[80..96]));
+                    v["data_hex"]=json!(hex::encode(&msg[data_off..data_off+data_len]));
+                }
+            }
+        }
+        _=>{}
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn smb2_roundtrip(){
+        let key=[7u8;16];
+        let session_id=0x1122334455667788u64;
+        let mut plaintext=vec![0xfe,0x53,0x4d,0x42];plaintext.extend_from_slice(b"_PLAINTEXT_TEST_FLAG{smb3_dec_ok}");let plaintext:&[u8]=&plaintext;
+        // build transform header
+        let mut hdr=vec![0xfdu8,0x53,0x4d,0x42];
+        hdr.extend_from_slice(&[0u8;16]); // signature
+        let nonce16=[9u8;16];
+        hdr.extend_from_slice(&nonce16);
+        hdr.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&[0u8;4]); // reserved+flags
+        hdr.extend_from_slice(&session_id.to_le_bytes());
+        let aad=hdr[36..52].to_vec();
+        let nonce=&nonce16[5..16];
+        let cipher=Aes128Ccm::new_from_slice(&key).unwrap();
+        let ct=cipher.encrypt(nonce.into(),ccm::aead::Payload{msg:plaintext,aad:&aad}).unwrap();
+        let mut packet=hdr.clone();packet.extend_from_slice(&ct);
+        let (sid,out)=smb2_decrypt_transform(&packet,&key).unwrap();
+        assert_eq!(sid,session_id);
+        assert_eq!(&out[..plaintext.len()],plaintext);
+    }
+}

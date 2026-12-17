@@ -19,7 +19,7 @@ pub fn implemented_operations() -> &'static [&'static str] {
         "list_packet_comments","get_packet_comment","set_packet_comment","archived_packet_comments",
         "open_log_preview","import_log_full","analyze_evtx","compute_file_carving","compute_traffic_stats","compute_entropy_analysis","compute_unified_extraction","compute_password_clues","compute_dns_subdomain_decode",
         "crypto_transform_text","decode_text","detect_encoding","extract_base64_strings","decrypt_shiro_rememberme","crack_shiro_rememberme","decrypt_webshell_payload","brute_force_behinder","recover_tls_session_keys","summarize_tls_keylog",
-        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat","export_wifi_handshake","sigma_scan","derive_ntlm_keys","smb_wireshark_keys"
+        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat","export_wifi_handshake","sigma_scan","derive_ntlm_keys","smb_wireshark_keys","decrypt_smb2"
     ]
 }
 
@@ -296,6 +296,99 @@ fn smb_wireshark_keys_op(args:&serde_json::Value)->Result<serde_json::Value>{
     Ok(json!({"keys":keys,"wireshark_tables":tables,"usage":"tshark -o uat:smb2_seskey_list:sessionid,sessionkey,s2ckey,c2skey"}))
 }
 
+
+fn decrypt_smb2_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    // keys: session_key hex, or password+user+domain(+ntproof+esk) derivation
+    let mut keymap=std::collections::BTreeMap::<String,Vec<u8>>::new();
+    if let Ok(sk)=arg_str(args,&["session_key","key"]){
+        let k=hex::decode(sk.trim()).map_err(|e|CoreError::InvalidInput(format!("session_key hex: {e}")))?;
+        for v in ["smb311","smb30"]{
+            let keys=ls_crypto::derive_smb3_keys(&k);
+            for dir in ["server_to_client_key","client_to_server_key"]{
+                keymap.insert(format!("{v}/{dir}"),hex::decode(keys[v][dir].as_str().unwrap_or("")).unwrap_or_default());
+            }
+        }
+    }else if arg_str(args,&["password"]).is_ok(){
+        let keys=derive_ntlm_keys_op(args)?;
+        for v in ["smb311","smb30"]{
+            for dir in ["server_to_client_key","client_to_server_key"]{
+                keymap.insert(format!("{v}/{dir}"),hex::decode(keys[v][dir].as_str().unwrap_or("")).unwrap_or_default());
+            }
+        }
+    }else{return Err(CoreError::InvalidInput("session_key or password required".into()))}
+
+    let dbp=arg_str(args,&["db_path","db"])?;
+    let session_id=arg_str(args,&["session_id","sid"])?;
+    let sdb=ls_db::SessionDb::open(std::path::Path::new(&dbp))?;
+    let mut packets:Vec<(i64,Vec<u8>)>=Vec::new();
+    {
+        let mut st=sdb.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND (sport=445 OR dport=445) ORDER BY packet_no").map_err(|e|CoreError::Database(e.to_string()))?;
+        let rows=st.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|CoreError::Database(e.to_string()))?;
+        for r in rows{packets.push(r.map_err(|e|CoreError::Database(e.to_string()))?)}
+    }
+
+    let mut decrypted=0usize;let mut failed=0usize;let mut messages=Vec::new();
+    let mut file_data=std::collections::BTreeMap::<String,Vec<(u64,Vec<u8>)>>::new();
+    let mut fid_names=std::collections::BTreeMap::<String,String>::new();
+    let mut last_create=String::new();
+    for (pn,payload) in &packets{
+        if !ls_crypto::smb2_is_transform(payload){continue}
+        let mut ok=false;
+        for (variant,key) in &keymap{
+            if let Some((_sid,plain))=ls_crypto::smb2_decrypt_transform(payload,key){
+                ok=true;decrypted+=1;
+                // find all SMB2 headers; each message runs until next header or end
+                let mut starts=Vec::new();
+                let mut scan=0usize;
+                while scan+4<=plain.len(){
+                    if plain[scan..scan+4]==[0xfe,0x53,0x4d,0x42]{starts.push(scan);scan+=64;}else{scan+=1;}
+                }
+                for (mi,&pos) in starts.iter().enumerate(){
+                    let end=starts.get(mi+1).copied().map(|e|e-4).unwrap_or(plain.len()).min(plain.len());
+                    if end<=pos{continue}
+                    let msg=&plain[pos..end];
+                    if let Some(v)=ls_crypto::smb2_parse_message(msg){
+                        let mut v=v;v["packet_no"]=json!(pn);v["key_variant"]=json!(variant);
+                        if v["command"]=="create"&&v["is_response"]==false{
+                            if let Some(n)=v["file_name"].as_str(){last_create=n.to_string();}
+                        }
+                        if v["command"]=="create"&&v["is_response"]==true{
+                            if let Some(fid)=v["file_id"].as_str(){fid_names.insert(fid.to_string(),last_create.clone());}
+                        }
+                        if let Some(dh)=v["data_hex"].as_str(){
+                            let data=hex::decode(dh).unwrap_or_default();
+                            let off=v["file_offset"].as_u64().unwrap_or(0);
+                            let key=v["file_id"].as_str().map(|f|f.to_string()).unwrap_or_else(||last_create.clone());
+                            file_data.entry(key).or_default().push((off,data));
+                        }
+                        messages.push(v);
+                    }
+                }
+                break;
+            }
+        }
+        if !ok{failed+=1}
+    }
+    // reassemble files: dedupe overlapping writes (keep first per offset)
+    let mut files=Vec::new();
+    for (key,chunks) in &file_data{
+        let mut sorted=chunks.clone();sorted.sort_by_key(|c|c.0);sorted.dedup_by_key(|c|c.0);
+        let mut buf=Vec::new();
+        for (off,data) in sorted{
+            if off as usize>buf.len(){buf.resize(off as usize,0)}
+            if off as usize+data.len()>buf.len(){buf.resize(off as usize+data.len(),0)}
+            buf[off as usize..off as usize+data.len()].copy_from_slice(&data);
+        }
+        let name=fid_names.get(key).cloned().unwrap_or_else(||if key.contains('/')||key.contains('.'){key.clone()}else{format!("file_{}",&key[..key.len().min(16)])});
+        files.push(json!({"key":key,"file_name":name,"size":buf.len(),"sha256":format!("{:x}",sha2::Sha256::digest(&buf))}));
+        {
+            let safe=std::path::Path::new(&name).file_name().and_then(|f|f.to_str()).unwrap_or("smb_file").replace(|c:char|!c.is_ascii_alphanumeric()&&c!='.'&&c!='-'&&c!='_',"_");
+            let _=sdb.store_file_artifact(&session_id,"smb2_decrypted",&safe,None,&buf,json!({"file_name":name}));
+        }
+    }
+    Ok(json!({"transform_packets":decrypted+failed,"decrypted":decrypted,"failed":failed,"messages":messages.into_iter().take(1000).collect::<Vec<_>>(),"files":files}))
+}
+
 pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Value>{
     match name{
         "list_operations"=>Ok(json!({"operations":operation_catalog()})),
@@ -351,6 +444,7 @@ pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Va
         "sigma_scan"=>sigma_scan_op(&args),
         "derive_ntlm_keys"=>derive_ntlm_keys_op(&args),
         "smb_wireshark_keys"=>smb_wireshark_keys_op(&args),
+        "decrypt_smb2"=>decrypt_smb2_op(&args),
         "rule_engine_status"=>Ok(json!({"yara":"yara-x 1.x full engine","sigma":"builtin_subset_planned","suricata":ls_tools::detect_tool("suricata"),"simple_conditions":"available","offline":true})),
         "get_condition_schema"=>Ok(json!({"schema":{"type":"object","examples":["module:sqli hits>0","module:webshell exists","payload contains password"]}})),
         "evaluate_condition"=>evaluate_condition(&args),

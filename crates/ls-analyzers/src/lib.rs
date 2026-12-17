@@ -56,9 +56,11 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
         let manual = catalog.iter().find(|e| e.id == id).map(|e| !e.default_enabled).unwrap_or(false);
         if manual && !include_manual { continue; }
         let start=std::time::Instant::now();
-        let result = match analyzer.analyze(db, session_id){
-            Ok(r)=>r,
-            Err(e)=>{let meta=analyzer.meta();ModuleResult{module_id:id.into(),summary:json!({"error":e.to_string()}),data:json!({"error":e.to_string()}),artifacts:vec![],warnings:vec![format!("analyzer {} failed: {}",meta.name,e)]}}
+        let caught=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||analyzer.analyze(db,session_id)));
+        let result = match caught{
+            Err(_)=>ModuleResult{module_id:id.into(),summary:json!({"error":"analyzer panicked"}),data:json!({"error":"analyzer panicked"}),artifacts:vec![],warnings:vec![format!("analyzer {id} panicked")]},
+            Ok(Err(e))=>{let meta=analyzer.meta();ModuleResult{module_id:id.into(),summary:json!({"error":e.to_string()}),data:json!({"error":e.to_string()}),artifacts:vec![],warnings:vec![format!("analyzer {} failed: {}",meta.name,e)]}},
+            Ok(Ok(r))=>r,
         };
         let elapsed=start.elapsed();
         if elapsed.as_millis()>50{eprintln!("analyzer {id} took {}ms",elapsed.as_millis())}
