@@ -454,3 +454,55 @@ mod tests{
         assert_eq!(&out[..plaintext.len()],plaintext);
     }
 }
+
+// WPA/WPA2 offline cracking primitives
+pub fn wpa_pmk(password:&str,ssid:&str)->[u8;32]{
+    use pbkdf2::pbkdf2_hmac;
+    let mut pmk=[0u8;32];
+    pbkdf2_hmac::<sha1::Sha1>(password.as_bytes(),ssid.as_bytes(),4096,&mut pmk);
+    pmk
+}
+
+fn hmac_sha1(key:&[u8],data:&[u8])->Vec<u8>{
+    use hmac::{Hmac,Mac};
+    let mut m=<Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("hmac");
+    m.update(data);
+    m.finalize().into_bytes().to_vec()
+}
+
+pub fn wpa_ptk(pmk:&[u8;32],aa:&[u8],sa:&[u8],anonce:&[u8],snonce:&[u8])->Vec<u8>{
+    // PRF-512: "Pairwise key expansion\0" + min/max macs + min/max nonces + counter
+    let mut data=Vec::new();
+    let (minmac,maxmac)=if aa<sa{(aa,sa)}else{(sa,aa)};
+    let (minn,maxn)=if anonce<snonce{(anonce,snonce)}else{(snonce,anonce)};
+    data.extend_from_slice(minmac);data.extend_from_slice(maxmac);
+    data.extend_from_slice(minn);data.extend_from_slice(maxn);
+    let mut ptk=Vec::new();
+    for i in 0..4u8{
+        let mut input=b"Pairwise key expansion".to_vec();
+        input.push(0);
+        input.extend_from_slice(&data);
+        input.push(i);
+        ptk.extend_from_slice(&hmac_sha1(pmk,&input));
+    }
+    ptk.truncate(64);
+    ptk
+}
+
+pub fn wpa_mic(ptk:&[u8],eapol_zeroed:&[u8],wpa2:bool)->Vec<u8>{
+    let kck=&ptk[..16];
+    if wpa2{
+        hmac_sha1(kck,eapol_zeroed)[..16].to_vec()
+    }else{
+        hmac_md5(kck,eapol_zeroed)[..16].to_vec()
+    }
+}
+
+pub fn wpa_try_password(password:&str,ssid:&str,aa:&[u8],sa:&[u8],anonce:&[u8],snonce:&[u8],eapol_zeroed:&[u8],expected_mic:&[u8])->bool{
+    let pmk=wpa_pmk(password,ssid);
+    let ptk=wpa_ptk(&pmk,aa,sa,anonce,snonce);
+    for wpa2 in [true,false]{
+        if wpa_mic(&ptk,eapol_zeroed,wpa2)==expected_mic{return true}
+    }
+    false
+}

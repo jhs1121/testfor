@@ -370,7 +370,7 @@ struct FlagsAnalyzer;
 impl PcapAnalyzer for FlagsAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"flags", name:"Flag 检测", group:AnalyzerGroup::Files, description:"常见 flag{...} 格式直接扫描", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key)\{[ -~]{4,256}\}").unwrap();
+        let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key)\{[^{}]{4,256}\}").unwrap();
         let payloads = db.payloads(session_id)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut flags = Vec::new();

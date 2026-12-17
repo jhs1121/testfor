@@ -3087,11 +3087,13 @@ dependencies = [
  "ls-core",
  "md4",
  "md5",
+ "pbkdf2",
  "rc4",
  "regex",
  "rsa 0.9.10",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
 ]
 

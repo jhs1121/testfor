@@ -33,7 +33,14 @@ impl PcapAnalyzer for RegexAttackAnalyzer{
     }
 }
 
-fn context(text:&str,pos:usize)->String{let start=pos.saturating_sub(90);let end=(pos+180).min(text.len());text[start..end].chars().take(320).collect()}
+fn context(text:&str,pos:usize)->String{
+    let mut start=pos.saturating_sub(90);
+    while start<pos&&!text.is_char_boundary(start){start+=1}
+    let mut end=(pos+180).min(text.len());
+    while end>start&&!text.is_char_boundary(end){end-=1}
+    if start>=end{return String::new()}
+    text[start..end].chars().take(320).collect()
+}
 
 pub struct SecretsAnalyzer;
 impl PcapAnalyzer for SecretsAnalyzer{

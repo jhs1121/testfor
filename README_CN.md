@@ -16,7 +16,7 @@
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
 - NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。
 - Kerberos：ASN.1 DER 解析 TGS-REP/AS-REP，提取 Kerberoast(hashcat 13100)/AS-REP roast(18200) 哈希，etype23 可直接爆破。
-- WPA：`export_wifi_handshake` 导出 hashcat 22000 格式（M1+M2 配对 + ESSID）。
+- WPA：`export_wifi_handshake` 导出 hashcat 22000 格式；`crack_wpa` 内置离线字典爆破（PBKDF2→PTK→KCK→MIC 验证），已在真实 wpa-Induction 样本上验证（正确解出 Induction）。
 - SMB3：`derive_ntlm_keys`/`smb_wireshark_keys` 从密码+NTLM 交换派生 SMB3.0/3.1.1 AES-CCM 会话密钥（NT hash 测试向量验证通过），输出 Wireshark smb2_seskey_list 格式。
 - Sigma：简化 Sigma YAML 引擎 `sigma_scan`（contains/startswith/endswith/re 修饰符、关键字、1 of them/all of them）。
 - 工业协议：Modbus TCP 完整 MBAP/功能码/寄存器值/异常解析；S7 ROSCTR/读写任务；IEC104 ASDU 类型/控制命令。
@@ -153,7 +153,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 7. YARA 已接入完整 yara-x 引擎；Sigma 为简化 YAML 引擎（单 selection 条件），完整多条件逻辑尚未实现。
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
 9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
-10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；无线/游戏/医疗协议多数仍是识别级。
+10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；游戏/医疗/部分无线协议多数仍是识别级。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 
 ## 安全边界

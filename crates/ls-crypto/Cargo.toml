@@ -23,3 +23,5 @@ md4.workspace = true
 hmac.workspace = true
 rc4.workspace = true
 ccm.workspace = true
+sha1.workspace = true
+pbkdf2.workspace = true
