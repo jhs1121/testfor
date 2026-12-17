@@ -22,7 +22,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "sip", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -37,6 +37,8 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(HttpAnalyzer),
         Box::new(DnsAnalyzer),
         Box::new(IcmpAnalyzer),
+        Box::new(RtpAnalyzer),
+        Box::new(TftpAnalyzer),
         Box::new(FtpAnalyzer),
         Box::new(FileCarvingAnalyzer),
         Box::new(FlagsAnalyzer),
@@ -96,6 +98,182 @@ pub(crate) fn safe_tail(text:&str,start:usize,max_len:usize)->&str{
     let mut end=(start+max_len).min(text.len());
     while end>start&&!text.is_char_boundary(end){end-=1}
     text.get(start..end).unwrap_or("")
+}
+
+
+struct RtpAnalyzer;
+impl PcapAnalyzer for RtpAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、G.711 u-law/A-law 解码并导出 WAV 音频文件", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='udp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        // flows keyed by (src,dst,sport,dport,ssrc,pt)
+        let mut flows=std::collections::BTreeMap::<(String,String,i64,i64,u32,u8),Vec<(u16,u32,Vec<u8>,i64)>>::new();
+        for row in rows {
+            let (pno,src,dst,sport,dport,payload) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            if payload.len()<13{continue}
+            let b0=payload[0];
+            if b0>>6!=2{continue}
+            let cc=(b0&0x0f) as usize;
+            let x=(b0>>4)&1;
+            let pt=payload[1]&0x7f;
+            let marker=payload[1]&0x80!=0;
+            let _=marker;
+            if cc>4{continue}
+            let hdr=12+cc*4+if x==1{4}else{0};
+            if payload.len()<hdr+4{continue}
+            // audio payload types only (avoid misdetecting random udp): static audio pts + dynamic range
+            let audio_pt=matches!(pt,0|3|4|8|9|10|11|14|15|18)||(96..=127).contains(&pt);
+            if !audio_pt{continue}
+            let seq=u16::from_be_bytes([payload[2],payload[3]]);
+            let ts=u32::from_be_bytes([payload[4],payload[5],payload[6],payload[7]]);
+            let ssrc=u32::from_be_bytes([payload[8],payload[9],payload[10],payload[11]]);
+            let body=payload[hdr..].to_vec();
+            if body.is_empty(){continue}
+            flows.entry((src.clone().unwrap_or_default(),dst.clone().unwrap_or_default(),sport,dport,ssrc,pt)).or_default().push((seq,ts,body,pno));
+        }
+        let mut streams_out=Vec::new();
+        let mut saved=0usize;
+        for ((src,dst,sport,dport,ssrc,pt),mut plist) in flows {
+            if plist.len()<10{continue}
+            plist.sort_by_key(|(seq,_,_,_)|*seq);
+            let mut audio=Vec::new();
+            for (_,_,b,_) in &plist{audio.extend_from_slice(b)}
+            let codec=match pt{0=>"PCMU",8=>"PCMA",3=>"GSM",9=>"G722",18=>"G729",_=>"dynamic/unknown"};
+            let mut wav_name=None;
+            if pt==0||pt==8{
+                let pcm:Vec<u8>=audio.iter().flat_map(|b|{
+                    let v=if pt==0{ulaw_to_pcm(*b)}else{alaw_to_pcm(*b)};
+                    v.to_le_bytes()
+                }).collect();
+                let wav=build_wav(&pcm,8000,1,16);
+                let name=format!("rtp_{ssrc:x}_{}.wav",if pt==0{"pcmu"}else{"pcma"});
+                if let Ok(_a)=db.store_file_artifact(session_id,"rtp_audio",&name,Some("audio/wav"),&wav,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len()})){
+                    saved+=1;wav_name=Some(name);
+                }
+            }else{
+                // unknown/dynamic codec: save raw payload for manual analysis
+                let name=format!("rtp_{ssrc:x}_pt{pt}.raw");
+                if let Ok(_a)=db.store_file_artifact(session_id,"rtp_raw",&name,Some("application/octet-stream"),&audio,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len()})){
+                    saved+=1;wav_name=Some(name);
+                }
+            }
+            let first_ts=plist.first().map(|(_,t,_,_)|*t).unwrap_or(0);
+            let last_ts=plist.last().map(|(_,t,_,_)|*t).unwrap_or(0);
+            streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name}));
+        }
+        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved})))
+    }
+}
+
+fn ulaw_to_pcm(u:u8)->i16{
+    let u=!u;
+    let sign=(u&0x80)as i32;
+    let exponent=((u>>4)&0x07)as i32;
+    let mantissa=(u&0x0f)as i32;
+    let mut sample=((mantissa<<3)+0x84)<<exponent;
+    sample-=0x84;
+    if sign!=0{-sample as i16}else{sample as i16}
+}
+fn alaw_to_pcm(a:u8)->i16{
+    let a=a^0x55;
+    let sign=(a&0x80)as i32;
+    let exponent=((a>>4)&0x07)as i32;
+    let mantissa=(a&0x0f)as i32;
+    let sample=if exponent==0{(mantissa<<4)+8}else{((mantissa<<4)+0x108)<<(exponent-1)};
+    if sign!=0{sample as i16}else{-(sample as i16)}
+}
+fn build_wav(pcm:&[u8],rate:u32,channels:u16,bits:u16)->Vec<u8>{
+    let byte_rate=rate*channels as u32*bits as u32/8;
+    let block_align=(channels*bits/8) as u16;
+    let data_len=pcm.len() as u32;
+    let mut w=Vec::with_capacity(44+pcm.len());
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36+data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVE");
+    w.extend_from_slice(b"fmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&channels.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&byte_rate.to_le_bytes());
+    w.extend_from_slice(&block_align.to_le_bytes());
+    w.extend_from_slice(&bits.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    w.extend_from_slice(pcm);
+    w
+}
+
+
+struct TftpAnalyzer;
+impl PcapAnalyzer for TftpAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"tftp_files", name:"TFTP 文件重组", group:AnalyzerGroup::Files, description:"TFTP RRQ/WRQ 传输识别、按块号重组文件并导出 artifact", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='udp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        struct Transfer{filename:String,client:String,server:String,data_from_server:bool,blocks:std::collections::BTreeMap<u16,Vec<u8>>,last_block:Option<u16>,err:Option<String>}
+        let mut transfers:Vec<Transfer>=Vec::new();
+        let mut pkts=Vec::new();
+        for row in rows {
+            let r=row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            pkts.push(r);
+        }
+        for (pno,src,dst,sport,dport,payload) in &pkts {
+            if payload.len()<4||payload[0]!=0{continue}
+            let op=payload[1];
+            let (Some(src),Some(dst))=(src.clone(),dst.clone())else{continue};
+            if op==1||op==2{
+                // RRQ/WRQ: opcode + filename  + mode 
+                let rest=&payload[2..];
+                if let Some(zpos)=rest.iter().position(|b|*b==0){
+                    let filename=String::from_utf8_lossy(&rest[..zpos]).to_string();
+                    if filename.is_empty()||filename.len()>200{continue}
+                    transfers.push(Transfer{filename,client:src.clone(),server:dst.clone(),data_from_server:op==1,blocks:std::collections::BTreeMap::new(),last_block:None,err:None});
+                }
+            }else if op==3{
+                let block=u16::from_be_bytes([payload[2],payload[3]]);
+                // attribute to matching open transfer: data direction determines match
+                for t in transfers.iter_mut(){
+                    let expected_src=if t.data_from_server{&t.server}else{&t.client};
+                    let expected_dst=if t.data_from_server{&t.client}else{&t.server};
+                    if src==*expected_src&&dst==*expected_dst{
+                        t.blocks.entry(block).or_insert_with(||payload[4..].to_vec());
+                        if payload.len()<516{t.last_block=Some(block)}
+                    }
+                }
+            }else if op==5&&payload.len()>4{
+                let msg=String::from_utf8_lossy(&payload[4..]).trim_end_matches(char::from(0)).to_string();
+                for t in transfers.iter_mut(){
+                    if (src==t.server&&dst==t.client)||(src==t.client&&dst==t.server){t.err=Some(msg.clone())}
+                }
+            }
+        }
+        let mut out=Vec::new();let mut saved=0usize;
+        for t in transfers{
+            let total_blocks=t.blocks.len();
+            let mut data=Vec::new();
+            let complete=if let Some(last)=t.last_block{
+                let mut ok=true;
+                for b in 1..=last{
+                    if let Some(chunk)=t.blocks.get(&b){data.extend_from_slice(chunk)}else{ok=false;break}
+                }
+                ok
+            }else{
+                for (_,chunk) in &t.blocks{data.extend_from_slice(chunk)}
+                false
+            };
+            let mut art=None;
+            if data.len()>0{
+                let name=format!("tftp_{}",t.filename.replace('/',"_").replace(char::from(92u8),"_"));
+                if let Ok(a)=db.store_file_artifact(session_id,"tftp_file",&name,None,&data,serde_json::json!({"client":t.client,"server":t.server,"filename":t.filename,"complete":complete})){
+                    saved+=1;art=Some(a.get("name").cloned().unwrap_or(serde_json::Value::String(name.clone())));
+                }
+            }
+            out.push(serde_json::json!({"filename":t.filename,"client":t.client,"server":t.server,"direction":if t.data_from_server{"download"}else{"upload"},"blocks":total_blocks,"bytes":data.len(),"complete":complete,"error":t.err,"artifact":art}));
+        }
+        Ok(result("tftp_files", serde_json::json!({"transfers":out.len(),"files_saved":saved}), serde_json::json!({"transfers":out,"files_saved":saved})))
+    }
 }
 
 struct OverviewAnalyzer;
@@ -311,8 +489,28 @@ impl PcapAnalyzer for IcmpAnalyzer {
             let stripped:Vec<u8>=if data.iter().filter(|b|**b==0).count()*5>data.len(){data.iter().copied().filter(|b|*b!=0).collect()}else{data.clone()};
             let text=String::from_utf8_lossy(&stripped).to_string();
             let hexish=text.chars().filter(|c|c.is_ascii_hexdigit()).collect::<String>();
-            let hex_decoded=if hexish.len()>=16&&hexish.len()%2==0{hex::decode(&hexish).ok().map(|b|String::from_utf8_lossy(&b).to_string())}else{None};
-            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"entropy":shannon_entropy(&data)}));
+            let hex_raw=if hexish.len()>=16&&hexish.len()%2==0{hex::decode(&hexish).ok()}else{None};
+            let hex_decoded=hex_raw.as_ref().map(|b|String::from_utf8_lossy(b).to_string());
+            // covert-file carving: if the channel payload is a file (image/zip/exe/audio...), save it as an artifact
+            let mut carved_name=None;
+            let candidates:Vec<(&str,&[u8])>={
+                let mut v:Vec<(&str,&[u8])>=vec![("raw",&stripped)];
+                if let Some(hb)=&hex_raw{v.push(("hex",hb))}
+                v
+            };
+            for (enc,blob) in candidates{
+                if let Some((offset,ext,mime))=detect_file_magic(blob){
+                    let carved=&blob[offset..];
+                    if carved.len()>=16{
+                        let name=format!("icmp_covert_{}_{}.{}",src.replace('.',"_"),enc,ext);
+                        if let Ok(_a)=db.store_file_artifact(session_id,"covert_file",&name,Some(mime),carved,serde_json::json!({"src":src,"dst":dst,"encoding":enc,"magic_offset":offset})){
+                            carved_name=Some(name);
+                        }
+                        break;
+                    }
+                }
+            }
+            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"carved_file":carved_name,"entropy":shannon_entropy(&data)}));
         }
         let mut len_channels=Vec::new();
         for ((src,dst),lens) in &len_flows{

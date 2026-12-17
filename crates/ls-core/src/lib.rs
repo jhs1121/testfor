@@ -76,6 +76,7 @@ pub enum AnalyzerGroup {
     Attack,
     Threat,
     Files,
+    Media,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
