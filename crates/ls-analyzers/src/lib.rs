@@ -140,9 +140,24 @@ impl PcapAnalyzer for HttpAnalyzer {
                 let text=lossy_preview(c2s,131072);let rtext=lossy_preview(s2c,8192);
                 let statuses=regex::Regex::new(r"HTTP/1\.[01]\s+(\d{3})").unwrap().captures_iter(&rtext).map(|c|c[1].parse::<u16>().unwrap_or(0)).collect::<Vec<_>>();
                 let matches=req_re.captures_iter(&text).collect::<Vec<_>>();
+                let ua_re=regex::Regex::new(r"(?im)^User-Agent:\s*([^
+
+]+)").unwrap();
+                let ctype_re=regex::Regex::new(r"(?im)^Content-Type:\s*([^
+
+]+)").unwrap();
+                let referer_re=regex::Regex::new(r"(?im)^Referer:\s*([^
+
+]+)").unwrap();
                 for (idx,cap) in matches.iter().enumerate(){
-                    let host=host_re.captures(safe_tail(&text,cap.get(0).unwrap().end(),4096)).map(|x|x[1].trim().to_string());
-                    exchanges.push(json!({"stream_id":sid,"request_index":idx+1,"method":cap[1].to_string(),"uri":cap[2].to_string(),"http_version":cap[3].to_string(),"host":host,"status":statuses.get(idx).copied().or_else(||statuses.first().copied()),"request_preview":lossy_preview(&c2s,512),"response_preview":lossy_preview(&s2c,512)}));
+                    let tail=safe_tail(&text,cap.get(0).unwrap().end(),4096);
+                    let host=host_re.captures(tail).map(|x|x[1].trim().to_string());
+                    let ua=ua_re.captures(tail).map(|x|x[1].trim().to_string());
+                    let ctype=ctype_re.captures(tail).map(|x|x[1].trim().to_string());
+                    let referer=referer_re.captures(tail).map(|x|x[1].trim().to_string());
+                    let body_start=text.as_bytes()[cap.get(0).unwrap().end()..].windows(4).position(|w|w==[13u8,10,13,10]).map(|p|cap.get(0).unwrap().end()+p+4);
+                    let req_body=body_start.map(|bp|lossy_preview(&text.as_bytes()[bp..(bp+2048).min(text.len())],2048));
+                    exchanges.push(json!({"stream_id":sid,"request_index":idx+1,"method":cap[1].to_string(),"uri":cap[2].to_string(),"http_version":cap[3].to_string(),"host":host,"user_agent":ua,"content_type":ctype,"referer":referer,"request_body":req_body,"status":statuses.get(idx).copied().or_else(||statuses.first().copied()),"request_preview":lossy_preview(&c2s,512),"response_preview":lossy_preview(&s2c,512)}));
                 }
             }
         }

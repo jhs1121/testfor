@@ -207,7 +207,7 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
         // BSD loopback/null: 4-byte address family header (host endianness, usually LE)
         if cur.len() < 4 { return Err(CoreError::Parse("short null frame".into())); }
         cur = &cur[4..];
-    } else if linktype != 101 {
+    } else if linktype != 101 && linktype != 228 && linktype != 229 {
         return Ok(PacketRecord { protocol: format!("linktype_{linktype}"), payload: cur.to_vec(), ..Default::default() });
     }
     if cur.is_empty() { return Err(CoreError::Parse("empty network packet".into())); }
