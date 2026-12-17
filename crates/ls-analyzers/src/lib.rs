@@ -818,14 +818,35 @@ impl PcapAnalyzer for FlagsAnalyzer {
         let payloads = db.payloads(session_id)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut flags = Vec::new();
+        let css_check=|value:&str|->bool{
+            let inner=&value[value.find('{').map(|i|i+1).unwrap_or(0)..value.len().saturating_sub(1)];
+            inner.contains(';')||inner.contains("px")||inner.contains("padding")||inner.contains("width")||inner.contains("margin")||inner.contains("color:")||inner.contains("background")
+        };
         for payload in payloads.iter() {
             for m in re.find_iter(payload) {
                 let value = String::from_utf8_lossy(m.as_bytes()).to_string();
-                // filter CSS-selector false positives like `flag{max-width:70px}` / `key{padding:2px}`
-                let inner=&value[value.find('{').map(|i|i+1).unwrap_or(0)..value.len().saturating_sub(1)];
-                let css_like=inner.contains(';')||inner.contains("px")||inner.contains("padding")||inner.contains("width")||inner.contains("margin")||inner.contains("color:")||inner.contains("background");
-                if css_like{continue}
+                if css_check(&value){continue}
                 if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
+            }
+        }
+        // encoded-flag layer: base64/hex tokens in payloads decoded then rescanned
+        use base64::Engine;
+        let b64re=regex::bytes::Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").unwrap();
+        let hexre=regex::bytes::Regex::new(r"(?:[0-9a-fA-F]{2}){10,}").unwrap();
+        let _=hexre;
+        for payload in payloads.iter(){
+            for m in b64re.find_iter(payload){
+                let tok=m.as_bytes();
+                if tok.len()>400{continue}
+                let mut s=String::from_utf8_lossy(tok).to_string();
+                while s.len()%4!=0{s.push('=')}
+                if let Ok(decoded)=base64::engine::general_purpose::STANDARD.decode(&s){
+                    for fm in re.find_iter(&decoded){
+                        let value=String::from_utf8_lossy(fm.as_bytes()).to_string();
+                        if css_check(&value){continue}
+                        if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"base64","token":String::from_utf8_lossy(tok).chars().take(80).collect::<String>()}))}
+                    }
+                }
             }
         }
         Ok(result("flags", json!({"flags":flags.len()}), json!({"flags":flags})))
