@@ -1,0 +1,55 @@
+# CTF 流量题速查手册（lovelyspark-clone）
+
+## 开工三板斧
+```bat
+:: 1. 全量分析（几秒到几分钟，大文件用 release）
+target\release\ls-cli.exe 题目.pcapng --db out.db
+
+:: 2. 导出 writeup 级报告（flags 自动高亮）
+target\release\ls-cli.exe --export-html out.db <session_id> report.html
+
+:: 3. 或开桌面端交互分析
+target\release\lovelyspark-clone-app.exe
+```
+
+## 按题型对号入座
+
+| 题型特征 | 看哪里 |
+|---|---|
+| 任何题先看 | `flags` 模块（自动正则全盘扫描）、HTML 报告 Flags 区 |
+| ping/ICMP 隐写 | `icmp` 模块：echo 字节流重组、hex 嵌套解码、长度隐写通道；`covert_channel` 补充 checksum/时序 |
+| DNS 隧道 | `tunnel` 模块：hex/base32/base64 子域名自动解码落盘 |
+| 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘 |
+| FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
+| WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
+| 加密压缩包 | `crack_zip` op：ZipCrypto+WinZipAES 字典爆破（字典用大文件避免命令行过长） |
+| USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确） |
+| USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
+| SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
+| Webshell | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码 |
+| SMB 加密 | `derive_smb3_keys` + `decrypt_smb2` |
+| Kerberos | `kerberos` 模块：kerberoast hashcat 格式自动出 |
+| NTLM | `export_ntlm_hashcat`：hashcat 5600 直接喂 |
+| 工控协议 | `modbus`/`s7`/`iec104`：功能码/寄存器/控制命令解析 |
+| 隐写侧信道 | `covert_channel`：IPid/TTL/TCPseq/ICMP checksum/时序 |
+| Windows 日志 | `ls-cli --evtx 日志.evtx` |
+| 文本日志 | `ls-cli --log 日志.log` |
+
+## operation 调用方式
+```bat
+target\release\ls-cli.exe --op <名称> "{\"db_path\":\"out.db\",\"session_id\":\"...\",...参数}"
+target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
+```
+
+## 中间态思维（重要）
+工具负责提取干净，人负责最后一步：
+- 加密 zip 破不开 → 68 个 zip 已落盘，上 bkcrack 已知明文攻击
+- 冰蝎自定义密钥 → payload 已提取，换密钥手工解
+- FLAG[二进制] 前缀 → 通道已提取，中间是密文走密码学
+- 鼠标轨迹 SVG → 人眼看图识字
+
+## 性能参考（release 版）
+- 小包（几千）：<1 秒
+- 9k 包 sqltest：几秒
+- 147k 包：~90 秒
+- 362k 包：~3.5 分钟
