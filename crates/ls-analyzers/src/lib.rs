@@ -124,7 +124,7 @@ impl PcapAnalyzer for RtpAnalyzer {
             let hdr=12+cc*4+if x==1{4}else{0};
             if payload.len()<hdr+4{continue}
             // audio payload types only (avoid misdetecting random udp): static audio pts + dynamic range
-            let audio_pt=matches!(pt,0|3|4|8|9|10|11|14|15|18)||(96..=127).contains(&pt);
+            let audio_pt=matches!(pt,0|3|4|8|9|10|11|14|15|18|33|26)||(96..=127).contains(&pt);
             if !audio_pt{continue}
             let seq=u16::from_be_bytes([payload[2],payload[3]]);
             let ts=u32::from_be_bytes([payload[4],payload[5],payload[6],payload[7]]);
@@ -140,9 +140,15 @@ impl PcapAnalyzer for RtpAnalyzer {
             plist.sort_by_key(|(seq,_,_,_)|*seq);
             let mut audio=Vec::new();
             for (_,_,b,_) in &plist{audio.extend_from_slice(b)}
-            let codec=match pt{0=>"PCMU",8=>"PCMA",3=>"GSM",9=>"G722",18=>"G729",_=>"dynamic/unknown"};
+            let codec=match pt{0=>"PCMU",8=>"PCMA",3=>"GSM",9=>"G722",18=>"G729",33=>"MP2T/video",26=>"JPEG-video",_=>"dynamic/unknown"};
             let mut wav_name=None;
-            if pt==0||pt==8{
+            if pt==33||(!matches!(pt,0|3|4|8|9|10|11|14|15|18)&&audio.len()>=188&&audio[0]==0x47){
+                // MPEG-TS video: concatenate payloads into playable .ts
+                let name=format!("rtp_{ssrc:x}_video.ts");
+                if let Ok(_a)=db.store_file_artifact(session_id,"rtp_video",&name,Some("video/mp2t"),&audio,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len()})){
+                    saved+=1;wav_name=Some(name);
+                }
+            }else if pt==0||pt==8{
                 let pcm:Vec<u8>=audio.iter().flat_map(|b|{
                     let v=if pt==0{ulaw_to_pcm(*b)}else{alaw_to_pcm(*b)};
                     v.to_le_bytes()
