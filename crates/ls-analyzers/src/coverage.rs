@@ -295,19 +295,31 @@ pub struct NtlmAnalyzer;
 impl PcapAnalyzer for NtlmAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ntlm",name:"NTLM",group:AnalyzerGroup::Threat,description:"NTLMSSP 协商/挑战/认证字段、用户域名主机和响应哈希提取",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
-        let mut hits=Vec::new();let mut credentials=Vec::new();
+        let mut hits=Vec::new();let mut credentials=Vec::new();let mut last_challenge=String::new();let mut hashcat_lines=Vec::new();
         for (i,p) in db.payloads(session_id)?.iter().enumerate(){
             let mut search=0usize;
             while let Some(pos)=find_subslice(&p[search..],b"NTLMSSP\0").map(|x|x+search){
                 let msg=p[pos..].to_vec();let parsed=parse_ntlm_message(&msg);
-                if let Some(v)=parsed{
-                    if v["message_type"].as_u64()==Some(3){credentials.push(v.clone())}
+                if let Some(mut v)=parsed{
+                    if v["message_type"].as_u64()==Some(2){
+                        if let Some(ch)=v["server_challenge"].as_str(){last_challenge=ch.to_string()}
+                    }
+                    if v["message_type"].as_u64()==Some(3){
+                        let nt_hex=v["nt_response"].as_str().unwrap_or("").to_string();
+                        if nt_hex.len()>32&&!last_challenge.is_empty(){
+                            let proof=&nt_hex[..32];let blob=&nt_hex[32..];
+                            let line=format!("{}::{}:{}:{}:{}",v["user"].as_str().unwrap_or(""),v["domain"].as_str().unwrap_or(""),last_challenge,proof,blob);
+                            v["hashcat_netntlmv2"]=json!(line.clone());
+                            hashcat_lines.push(line);
+                        }
+                        credentials.push(v.clone())
+                    }
                     hits.push(json!({"payload_index":i,"offset":pos,"message":v,"strings":printable_strings(&p[pos..p.len().min(pos+512)])}))
                 }
                 search=pos+8;
             }
         }
-        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len()}),json!({"messages":hits,"credentials":credentials})))
+        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len(),"hashcat_lines":hashcat_lines.len()}),json!({"messages":hits,"credentials":credentials,"hashcat_netntlmv2":hashcat_lines,"hashcat_mode":5600})))
     }
 }
 

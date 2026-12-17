@@ -14,6 +14,7 @@
 - WiFi：802.11/radiotap 解析，beacon/probe SSID、BSSID、信道、deauth 统计，WPA 四次握手 M1-M4 识别并标记可爆破对。
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
+- NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。
 - USB HID：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），鼠标 dx/dy/按键解析；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
@@ -109,6 +110,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 - `python_ide_run` / `mysql_playground_run` / `evaluate_condition`
 - `run_tshark` / `run_hashcat` / `run_john`
 - `yara_scan`（rules/input/path/db_path+session_id，scan_payloads 可选）
+- `export_ntlm_hashcat`（db_path+session_id，输出 hashcat -m 5600 NetNTLMv2 格式）
 
 ## 已验证样例
 
