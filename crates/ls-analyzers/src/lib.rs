@@ -271,18 +271,19 @@ impl PcapAnalyzer for IcmpAnalyzer {
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
         let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload,summary_json FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
-        let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<u8>>::new();
+        let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<Vec<u8>>>::new();
         let mut len_flows=std::collections::BTreeMap::<(String,String),Vec<(i64,bool)>>::new();
+        let mut last_echo=std::collections::BTreeMap::<(String,String),(Vec<u8>,bool)>::new();
         for row in rows {
             let (packet_no,src,dst,len,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
             let icmp_type=sum["icmp_type"].as_u64().unwrap_or(0) as u8;let code=sum["icmp_code"].as_u64().unwrap_or(0) as u8;let data:&[u8]=&payload;
             let printable=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count() as f64/data.len() as f64};
             if printable>0.65&&!data.is_empty()&&icmp_type!=8{
-                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().push(data.to_vec())}
             }
             if icmp_type==8&&!data.is_empty(){
-                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().push(data.to_vec())}
             }
             if icmp_type==8{
                 if let (Some(a),Some(b))=(src.clone(),dst.clone()){len_flows.entry((a,b)).or_default().push((len,data.iter().all(|b|*b==0)))}
@@ -290,7 +291,22 @@ impl PcapAnalyzer for IcmpAnalyzer {
             packets.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"icmp_type":icmp_type,"code":code,"payload_len":len,"data_len":data.len(),"printable_ratio":printable,"preview":lossy_preview(data,96)}));
         }
         let mut reassembled=Vec::new();
-        for ((src,dst),data) in flows{
+        for ((src,dst),chunks) in flows{
+            // loopback captures duplicate each packet exactly once; detect pairwise duplication first
+            let pairs=chunks.len().saturating_sub(1);
+            let dups=chunks.windows(2).filter(|w|w[0]==w[1]).count();
+            let mut data=Vec::new();
+            if pairs>=6&&dups*2>=pairs{
+                // alternating collapse: keep,drop,keep,drop — genuine repeated bytes survive
+                let mut prev:Option<&Vec<u8>>=None;let mut prev_kept=false;
+                for c in &chunks{
+                    let is_dup=prev==Some(c)&&prev_kept;
+                    if !is_dup{data.extend_from_slice(c)}
+                    prev=Some(c);prev_kept=!is_dup;
+                }
+            }else{
+                for c in &chunks{data.extend_from_slice(c)}
+            }
             // null-stripping: captures like icmp3 carry "50   "-style padded bytes
             let stripped:Vec<u8>=if data.iter().filter(|b|**b==0).count()*5>data.len(){data.iter().copied().filter(|b|*b!=0).collect()}else{data.clone()};
             let text=String::from_utf8_lossy(&stripped).to_string();
