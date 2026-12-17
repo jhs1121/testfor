@@ -1,0 +1,210 @@
+use base64::Engine;
+use cipher::{BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use cipher::block_padding::Pkcs7;
+use ls_core::{CoreError, Result};
+use serde_json::json;
+use sha2::Digest;
+
+pub fn decode_bytes(input:&str,encoding:&str)->Result<Vec<u8>>{
+    match encoding.to_ascii_lowercase().as_str(){
+        "base64"|"b64"=>base64::engine::general_purpose::STANDARD.decode(input.trim()).map_err(|e|CoreError::InvalidInput(e.to_string())),
+        "base64url"|"b64url"=>base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input.trim()).or_else(|_|base64::engine::general_purpose::URL_SAFE.decode(input.trim())).map_err(|e|CoreError::InvalidInput(e.to_string())),
+        "hex"=>hex::decode(input.trim().trim_start_matches("0x")).map_err(|e|CoreError::InvalidInput(e.to_string())),
+        "url"=>Ok(url_decode(input).into_bytes()),
+        "utf8"|"raw"|"text"=>Ok(input.as_bytes().to_vec()),
+        other=>Err(CoreError::InvalidInput(format!("unsupported encoding {other}"))),
+    }
+}
+
+pub fn encode_bytes(data:&[u8],encoding:&str)->Result<String>{
+    match encoding.to_ascii_lowercase().as_str(){
+        "base64"|"b64"=>Ok(base64::engine::general_purpose::STANDARD.encode(data)),
+        "base64url"|"b64url"=>Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)),
+        "hex"=>Ok(hex::encode(data)),
+        "utf8"|"raw"|"text"=>Ok(String::from_utf8_lossy(data).to_string()),
+        other=>Err(CoreError::InvalidInput(format!("unsupported encoding {other}"))),
+    }
+}
+
+fn url_decode(s:&str)->String{let b=s.as_bytes();let mut out=Vec::new();let mut i=0;while i<b.len(){if b[i]==b'%'&&i+2<b.len(){if let Ok(v)=u8::from_str_radix(&s[i+1..i+3],16){out.push(v);i+=3;continue}}if b[i]==b'+'{out.push(b' ')}else{out.push(b[i])}i+=1}String::from_utf8_lossy(&out).to_string()}
+
+pub fn xor_bytes(data:&[u8],key:&[u8])->Vec<u8>{if key.is_empty(){return data.to_vec()}data.iter().enumerate().map(|(i,b)|b^key[i%key.len()]).collect()}
+
+fn parse_key_material(input:&str)->Vec<u8>{
+    let t=input.trim();
+    if t.len()%2==0&&t.len()>=16&&t.chars().all(|c|c.is_ascii_hexdigit()){if let Ok(v)=hex::decode(t){return v}}
+    if let Ok(v)=base64::engine::general_purpose::STANDARD.decode(t){if [16,24,32].contains(&v.len()){return v}}
+    if let Ok(v)=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(t){if [16,24,32].contains(&v.len()){return v}}
+    t.as_bytes().to_vec()
+}
+
+pub fn aes_cbc_decrypt(data:&[u8],key:&[u8],iv:&[u8])->Result<Vec<u8>>{
+    if iv.len()!=16{return Err(CoreError::InvalidInput("AES-CBC IV must be 16 bytes".into()))}
+    macro_rules! dec{($ty:ty)=>{{let cipher=<$ty>::new_from_slices(key,iv).map_err(|e|CoreError::InvalidInput(e.to_string()))?;cipher.decrypt_padded_vec_mut::<Pkcs7>(data).map_err(|e|CoreError::Parse(e.to_string()))}}}
+    match key.len(){16=>dec!(cbc::Decryptor<aes::Aes128>),24=>dec!(cbc::Decryptor<aes::Aes192>),32=>dec!(cbc::Decryptor<aes::Aes256>),n=>Err(CoreError::InvalidInput(format!("unsupported AES key length {n}")))}
+}
+
+pub fn aes_ecb_decrypt(data:&[u8],key:&[u8])->Result<Vec<u8>>{
+    if data.len()%16!=0{return Err(CoreError::InvalidInput("AES-ECB input length must be block aligned".into()))}
+    macro_rules! dec_blocks{($ty:ty)=>{{let cipher=<$ty>::new_from_slice(key).map_err(|e|CoreError::InvalidInput(e.to_string()))?;let mut out=data.to_vec();for block in out.chunks_exact_mut(16){cipher.decrypt_block(cipher::generic_array::GenericArray::from_mut_slice(block))}Ok::<Vec<u8>,CoreError>(unpad_pkcs7(&out).unwrap_or(out))}}}
+    match key.len(){16=>dec_blocks!(aes::Aes128),24=>dec_blocks!(aes::Aes192),32=>dec_blocks!(aes::Aes256),n=>Err(CoreError::InvalidInput(format!("unsupported AES key length {n}")))}
+}
+
+fn unpad_pkcs7(data:&[u8])->Option<Vec<u8>>{let pad=*data.last()?as usize;if pad==0||pad>16||pad>data.len(){return None}if data[data.len()-pad..].iter().any(|b|*b as usize!=pad){return None}Some(data[..data.len()-pad].to_vec())}
+
+pub fn decrypt_shiro_rememberme(cookie:&str,key_text:&str)->Result<serde_json::Value>{
+    let raw=decode_bytes(cookie,"base64")?;if raw.len()<32{return Err(CoreError::InvalidInput("rememberMe cookie too short".into()))}
+    let key=parse_key_material(key_text);let iv=&raw[..16];let cipher=&raw[16..];let plain=aes_cbc_decrypt(cipher,&key,iv)?;
+    Ok(json!({"plaintext":String::from_utf8_lossy(&plain),"hex":hex::encode(&plain),"key_len":key.len()}))
+}
+
+pub fn crack_shiro_rememberme(cookie:&str,wordlist:&[String])->serde_json::Value{
+    for word in wordlist{if let Ok(v)=decrypt_shiro_rememberme(cookie,word){return json!({"cracked":true,"key":word,"result":v})}}
+    json!({"cracked":false,"tried":wordlist.len()})
+}
+
+pub fn decrypt_behinder_payload(payload:&str,password:&str)->Result<serde_json::Value>{
+    let data=decode_bytes(payload,"base64").or_else(|_|Ok::<Vec<u8>,CoreError>(payload.as_bytes().to_vec()))?;
+    let digest=md5::compute(password.as_bytes());let key=&digest[..16];
+    let aes= aes_ecb_decrypt(&data,key).ok().or_else(||aes_cbc_decrypt(&data[16..],key,&data[..16]).ok());
+    let xored=xor_bytes(&data,key);
+    let printable=xored.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/xored.len().max(1) as f64;
+    Ok(json!({"aes_result":aes.map(|x|String::from_utf8_lossy(&x).to_string()),"xor_result":if printable>0.5{Some(String::from_utf8_lossy(&xored).to_string())}else{None},"note":"Behinder variants differ by version; AES/XOR candidates are both returned"}))
+}
+
+pub fn brute_force_behinder(payload:&str,wordlist:&[String])->serde_json::Value{
+    for word in wordlist{if let Ok(v)=decrypt_behinder_payload(payload,word){if v["aes_result"].is_string()||v["xor_result"].is_string(){return json!({"cracked":true,"password":word,"result":v})}}}
+    json!({"cracked":false,"tried":wordlist.len()})
+}
+
+pub fn xor_bruteforce(data:&[u8])->serde_json::Value{
+    let mut scored=Vec::new();
+    for key in 1u16..=255{let dec=xor_bytes(data,&[key as u8]);let printable=dec.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/dec.len().max(1) as f64;scored.push((printable,key,String::from_utf8_lossy(&dec).chars().take(500).collect::<String>()))}
+    scored.sort_by(|a,b|b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    json!(scored.into_iter().take(10).map(|(score,key,preview)|json!({"key":format!("0x{key:02x}"),"printable_score":score,"preview":preview})).collect::<Vec<_>>())
+}
+
+pub fn parse_tls_keylog(text:&str)->serde_json::Value{
+    let mut entries=Vec::new();for line in text.lines(){let parts:Vec<_>=line.split_whitespace().collect();if parts.len()>=3&&parts[0].starts_with("CLIENT"){entries.push(json!({"label":parts[0],"client_random":parts[1],"secret":parts[2]}))}}
+    json!({"entries":entries.len(),"keys":entries})
+}
+
+pub fn crypto_transform_text(input:&str,operations:&[serde_json::Value])->Result<serde_json::Value>{
+    let mut data=input.as_bytes().to_vec();let mut steps=Vec::new();
+    for op in operations{
+        let name=op["op"].as_str().unwrap_or("");
+        match name{
+            "decode_base64"|"base64_decode"|"base64"=>data=decode_bytes(&String::from_utf8_lossy(&data),"base64")?,
+            "decode_base64url"|"base64url_decode"|"base64url"=>data=decode_bytes(&String::from_utf8_lossy(&data),"base64url")?,
+            "decode_hex"|"hex_decode"|"hex"=>data=decode_bytes(&String::from_utf8_lossy(&data),"hex")?,
+            "decode_url"|"url_decode"|"url"=>data=decode_bytes(&String::from_utf8_lossy(&data),"url")?,
+            "encode_base64"|"base64_encode"=>data=base64::engine::general_purpose::STANDARD.encode(&data).into_bytes(),
+            "encode_hex"|"hex_encode"=>data=hex::encode(&data).into_bytes(),
+            "encode_url"|"url_encode"=>data=data.iter().map(|b|if b.is_ascii_alphanumeric()||b"-_.~".contains(b){(*b as char).to_string()}else{format!("%{:02X}",b)}).collect::<String>().into_bytes(),
+            "xor"=>{let key=parse_key_material(op["key"].as_str().unwrap_or(""));data=xor_bytes(&data,&key)},
+            "aes_cbc_decrypt"=>{let key=parse_key_material(op["key"].as_str().unwrap_or(""));let iv=parse_key_material(op["iv"].as_str().unwrap_or(""));data=aes_cbc_decrypt(&data,&key,&iv)?},
+            "aes_ecb_decrypt"=>{let key=parse_key_material(op["key"].as_str().unwrap_or(""));data=aes_ecb_decrypt(&data,&key)?},
+            "reverse"=>data.reverse(),
+            other=>return Err(CoreError::InvalidInput(format!("unsupported transform {other}"))),
+        }
+        steps.push(json!({"op":name,"len":data.len(),"preview":String::from_utf8_lossy(&data[..data.len().min(160)])}));
+    }
+    Ok(json!({"text":String::from_utf8_lossy(&data),"hex":hex::encode(&data),"base64":base64::engine::general_purpose::STANDARD.encode(&data),"steps":steps}))
+}
+
+pub fn decrypt_cs_beacon_metadata(metadata:&str,key_material:&str)->Result<serde_json::Value>{
+    use rsa::RsaPrivateKey;
+    use rsa::traits::PublicKeyParts;
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    let raw=decode_bytes(metadata,"base64").unwrap_or_else(|_|hex::decode(metadata.trim()).unwrap_or_else(|_|metadata.as_bytes().to_vec()));
+    let key=if key_material.contains("BEGIN"){RsaPrivateKey::from_pkcs8_pem(key_material).or_else(|_|RsaPrivateKey::from_pkcs1_pem(key_material)).map_err(|e|CoreError::InvalidInput(format!("invalid RSA private key: {e}")))?}else{return Err(CoreError::InvalidInput("RSA private key must be PEM for current implementation".into()))};
+    let block=key.size();let mut plain=Vec::new();let mut errors=Vec::new();
+    for chunk in raw.chunks(block){
+        if chunk.len()!=block{errors.push(format!("short RSA block {} bytes",chunk.len()));continue}
+        match key.decrypt(rsa::Pkcs1v15Encrypt,chunk){Ok(mut x)=>plain.append(&mut x),Err(e)=>errors.push(e.to_string())}
+    }
+    let printable=plain.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/plain.len().max(1) as f64;
+    if plain.is_empty(){return Err(CoreError::Parse(format!("metadata RSA decryption failed: {}",errors.join("; "))))}
+    let strings_re=regex::Regex::new("[ -~]{4,120}").unwrap();let text=String::from_utf8_lossy(&plain).to_string();let strings=strings_re.find_iter(&text).map(|m|m.as_str().to_string()).collect::<Vec<_>>();
+    Ok(json!({"plaintext_hex":hex::encode(&plain),"text":text,"printable_score":printable,"strings":strings,"rsa_blocks":raw.len()/block,"errors":errors}))
+}
+
+pub fn match_cs_beacon_key(metadata:&str,key_material:&str)->serde_json::Value{
+    match decrypt_cs_beacon_metadata(metadata,key_material){Ok(v)=>json!({"matched":true,"result":v}),Err(e)=>json!({"matched":false,"error":e.to_string()})}
+}
+
+pub fn generate_kerberos_keytab(principal:&str,realm:&str,enctype:u16,key:&[u8],kvno:u32)->Vec<u8>{
+    fn w16(out:&mut Vec<u8>,v:u16){out.extend_from_slice(&v.to_be_bytes())}
+    fn w32(out:&mut Vec<u8>,v:u32){out.extend_from_slice(&v.to_be_bytes())}
+    fn wstr(out:&mut Vec<u8>,s:&str){w16(out,s.len() as u16);out.extend_from_slice(s.as_bytes())}
+    let mut body=Vec::new();let comps:Vec<&str>=principal.split('/').collect();
+    w16(&mut body,comps.len() as u16);wstr(&mut body,realm);for c in comps{wstr(&mut body,c)}
+    w32(&mut body,1);w32(&mut body,std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|x|x.as_secs() as u32).unwrap_or(0));body.push((kvno&0xff) as u8);w16(&mut body,enctype);w16(&mut body,key.len() as u16);body.extend_from_slice(key);
+    let mut out=vec![0x05,0x02];w32(&mut out,body.len() as u32);out.extend_from_slice(&body);out
+}
+
+fn aes128_ecb_decrypt_block(key:&[u8;16],block:&[u8;16])->[u8;16]{
+    use aes::cipher::{BlockDecrypt,KeyInit,generic_array::GenericArray};
+    let cipher=aes::Aes128::new(GenericArray::from_slice(key));let mut out=*GenericArray::from_slice(block);cipher.decrypt_block(&mut out);out.into()
+}
+fn aes128_ecb_encrypt_block(key:&[u8;16],block:&[u8;16])->[u8;16]{
+    use aes::cipher::{BlockEncrypt,KeyInit,generic_array::GenericArray};
+    let cipher=aes::Aes128::new(GenericArray::from_slice(key));let mut out=*GenericArray::from_slice(block);cipher.encrypt_block(&mut out);out.into()
+}
+fn aes128_ctr_crypt(data:&mut [u8],key:&[u8;16],nonce:&[u8;16]){
+    let mut counter=u128::from_be_bytes(*nonce);let mut off=0usize;
+    while off<data.len(){
+        let stream=aes128_ecb_encrypt_block(key,&counter.to_be_bytes());
+        let n=(data.len()-off).min(16);for i in 0..n{data[off+i]^=stream[i]}off+=n;counter=counter.wrapping_add(1);
+    }
+}
+
+pub struct NintendoLdnKeys{pub aes_kek_generation_source:[u8;16],pub aes_key_generation_source:[u8;16],pub master_key:[u8;16]}
+
+pub fn parse_nintendo_prod_keys(text:&str)->Result<NintendoLdnKeys>{
+    let mut kek_src=None;let mut key_src=None;let mut master=None;
+    for line in text.lines(){
+        let Some((name,value))=line.split_once('=') else{continue};
+        let Ok(bytes)=hex::decode(value.trim()) else{continue};
+        if bytes.len()<16{continue}
+        let mut arr=[0u8;16];arr.copy_from_slice(&bytes[..16]);
+        match name.trim(){
+            "aes_kek_generation_source"=>kek_src=Some(arr),
+            "aes_key_generation_source"=>key_src=Some(arr),
+            "master_key_00"=>master=Some(arr),
+            _=>{}
+        }
+    }
+    match (kek_src,key_src,master){(Some(a),Some(b),Some(c))=>Ok(NintendoLdnKeys{aes_kek_generation_source:a,aes_key_generation_source:b,master_key:c}),_=>Err(CoreError::InvalidInput("prod.keys missing aes_kek_generation_source/aes_key_generation_source/master_key_00".into()))}
+}
+
+impl NintendoLdnKeys{
+    const DERIVE_WITH:[u8;16]=[0xDA,0xD8,0xFC,0x8E,0x2D,0x04,0xAD,0x06,0x72,0xAF,0x4B,0x5B,0x48,0x53,0x25,0xA1];
+    const SEAL_KEY_SOURCE:[u8;16]=[0xF4,0x0C,0x16,0x26,0x0D,0x46,0x3B,0xE0,0x8C,0x6A,0x56,0xE5,0x82,0xD4,0x1B,0xF6];
+    fn seal_key(&self,key:&[u8;16])->[u8;16]{aes128_ecb_encrypt_block(&Self::SEAL_KEY_SOURCE,key)}
+    fn unseal_key(&self,key:&[u8;16])->[u8;16]{aes128_ecb_decrypt_block(&Self::SEAL_KEY_SOURCE,key)}
+    fn generate_aes_kek(&self,wrapped_kek:&[u8;16])->[u8;16]{
+        let temp=aes128_ecb_decrypt_block(&self.master_key,&self.aes_kek_generation_source);
+        let kek=aes128_ecb_decrypt_block(&temp,wrapped_kek);self.seal_key(&kek)
+    }
+    fn generate_aes_key(&self,access_key:&[u8;16],key_source:&[u8;16])->[u8;16]{
+        let kek=self.unseal_key(access_key);let src_kek=aes128_ecb_decrypt_block(&kek,&self.aes_key_generation_source);aes128_ecb_decrypt_block(&src_kek,key_source)
+    }
+    pub fn derive_key(&self,xor:&[u8;16],key_source:&[u8;16])->[u8;16]{
+        let mut t=Self::DERIVE_WITH;for i in 0..16{t[i]^=xor[i]}let kek=self.generate_aes_kek(&t);self.generate_aes_key(&kek,key_source)
+    }
+}
+
+pub fn decrypt_nintendo_ldn_frame(frame:&mut [u8],keys:&NintendoLdnKeys)->Result<serde_json::Value>{
+    const ACTION_KEY:[u8;16]=[0xC3,0xC0,0x78,0xFA,0x13,0x20,0x6A,0x7B,0xF5,0x69,0xD5,0x19,0x4F,0x83,0xE1,0x99];
+    if frame.len()<72{return Err(CoreError::InvalidInput("LDN frame too short; expect 40-byte header plus SHA256/content".into()))}
+    let header=&frame[..40];let content_len=u16::from_be_bytes([header[34],header[35]]) as usize;
+    if frame.len()<40+content_len+32{return Err(CoreError::InvalidInput(format!("LDN frame truncated: need {} bytes",40+content_len+32)))}
+    let hash16=sha2::Sha256::digest(&header[..32]);let mut key_source=[0u8;16];key_source.copy_from_slice(&hash16[..16]);
+    let key=keys.derive_key(&ACTION_KEY,&key_source);
+    let mut nonce=[0u8;16];nonce[..4].copy_from_slice(&header[36..40]);
+    let ssid=hex::encode(&header[16..32]);
+    aes128_ctr_crypt(&mut frame[40..40+content_len+32],&key,&nonce);
+    Ok(json!({"decrypted_bytes":content_len+32,"content_len":content_len,"ssid_hex":ssid,"key_hex":hex::encode(key),"nonce_hex":hex::encode(nonce)}))
+}

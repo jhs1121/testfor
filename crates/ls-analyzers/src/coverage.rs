@@ -1,0 +1,442 @@
+use ls_core::{AnalyzerGroup, AnalyzerMeta, ModuleResult, Result};
+use ls_db::SessionDb;
+use serde_json::json;
+use crate::{lossy_preview,result,PcapAnalyzer};
+use crate::protocols::PortTextAnalyzer;
+
+
+
+pub struct MySqlAnalyzer;
+impl PcapAnalyzer for MySqlAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mysql",name:"MySQL",group:AnalyzerGroup::Network,description:"MySQL wire packet、认证线索和 COM_QUERY SQL 语句提取",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut sessions=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
+            if port_a!=3306&&port_b!=3306{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
+            let server_dir=if port_a==3306{0}else{1};
+            let mut queries=Vec::new();let mut packets=Vec::new();let mut server_info=json!(null);
+            for (dir,data) in merge_direction_chunks(&chunks){
+                for pkt in parse_mysql_wire_packets(&data){
+                    if packets.len()<500{let mut x=pkt.clone();x["direction"]=json!(dir);packets.push(x)}
+                    if dir!=server_dir&&pkt["payload_len"].as_u64().unwrap_or(0)>1{
+                        if let Some(sql)=pkt["sql"].as_str(){queries.push(json!({"sequence":pkt["sequence"],"sql":sql}))}
+                    }
+                    if dir==server_dir&&server_info.is_null(){server_info=pkt["server_info"].clone()}
+                }
+            }
+            sessions.push(json!({"stream_id":sid,"server_info":server_info,"queries":queries,"query_count":queries.len(),"packets":packets}))
+        }}
+        let query_count=sessions.iter().map(|x|x["query_count"].as_u64().unwrap_or(0)).sum::<u64>();
+        Ok(result("mysql",json!({"sessions":sessions.len(),"queries":query_count}),json!({"sessions":sessions})))
+    }
+}
+
+fn parse_mysql_wire_packets(data:&[u8])->Vec<serde_json::Value>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+4<=data.len(){
+        let len=(data[pos] as usize)|((data[pos+1]as usize)<<8)|((data[pos+2]as usize)<<16);let seq=data[pos+3];pos+=4;
+        if len==0||pos+len>data.len(){break}
+        let body=&data[pos..pos+len];let command=body.first().copied().unwrap_or(0);
+        let command_name=match command{0=>"COM_SLEEP",1=>"COM_QUIT",2=>"COM_INIT_DB",3=>"COM_QUERY",4=>"COM_FIELD_LIST",5=>"COM_CREATE_DB",6=>"COM_DROP_DB",9=>"COM_STATISTICS",10=>"COM_PROCESS_INFO",11=>"COM_CONNECT",14=>"COM_PING",22=>"COM_STMT_PREPARE",23=>"COM_STMT_EXECUTE",25=>"COM_STMT_CLOSE",26=>"COM_STMT_RESET",_=>"other"};
+        let mut item=json!({"sequence":seq,"payload_len":len,"command":command,"command_name":command_name});
+        if command==3&&len>1{item["sql"]=json!(String::from_utf8_lossy(&body[1..]).to_string())}
+        if body.len()>10&&(body[0]==10||body[0]==9){
+            let nul=body.iter().skip(1).position(|x|*x==0).map(|x|x+1).unwrap_or(1);
+            item["server_info"]=json!({"protocol_version":body[0],"server_version":String::from_utf8_lossy(&body[1..nul]).to_string(),"connection_id":if body.len()>=nul+5{u32::from_le_bytes([body[nul+1],body[nul+2],body[nul+3],body[nul+4]])}else{0}})
+        }
+        out.push(item);pos+=len;
+    }
+    out
+}
+
+pub struct MqttAnalyzer;
+impl PcapAnalyzer for MqttAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mqtt",name:"MQTT",group:AnalyzerGroup::Webapp,description:"MQTT CONNECT/PUBLISH/SUBSCRIBE 解析、topic/payload 提取",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut messages=Vec::new();let mut publishes=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
+            if ![1883,8883].contains(&(port_a as u16))&&![1883,8883].contains(&(port_b as u16)){continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
+            for (dir,data) in merge_direction_chunks(&chunks){
+                for msg in parse_mqtt_packets(&data){
+                    let typ=msg["type"].as_u64().unwrap_or(0);
+                    if messages.len()<500{let mut row=msg.clone();row["stream_id"]=json!(sid);row["direction"]=json!(dir);messages.push(row)}
+                    if typ==3{
+                        if let Some(payload_hex)=msg["payload_hex"].as_str(){
+                            if let Ok(bytes)=hex::decode(payload_hex){
+                                let name=format!("mqtt_{}_{}_{}.bin",sid,dir,msg["topic"].as_str().unwrap_or("unknown").chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>());
+                                if let Ok(artifact)=db.store_file_artifact(session_id,"mqtt",&name,None,&bytes,json!({"stream_id":sid,"topic":msg["topic"]})){
+                                    publishes.push(artifact)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }}
+        Ok(result("mqtt",json!({"messages":messages.len(),"published_payloads":publishes.len()}),json!({"messages":messages,"published_payloads":publishes})))
+    }
+}
+
+fn merge_direction_chunks(chunks:&[(u8,Vec<u8>)])->Vec<(u8,Vec<u8>)>{
+    let mut out=Vec::<(u8,Vec<u8>)>::new();
+    for (d,p) in chunks{
+        if let Some(last)=out.last_mut(){if last.0==*d{last.1.extend_from_slice(p);continue}}
+        out.push((*d,p.clone()))
+    }
+    out
+}
+
+fn parse_mqtt_packets(data:&[u8])->Vec<serde_json::Value>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+2<=data.len(){
+        let first=data[pos];let typ=first>>4;let mut multiplier=1usize;let mut rem=0usize;let mut used=0usize;
+        loop{
+            if pos+1+used>=data.len()||used>=4{return out}
+            let b=data[pos+1+used];rem+=(b as usize&127)*multiplier;used+=1;if b&128==0{break}multiplier*=128;
+        }
+        let start=pos+1+used;let end=start+rem;if end>data.len(){break}
+        let body=&data[start..end];let type_name=match typ{1=>"CONNECT",2=>"CONNACK",3=>"PUBLISH",4=>"PUBACK",5=>"PUBREC",6=>"PUBREL",7=>"PUBCOMP",8=>"SUBSCRIBE",9=>"SUBACK",10=>"UNSUBSCRIBE",11=>"UNSUBACK",12=>"PINGREQ",13=>"PINGRESP",14=>"DISCONNECT",15=>"AUTH",_=>"RESERVED"};
+        let mut item=json!({"type":typ,"type_name":type_name,"flags":first&0xf,"remaining_len":rem});
+        if typ==3&&body.len()>=2{
+            let tl=((body[0] as usize)<<8)|body[1] as usize;
+            if 2+tl<=body.len(){
+                let topic=String::from_utf8_lossy(&body[2..2+tl]).to_string();let qos=(first>>1)&3;let mut ppos=2+tl;if qos>0{ppos+=2}
+                if ppos<=body.len(){item["topic"]=json!(topic);item["payload_len"]=json!(body.len()-ppos);item["payload_preview"]=json!(String::from_utf8_lossy(&body[ppos..]).chars().take(200).collect::<String>());item["payload_hex"]=json!(hex::encode(&body[ppos..]))}
+            }
+        }else if typ==1&&body.len()>=10{
+            let plen=((body[0] as usize)<<8)|body[1] as usize;if 2+plen+4<=body.len(){item["protocol"]=json!(String::from_utf8_lossy(&body[2..2+plen]));item["protocol_level"]=json!(body[2+plen]);item["connect_flags"]=json!(body[2+plen+1]);item["keepalive"]=json!(((body[2+plen+2]as u16)<<8)|body[2+plen+3]as u16)}
+        }else if typ==8&&body.len()>=4{
+            item["subscribe_preview"]=json!(String::from_utf8_lossy(&body[2..]).chars().take(200).collect::<String>())
+        }
+        out.push(item);pos=end;
+    }
+    out
+}
+
+pub struct AssetProfileAnalyzer;
+impl PcapAnalyzer for AssetProfileAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"asset_profile",name:"资产画像",group:AnalyzerGroup::Overview,description:"端点、端口、协议、字节量和活跃时间画像",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut hosts=std::collections::BTreeMap::<String,serde_json::Value>::new();
+        if let Some(arr)=streams.as_array(){for s in arr{for side in ["a","b"]{
+            let ip=s[format!("endpoint_{side}")].as_str().unwrap_or("").to_string();if ip.is_empty(){continue}
+            let port=s[format!("port_{side}")].as_i64().unwrap_or(0);let bytes=s[if side=="a"{"bytes_a_to_b"}else{"bytes_b_to_a"}].as_i64().unwrap_or(0);
+            let e=hosts.entry(ip.clone()).or_insert(json!({"ip":ip,"ports":[],"sessions":0,"bytes":0}));
+            e["sessions"]=json!(e["sessions"].as_i64().unwrap_or(0)+1);e["bytes"]=json!(e["bytes"].as_i64().unwrap_or(0)+bytes);
+            if port>0&&!e["ports"].as_array().map(|a|a.iter().any(|x|x.as_i64()==Some(port))).unwrap_or(false){e["ports"].as_array_mut().unwrap().push(json!(port))}
+        }}}
+        let mut assets:Vec<_>=hosts.into_values().collect();assets.sort_by_key(|x|std::cmp::Reverse(x["bytes"].as_i64().unwrap_or(0)));
+        Ok(result("asset_profile",json!({"assets":assets.len()}),json!({"assets":assets})))
+    }
+}
+
+pub struct CaptureCorrelationAnalyzer;
+impl PcapAnalyzer for CaptureCorrelationAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"capture_correlation",name:"抓包关联",group:AnalyzerGroup::Overview,description:"会话时序、端点重合和通信矩阵关联",default_enabled:false,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut pairs=std::collections::BTreeMap::<String,u64>::new();
+        if let Some(arr)=streams.as_array(){for s in arr{let a=s["endpoint_a"].as_str().unwrap_or("?");let b=s["endpoint_b"].as_str().unwrap_or("?");*pairs.entry(format!("{} -> {}",a,b)).or_default()+=1}}
+        let matrix:Vec<_>=pairs.into_iter().map(|(pair,count)|json!({"pair":pair,"sessions":count})).collect();
+        Ok(result("capture_correlation",json!({"pairs":matrix.len()}),json!({"matrix":matrix,"streams":streams})))
+    }
+}
+
+pub struct CookieAnalyzer;
+impl PcapAnalyzer for CookieAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"cookie",name:"Cookie",group:AnalyzerGroup::Threat,description:"HTTP Cookie/Set-Cookie 提取、敏感属性和会话线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let re=regex::bytes::Regex::new(r"(?i)(?:^|\r\n)(?:set-)?cookie:\s*([^\r\n]{1,2048})").unwrap();let mut hits=Vec::new();let mut seen=std::collections::BTreeSet::new();
+        for p in db.payloads(session_id)?.iter(){for c in re.captures_iter(p){if let Some(m)=c.get(1){let v=String::from_utf8_lossy(m.as_bytes()).to_string();if seen.insert(v.clone()){hits.push(json!({"cookie":v}))}}}}
+        Ok(result("cookie",json!({"cookies":hits.len()}),json!({"cookies":hits})))
+    }
+}
+
+pub struct XorPayloadAnalyzer;
+impl PcapAnalyzer for XorPayloadAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"xor_payload",name:"XOR 载荷",group:AnalyzerGroup::Threat,description:"单字节 XOR 爆破并检测可打印文本、MZ/HTTP/flag 特征",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut hits=Vec::new();
+        for (pi,payload) in db.payloads(session_id)?.iter().enumerate(){
+            if payload.len()<16||payload.len()>16384||pi>=200{continue}
+            let sample=&payload[..payload.len().min(1024)];
+            let plain_score=sample.iter().filter(|b|b.is_ascii_graphic()||**b==b'\r'||**b==b'\n'||**b==b'\t').count() as f64/sample.len() as f64;
+            if plain_score>0.72{continue}
+            let mut best=(0f64,0u8,String::new());
+            for key in 1u16..=255{let decoded:Vec<u8>=sample.iter().map(|b|b^(key as u8)).collect();let printable=decoded.iter().filter(|b|b.is_ascii_graphic()||**b==b'\r'||**b==b'\n'||**b==b'\t').count() as f64/decoded.len() as f64;
+                let text=String::from_utf8_lossy(&decoded).to_string();let bonus=if text.contains("MZ")||text.contains("HTTP")||text.to_ascii_lowercase().contains("flag{"){0.5}else{0.0};let score=printable+bonus;if score>best.0{best=(score,key as u8,text.chars().take(300).collect())}
+            }
+            if best.0>1.05{hits.push(json!({"payload_index":pi,"key":format!("0x{:02x}",best.1),"score":best.0,"preview":best.2}))}
+        }
+        Ok(result("xor_payload",json!({"hits":hits.len()}),json!({"hits":hits})))
+    }
+}
+
+pub struct EntropyAnalyzer;
+impl PcapAnalyzer for EntropyAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"entropy",name:"高熵数据",group:AnalyzerGroup::Files,description:"高熵 payload 统计，辅助发现加密/压缩/随机隧道数据",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut hits=Vec::new();for (i,p) in db.payloads(session_id)?.iter().enumerate(){if p.len()>=64{let e=shannon_entropy(p);if e>7.2{hits.push(json!({"payload_index":i,"len":p.len(),"entropy":e}))}}}
+        hits.sort_by(|a,b|b["entropy"].as_f64().partial_cmp(&a["entropy"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));hits.truncate(200);
+        Ok(result("entropy",json!({"high_entropy":hits.len()}),json!({"items":hits})))
+    }
+}
+fn shannon_entropy(p:&[u8])->f64{let mut counts=[0usize;256];for b in p{counts[*b as usize]+=1}let len=p.len() as f64;counts.iter().filter(|c|**c>0).map(|c|{let x=*c as f64/len;-x*x.log2()}).sum()}
+
+pub struct RegexBytesAnalyzer{pub id:&'static str,pub name:&'static str,pub group:AnalyzerGroup,pub pattern:&'static str,pub desc:&'static str}
+impl PcapAnalyzer for RegexBytesAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:self.group,description:self.desc,default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let re=regex::bytes::Regex::new(self.pattern).unwrap();let mut hits=Vec::new();for (i,p) in db.payloads(session_id)?.iter().enumerate(){for m in re.find_iter(p).take(10){hits.push(json!({"payload_index":i,"match":String::from_utf8_lossy(m.as_bytes()),"context":lossy_preview(&p[m.start().saturating_sub(80)..(m.end()+160).min(p.len())],300)}))}}
+        Ok(result(self.id,json!({"hits":hits.len()}),json!({"hits":hits})))
+    }
+}
+
+pub struct SmbAnalyzer;
+impl PcapAnalyzer for SmbAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"smb",name:"SMB",group:AnalyzerGroup::Threat,description:"SMB2/3 消息解析、CREATE/READ/WRITE 关联和文件提取",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut messages=Vec::new();let mut files=Vec::new();
+        if let Some(arr)=streams.as_array(){
+            for st in arr{
+                let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
+                if port_a!=445&&port_b!=445{continue}
+                let sid=st["stream_id"].as_i64().unwrap_or(0);
+                let chunks=db.stream_payloads(session_id,sid)?;
+                let mut d0=Vec::new();let mut d1=Vec::new();
+                for (dir,p) in chunks.iter(){if *dir==0{d0.extend_from_slice(p)}else{d1.extend_from_slice(p)}}
+                let server_dir=if port_a==445{0}else{1};
+                let client_data=if server_dir==0{&d1}else{&d0};
+                let server_data=if server_dir==0{&d0}else{&d1};
+                let mut create_names=std::collections::HashMap::<u64,String>::new();
+                let mut file_names=std::collections::HashMap::<String,String>::new();
+                let mut read_files=std::collections::HashMap::<u64,String>::new();
+                let mut chunks_by_file=std::collections::HashMap::<String,Vec<(u64,Vec<u8>)>>::new();
+                let mut message_count=0usize;
+                for (is_server,data) in [(false,client_data),(true,server_data)]{
+                    for msg in smb2_frames(data){
+                        if msg.len()<64{continue}
+                        message_count+=1;
+                        let command=u16le(msg,12);let msgid=u64le(msg,28);let status=u32le(msg,8);
+                        let cmdname=smb2_command_name(command);
+                        if messages.len()<200{messages.push(json!({"stream_id":sid,"server":is_server,"command":command,"command_name":cmdname,"message_id":msgid,"status":format!("0x{:08x}",status)}))}
+                        if command==5&&!is_server&&msg.len()>=112{
+                            let name_off=u16le(msg,108) as usize;let name_len=u16le(msg,110) as usize;
+                            if name_off>=64&&name_len>0&&name_off+name_len<=msg.len(){
+                                let name=decode_utf16le(&msg[name_off..name_off+name_len]);
+                                if !name.is_empty(){create_names.insert(msgid,name);}
+                            }
+                        }else if command==5&&is_server&&status==0&&msg.len()>=144{
+                            let fid=hex::encode(&msg[128..144]);
+                            if let Some(name)=create_names.get(&msgid){file_names.insert(fid.clone(),name.clone());}
+                        }else if command==8&&!is_server&&msg.len()>=96{
+                            let fid=hex::encode(&msg[80..96]);read_files.insert(msgid,fid);
+                        }else if command==8&&is_server&&status==0&&msg.len()>=72{
+                            if let Some(fid)=read_files.get(&msgid){
+                                let data_off=msg[66] as usize;let data_len=u32le(msg,68) as usize;
+                                if data_off>=64&&data_len>0&&data_off+data_len<=msg.len(){chunks_by_file.entry(fid.clone()).or_default().push((u64::MAX,msg[data_off..data_off+data_len].to_vec()))}
+                            }
+                        }else if command==9&&!is_server&&msg.len()>=96{
+                            let fid=hex::encode(&msg[80..96]);let file_offset=u64le(msg,72);let data_off=u16le(msg,66) as usize;let data_len=u32le(msg,68) as usize;
+                            if data_off>=64&&data_len>0&&data_off+data_len<=msg.len(){chunks_by_file.entry(fid).or_default().push((file_offset,msg[data_off..data_off+data_len].to_vec()))}
+                        }
+                    }
+                }
+                for (fid,mut parts) in chunks_by_file{
+                    let sequential=parts.iter().any(|x|x.0==u64::MAX);
+                    if !sequential{parts.sort_by_key(|x|x.0)}
+                    let mut data=Vec::new();for (_,part) in parts{data.extend_from_slice(&part)}
+                    if data.len()<4{continue}
+                    let name=file_names.get(&fid).cloned().unwrap_or_else(||format!("smb_file_{}.bin",&fid[..8.min(fid.len())]));
+                    if let Ok(artifact)=db.store_file_artifact(session_id,"smb",&name,None,&data,json!({"stream_id":sid,"file_id":fid})){
+                        files.push(artifact)
+                    }
+                }
+                if message_count>0{
+                    // stream accounted in per-message rows
+                }
+            }
+        }
+        Ok(result("smb",json!({"messages":messages.len(),"files":files.len()}),json!({"messages":messages,"files":files})))
+    }
+}
+
+fn u16le(b:&[u8],o:usize)->u16{if o+2<=b.len(){u16::from_le_bytes([b[o],b[o+1]])}else{0}}
+fn u32le(b:&[u8],o:usize)->u32{if o+4<=b.len(){u32::from_le_bytes([b[o],b[o+1],b[o+2],b[o+3]])}else{0}}
+fn u64le(b:&[u8],o:usize)->u64{if o+8<=b.len(){u64::from_le_bytes([b[o],b[o+1],b[o+2],b[o+3],b[o+4],b[o+5],b[o+6],b[o+7]])}else{0}}
+fn decode_utf16le(b:&[u8])->String{let units=b.chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>();String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()}
+fn smb2_command_name(c:u16)->&'static str{match c{0=>"NEGOTIATE",1=>"SESSION_SETUP",2=>"LOGOFF",3=>"TREE_CONNECT",4=>"TREE_DISCONNECT",5=>"CREATE",6=>"CLOSE",7=>"FLUSH",8=>"READ",9=>"WRITE",10=>"LOCK",11=>"IOCTL",12=>"CANCEL",13=>"ECHO",14=>"QUERY_DIRECTORY",15=>"CHANGE_NOTIFY",16=>"QUERY_INFO",17=>"SET_INFO",18=>"OPLOCK_BREAK",_=>"UNKNOWN"}}
+
+fn smb2_frames(data:&[u8])->Vec<&[u8]>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+68<=data.len(){
+        let n=((data[pos] as usize)<<16)|((data[pos+1] as usize)<<8)|(data[pos+2] as usize);
+        if n>=64&&pos+4+n<=data.len()&&data[pos+4..].starts_with(b"\xfeSMB")&&u16le(&data[pos+4..],4)==64{
+            out.push(&data[pos+4..pos+4+n]);pos+=4+n;continue
+        }
+        if data[pos..].starts_with(b"\xfeSMB")&&u16le(&data[pos..],4)==64{
+            out.push(&data[pos..]);break
+        }
+        let scan_start=pos+1;
+        let mut found=None;
+        for i in scan_start..data.len().saturating_sub(68){
+            if data[i..].starts_with(b"\xfeSMB")&&u16le(&data[i..],4)==64{found=Some(i);break}
+        }
+        if let Some(i)=found{pos=i;continue}
+        break
+    }
+    out
+}
+
+pub struct NtlmAnalyzer;
+impl PcapAnalyzer for NtlmAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ntlm",name:"NTLM",group:AnalyzerGroup::Threat,description:"NTLMSSP 协商/挑战/认证字段、用户域名主机和响应哈希提取",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut hits=Vec::new();let mut credentials=Vec::new();
+        for (i,p) in db.payloads(session_id)?.iter().enumerate(){
+            let mut search=0usize;
+            while let Some(pos)=find_subslice(&p[search..],b"NTLMSSP\0").map(|x|x+search){
+                let msg=p[pos..].to_vec();let parsed=parse_ntlm_message(&msg);
+                if let Some(v)=parsed{
+                    if v["message_type"].as_u64()==Some(3){credentials.push(v.clone())}
+                    hits.push(json!({"payload_index":i,"offset":pos,"message":v,"strings":printable_strings(&p[pos..p.len().min(pos+512)])}))
+                }
+                search=pos+8;
+            }
+        }
+        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len()}),json!({"messages":hits,"credentials":credentials})))
+    }
+}
+
+fn ntlm_secbuf(msg:&[u8],off:usize)->Option<Vec<u8>>{
+    if off+8>msg.len(){return None}
+    let len=u16::from_le_bytes([msg[off],msg[off+1]]) as usize;let pos=u32::from_le_bytes([msg[off+4],msg[off+5],msg[off+6],msg[off+7]]) as usize;
+    if pos+len>msg.len(){return None}
+    Some(msg[pos..pos+len].to_vec())
+}
+fn ntlm_text(bytes:&[u8],unicode:bool)->String{if unicode{decode_utf16le(bytes)}else{String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string()}}
+fn parse_ntlm_message(msg:&[u8])->Option<serde_json::Value>{
+    if msg.len()<12{return None}
+    let typ=u32::from_le_bytes([msg[8],msg[9],msg[10],msg[11]]);
+    let mut out=json!({"message_type":typ});
+    match typ{
+        1=>{
+            if msg.len()>=16{let flags=u32::from_le_bytes([msg[12],msg[13],msg[14],msg[15]]);out["flags"]=json!(format!("0x{:08x}",flags))}
+        }
+        2=>{
+            if let Some(target)=ntlm_secbuf(msg,12){out["target_name"]=json!(ntlm_text(&target,true))}
+            if msg.len()>=32{out["server_challenge"]=json!(hex::encode(&msg[24..32]))}
+            if let Some(info)=ntlm_secbuf(msg,40){out["target_info"]=json!(hex::encode(info))}
+        }
+        3=>{
+            let lm=ntlm_secbuf(msg,12).unwrap_or_default();let nt=ntlm_secbuf(msg,20).unwrap_or_default();
+            let domain=ntlm_secbuf(msg,28).unwrap_or_default();let user=ntlm_secbuf(msg,36).unwrap_or_default();let host=ntlm_secbuf(msg,44).unwrap_or_default();
+            let unicode=msg.len()>=64&&(u32::from_le_bytes([msg[60],msg[61],msg[62],msg[63]])&1)!=0||user.iter().skip(1).step_by(2).filter(|x|**x==0).count()>user.len()/4;
+            out["domain"]=json!(ntlm_text(&domain,unicode));out["user"]=json!(ntlm_text(&user,unicode));out["workstation"]=json!(ntlm_text(&host,unicode));
+            out["lm_response"]=json!(hex::encode(lm));out["nt_response"]=json!(hex::encode(nt));
+            if let Some(key)=ntlm_secbuf(msg,52){out["session_key"]=json!(hex::encode(key))}
+        }
+        _=>{}
+    }
+    Some(out)
+}
+
+fn find_subslice(hay:&[u8],needle:&[u8])->Option<usize>{hay.windows(needle.len()).position(|w|w==needle)}
+fn printable_strings(p:&[u8])->Vec<String>{let re=regex::bytes::Regex::new("[ -~]{4,80}").unwrap();re.find_iter(p).take(12).map(|m|String::from_utf8_lossy(m.as_bytes()).to_string()).collect()}
+
+pub struct UdpExfilAnalyzer;
+impl PcapAnalyzer for UdpExfilAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"udp_exfil",name:"UDP 外传",group:AnalyzerGroup::Threat,description:"大 payload UDP、长 DNS label 和高频小包外传线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,src,dst,sport,dport,length(payload),payload FROM packets WHERE session_id=?1 AND protocol='udp'").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,i64>(5)?,r.get::<_,Vec<u8>>(6)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut items=Vec::new();for r in rows{let (packet_no,src,dst,sport,dport,len,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;let long_label=String::from_utf8_lossy(&payload).split(|c:char|!c.is_ascii_alphanumeric()&&c!='-'&&c!='.').any(|x|x.len()>=32);if len>=512||long_label{items.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"sport":sport,"dport":dport,"len":len,"long_label":long_label}))}}
+        Ok(result("udp_exfil",json!({"items":items.len()}),json!({"items":items})))
+    }
+}
+
+pub struct FakeTlsAnalyzer;
+impl PcapAnalyzer for FakeTlsAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"fake_tls",name:"伪装 TLS",group:AnalyzerGroup::Threat,description:"443/8443 端口但非 TLS record 的明文或私有协议线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut items=Vec::new();
+        if let Some(arr)=streams.as_array(){for s in arr{if ![443,8443,9443].iter().any(|p|s["port_a"].as_i64()==Some(*p)||s["port_b"].as_i64()==Some(*p)){continue}let sid=s["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;let mut data=Vec::new();for (_,p) in chunks.iter(){data.extend_from_slice(p)}if data.len()>4&&!(data[0]==0x16&&data[1]==3){items.push(json!({"stream_id":sid,"preview":lossy_preview(&data,256)}))}}}
+        Ok(result("fake_tls",json!({"streams":items.len()}),json!({"streams":items})))
+    }
+}
+
+pub struct C2Analyzer;
+impl PcapAnalyzer for C2Analyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"c2",name:"C2 会话",group:AnalyzerGroup::Threat,description:"重复外联、小包心跳、固定间隔和可疑端点基础识别",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;let mut bydst=std::collections::BTreeMap::<String,Vec<serde_json::Value>>::new();
+        if let Some(arr)=streams.as_array(){for s in arr{let dst=format!("{}:{}",s["endpoint_b"].as_str().unwrap_or("?"),s["port_b"].as_i64().unwrap_or(0));bydst.entry(dst).or_default().push(s.clone())}}
+        let mut suspects=Vec::new();for (dst,ss) in bydst{if ss.len()>=3{suspects.push(json!({"endpoint":dst,"sessions":ss.len(),"reason":" repeated destination sessions"}))}else if ss.len()==1{let s=&ss[0];let total=s["bytes_a_to_b"].as_i64().unwrap_or(0)+s["bytes_b_to_a"].as_i64().unwrap_or(0);if total<2048&&s["port_b"].as_i64().map(|p|p>1024).unwrap_or(false){suspects.push(json!({"endpoint":dst,"sessions":1,"reason":"small high-port exchange"}))}}}
+        Ok(result("c2",json!({"suspects":suspects.len()}),json!({"suspects":suspects})))
+    }
+}
+
+pub struct AttackTimelineAnalyzer;
+impl PcapAnalyzer for AttackTimelineAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"attack_timeline",name:"攻击时间线",group:AnalyzerGroup::Threat,description:"按时间聚合扫描、注入、爆破和可疑模块命中",default_enabled:false,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let modules=db.load_module_results(session_id)?;let mut events=Vec::new();
+        if let Some(arr)=modules.as_array(){for m in arr{if ["sqli","webshell","cmdi","scanner","web_brute_force","reverse_shell","secrets"].contains(&m["module_id"].as_str().unwrap_or("")){events.push(json!({"module":m["module_id"],"summary":m["summary"]}))}}}
+        Ok(result("attack_timeline",json!({"events":events.len()}),json!({"events":events,"note":"当前为模块级聚合，未精细到包级时间戳"})))
+    }
+}
+
+pub struct KerberosAnalyzer;
+impl PcapAnalyzer for KerberosAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"kerberos",name:"Kerberos",group:AnalyzerGroup::Threat,description:"Kerberos AS/TGS 消息类型、realm、principal 和加密类型线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND (sport=88 OR dport=88) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let msgtypes=[(0x6au8,"AS-REQ"),(0x6b,"AS-REP"),(0x6c,"TGS-REQ"),(0x6d,"TGS-REP"),(0x6e,"AP-REQ"),(0x6f,"AP-REP"),(0x7e,"KRB-ERROR"),(0x7b,"KRB-SAFE"),(0x7d,"KRB-PRIV")];
+        let etypes=[(1u8,"des-cbc-crc"),(3,"des-cbc-md5"),(17,"aes128-cts-hmac-sha1-96"),(18,"aes256-cts-hmac-sha1-96"),(23,"rc4-hmac"),(24,"rc4-hmac-exp"),(25,"camellia128"),(26,"camellia256")];
+        let mut msg_counts=std::collections::BTreeMap::<String,u64>::new();let mut realms=std::collections::BTreeSet::new();let mut principals=std::collections::BTreeSet::new();let mut etype_set=std::collections::BTreeSet::new();let mut packets=Vec::new();
+        for r in rows{
+            let (pn,raw)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let payload=if raw.len()>8&&raw[0]==0&&(u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize+4)==raw.len(){&raw[4..]}else{&raw[..]};
+            if payload.len()<8{continue}
+            let mut found_type=None;
+            for (tag,name) in msgtypes{if payload.iter().take(12).any(|b|*b==tag){found_type=Some(name);*msg_counts.entry(name.into()).or_insert(0)+=1;break}}
+            let mut et=Vec::new();
+            for w in payload.windows(3){
+                if w[0]==0x02&&w[1]==0x01{if let Some((_,name))=etypes.iter().find(|(v,_)|*v==w[2]){etype_set.insert(*name);et.push(*name)}}
+            }
+            let mut strings=Vec::new();let mut cur=Vec::new();
+            for b in payload{if b.is_ascii_graphic()&&(*b!=b'|'&&*b!=b'{'&&*b!=b'}'){cur.push(*b)}else{if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}cur.clear()}}
+            if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}
+            for st in strings.iter().filter(|x|x.len()<=64&&x.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='-'||c=='_'||c=='@'||c=='/'||c=='$')){
+                let clean=st.trim_matches(|c:char|c=='.');
+                if clean.chars().all(|c|c.is_uppercase()||c.is_ascii_digit()||c=='.'||c=='-'||c=='_')&&clean.contains('.'){realms.insert(clean.to_string());}
+                else if clean.len()>=3&&!clean.chars().all(|c|c.is_ascii_digit())&&!clean.contains('.')||(clean.contains('@'))||(clean.ends_with('$')){principals.insert(clean.to_string());}
+            }
+            if packets.len()<100{packets.push(json!({"packet_no":pn,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>()}))}
+        }
+        Ok(result("kerberos",json!({"packets":packets.len(),"realms":realms.len(),"principals":principals.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set})))
+    }
+}
+
+
+pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
+    let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
+        Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
+        Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
+    ];
+    let specs:&[(&'static str,&'static str,AnalyzerGroup,&'static [u16],&'static [&'static str])]=&[
+        ("quic","QUIC",AnalyzerGroup::Webapp,&[443,8443],&[]),("grpc","gRPC",AnalyzerGroup::Webapp,&[50051],&["grpc"]),("rtsp","RTSP",AnalyzerGroup::Webapp,&[554,8554],&["RTSP/"]),("rtmp","RTMP",AnalyzerGroup::Webapp,&[1935],&[]),("sip","SIP",AnalyzerGroup::Webapp,&[5060,5061],&["INVITE sip:","REGISTER sip:"]),("coap","CoAP",AnalyzerGroup::Webapp,&[5683,5684],&[]),("irc","IRC",AnalyzerGroup::Webapp,&[6667,6697],&["NICK ","JOIN #","PRIVMSG"]),("wechat","微信流量线索",AnalyzerGroup::Webapp,&[80,443],&["weixin","wechat","micromessenger"]),("qq","QQ 流量线索",AnalyzerGroup::Webapp,&[80,443,8080],&["tencent","qq.com"]),("cms","CMS 识别",AnalyzerGroup::Webapp,&[80,8080],&["wp-content","wp-login","dedecms","phpcms","thinkphp"]),
+        ("rdp","RDP",AnalyzerGroup::Remote,&[3389],&[]),("vnc","VNC",AnalyzerGroup::Remote,&[5900,5901],&["RFB "]),("rmcp","RMCP/IPMI",AnalyzerGroup::Remote,&[623],&[]),
+        ("radius","RADIUS",AnalyzerGroup::Network,&[1812,1813],&[]),("ike","IKE/IPsec",AnalyzerGroup::Network,&[500,4500],&[]),("ssdp","SSDP",AnalyzerGroup::Network,&[1900],&["M-SEARCH","NOTIFY * HTTP"]),("stun","STUN",AnalyzerGroup::Network,&[3478,5349],&[]),("wireguard","WireGuard",AnalyzerGroup::Network,&[51820],&[]),("zabbix","Zabbix",AnalyzerGroup::Network,&[10050,10051],&["ZBXD"]),("loopback","Loopback",AnalyzerGroup::Network,&[],&["localhost","127.0.0.1"]),
+        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("modbus","Modbus",AnalyzerGroup::IcsIot,&[502],&[]),("iec104","IEC 104",AnalyzerGroup::IcsIot,&[2404],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("s7","Siemens S7",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("wifi","WiFi",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth","Bluetooth",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth_le","Bluetooth LE",AnalyzerGroup::IcsIot,&[],&[]),("can_pcap","CAN",AnalyzerGroup::IcsIot,&[],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("zigbee","Zigbee",AnalyzerGroup::IcsIot,&[17754],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
+        ("ldap","LDAP",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("ldap_seal","LDAP Seal",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("smb3","SMB3",AnalyzerGroup::Threat,&[445],&[]),("winrm","WinRM",AnalyzerGroup::Threat,&[5985,5986],&["wsman","wsman.xsd"]),("k8s","Kubernetes",AnalyzerGroup::Threat,&[6443,10250,2379,2380],&["kubernetes","/api/v1/"]),("ad_domain","AD 域名线索",AnalyzerGroup::Threat,&[88,389,445],&["_ldap._tcp","_kerberos._tcp"]),
+    ];
+    for (id,name,group,ports,keys) in specs{out.push(Box::new(PortTextAnalyzer{id,name,group:*group,ports,keywords:keys}))}
+    out
+}

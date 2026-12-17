@@ -1,0 +1,150 @@
+# LovelySpark Clone 使用说明
+
+这是一个按 LovelySpark 功能架构重写的离线分析工具。当前实现不包含 license、认证、遥测、设备上报、吊销检查和强制更新，也不会主动连接 LovelySpark/作者服务器。
+
+## 当前组成
+
+- Rust workspace：核心分析、PCAP/PCAPNG 解析、SQLite 缓存、日志/EVTX、解密、导出、MCP、回放、外部工具。
+- Tauri v2 桌面壳：最小可用界面，不追求复刻原 UI。
+- `ls-cli`：命令行和 MCP stdio 入口。
+- analyzer catalog：138 个 PCAP 分析模块全部注册（默认运行 136 个；overview/streams 为基础模块）。
+- 已实现深化协议：HTTP（含 chunked/gzip/multipart 上传提取）、FTP/EPSV、DNS、ICMP、SMTP、SMB2/NTLM、MQTT、WebSocket、MySQL、PostgreSQL、Redis、MongoDB、ARP、Kerberos（realm/principal/etype）、USB HID。
+- PCAPNG 增强：解析 packet comment 与 Decryption Secrets Block（TLS keylog），支持 classic PCAP 正确 linktype。
+- 隧道检测：IPIP/GRE 统计 + DNS 隧道子域名 hex 重组并落盘 artifact。
+- operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
+- 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
+
+## 构建
+
+Windows 下需要先进入 MSVC 环境：
+
+```bat
+"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+cd /d C:\Users\Administrator\repos\lovelyspark-clone
+cargo build -p ls-cli -p lovelyspark-clone-app
+```
+
+## CLI 分析 PCAP
+
+```bat
+target\debug\ls-cli.exe C:\path\to\sample.pcapng
+```
+
+减少输出、指定缓存：
+
+```bat
+target\debug\ls-cli.exe C:\path\to\sample.pcapng --db C:\work\sample.db --summary
+```
+
+输出包含：
+
+- `session_id`
+- `db_path`
+- packet/stream 统计
+- 136+ 个默认启用模块的 summary/data
+
+四个重模块默认关闭：`capture_correlation`、`crs`、`attack_timeline`、`suricata`；通过 `analyze_pcap_deep_force` 或后续 UI 选项手动运行。
+
+## 日志/EVTX
+
+```bat
+target\debug\ls-cli.exe --log C:\path\to\access.log
+target\debug\ls-cli.exe --log C:\path\to\security.evtx
+```
+
+程序会按扩展名 `.evtx` 使用 EVTX parser，否则按文本/Web 日志处理。
+
+## 桌面程序
+
+```bat
+target\debug\lovelyspark-clone-app.exe
+```
+
+当前界面支持：
+
+1. 输入 PCAP 路径并运行完整分析；
+2. 输入日志/EVTX 路径并运行日志模块；
+3. 分页查询 packet；
+4. 导出 JSON/HTML 报告；
+5. 手工执行任意 operation，自动带上当前 `db_path/session_id`。
+
+## MCP stdio
+
+```bat
+target\debug\ls-cli.exe --mcp
+```
+
+换行 JSON-RPC 示例：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"decode_text","arguments":{"input":"aGVsbG8=","encoding":"base64"}}}
+```
+
+## Operation 调用
+
+```bat
+target\debug\ls-cli.exe --op list_operations "{}"
+target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\"base64\"}"
+```
+
+常用 operation：
+
+- `open_pcap_file` / `analyze_pcap_deep` / `analyze_pcap_deep_force`
+- `query_pcap_packets` / `query_pcap_streams` / `follow_stream_bytes`
+- `export_filtered_pcap` / `merge_pcaps_cmd` / `export_pcap_certificates`
+- `export_http_objects` / `load_http_object_body`
+- `export_tftp_file` / `export_smb_file` / `export_mail_item` / `export_mqtt_payload`
+- `compute_archive_analysis` / `extract_archive_entry` / `export_archive_entry`
+- `decrypt_webshell_payload` / `brute_force_behinder` / `decrypt_shiro_rememberme`
+- `decrypt_cs_beacon_metadata` / `match_cs_beacon_key`
+- `generate_kerberos_keytab_file` / `run_kerberos_decryption_preview`
+- `decrypt_smb3_with_credentials` / `decrypt_domain_session` / `rdp_decrypt_with_key`
+- `decrypt_nintendo_ldn`
+- `python_ide_run` / `mysql_playground_run` / `evaluate_condition`
+- `run_tshark` / `run_hashcat` / `run_john`
+
+## 已验证样例
+
+### SQLi 盲注样本
+
+`sqltest.pcapng`：
+
+- 9720 packets / 972 streams
+- SQLi 模块识别 1457 个命中、92 个盲注位置
+- 自动恢复并合入 flags 模块：`flag{47edb8300ed5f9b28fc54b0d09ecdef7}`
+
+### FTP 样本
+
+`ftp.pcapng`：
+
+- 识别 `USER ctf` / `PASS password1234567890` / `RETR flag.zip`
+- 正确解析 EPSV 被动端口
+- 自动关联数据流并提取 `flag.zip`（246 bytes，SHA256 与文件雕刻结果一致）
+
+## 显示过滤器
+
+`filter_packets` / `export_filtered_pcap` 等支持简化 Wireshark 风格表达式：`tcp`、`http`、`dns`、`ip.addr==1.2.3.4`、`tcp.port==80`、`frame.len>100`、`contains`、`matches`，以及 `&&`/`||`/`!` 组合。
+
+## 重要限制
+
+当前不是严格逐字节/逐 UI 的 1:1 复刻。主要限制：
+
+1. 138 个模块和 160 个 operation 均已注册，但很多专项模块仍是启发式实现，不等价原软件全部协议级细节。
+2. SQL playground 使用本地 SQLite session cache 模拟查询体验，不是真实 MySQL/PostgreSQL/MongoDB 服务端引擎。
+3. SMB3/域会话解密目前依赖预计算 session key 并调用 Wireshark/tshark；从 NTLM 凭据自动派生密钥还未完成。
+4. RDP 解密覆盖 TLS/CredSSP 子集；早期专有 RDP Security 加密未完成。
+5. Kerberos 解密依赖 tshark/Wireshark 的 Kerberos 支持；keytab 文件可本地生成。
+6. Suricata 模块只有在本机安装/配置 Suricata 后可用，默认关闭。
+7. YARA/Sigma 尚未接入完整规则引擎；目前提供简化 CRS/条件表达式/威胁情报匹配。
+8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
+9. 压缩包支持 ZIP/TAR/TAR.GZ/GZIP（含 ZIP 密码）；RAR/7z 完整解压尚未实现。
+10. Kerberos 为启发式 realm/principal/etype 提取，未做完整 ASN.1 票据解析；工业/无线/游戏协议多数仍是识别级。
+11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
+
+## 安全边界
+
+- 不实现原认证/license/设备指纹/遥测/吊销/更新逻辑。
+- MCP/CLI 默认只读本地文件；`replay_payloads`/`replay_streams_bulk` 默认 `dry_run=true`，如需真实发包必须显式关闭 dry-run。
+- 外部工具（tshark/suricata/hashcat/john/java）只调用本机已安装程序，不自动下载。

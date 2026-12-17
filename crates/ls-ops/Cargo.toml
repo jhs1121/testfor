@@ -1,0 +1,27 @@
+[package]
+name = "ls-ops"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ls-core = { path = "../ls-core" }
+ls-db = { path = "../ls-db" }
+ls-pcap = { path = "../ls-pcap" }
+ls-analyzers = { path = "../ls-analyzers" }
+ls-logs = { path = "../ls-logs" }
+ls-crypto = { path = "../ls-crypto" }
+ls-tools = { path = "../ls-tools" }
+ls-scripting = { path = "../ls-scripting" }
+ls-export = { path = "../ls-export" }
+ls-replay = { path = "../ls-replay" }
+ls-extract = { path = "../ls-extract" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+base64.workspace = true
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true

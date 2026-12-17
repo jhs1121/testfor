@@ -1,0 +1,19 @@
+[package]
+name = "ls-analyzers"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ls-core = { path = "../ls-core" }
+ls-db = { path = "../ls-db" }
+ls-tools = { path = "../ls-tools" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+regex.workspace = true
+base64.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+flate2.workspace = true

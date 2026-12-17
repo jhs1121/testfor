@@ -1,0 +1,383 @@
+use ls_core::{AnalyzerGroup, AnalyzerMeta, ModuleResult, Result};
+use ls_db::SessionDb;
+use serde_json::json;
+
+mod attack;
+mod coverage;
+mod protocols;
+mod remaining;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AnalyzerCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub description: String,
+    pub default_enabled: bool,
+    pub heavy: bool,
+}
+
+pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
+    serde_json::from_str(include_str!("analyzer_catalog.json")).expect("embedded analyzer catalog must be valid")
+}
+
+pub fn implemented_analyzer_ids() -> &'static [&'static str] {
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "sip", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+}
+
+pub trait PcapAnalyzer: Send + Sync {
+    fn meta(&self) -> AnalyzerMeta;
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult>;
+}
+
+pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
+    let base: Vec<Box<dyn PcapAnalyzer>> = vec![
+        Box::new(OverviewAnalyzer),
+        Box::new(StreamAnalyzer),
+        Box::new(HttpAnalyzer),
+        Box::new(DnsAnalyzer),
+        Box::new(IcmpAnalyzer),
+        Box::new(FtpAnalyzer),
+        Box::new(FileCarvingAnalyzer),
+        Box::new(FlagsAnalyzer),
+    ];
+    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).collect()
+}
+
+pub fn run_analyzers(db: &SessionDb, session_id: &str) -> Result<Vec<ModuleResult>> {
+    run_analyzers_with_options(db, session_id, false)
+}
+
+pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manual: bool) -> Result<Vec<ModuleResult>> {
+    let catalog = analyzer_catalog();
+    let mut out = Vec::new();
+    for analyzer in core_analyzers() {
+        let id = analyzer.meta().id;
+        let manual = catalog.iter().find(|e| e.id == id).map(|e| !e.default_enabled).unwrap_or(false);
+        if manual && !include_manual { continue; }
+        let start=std::time::Instant::now();
+        let result = match analyzer.analyze(db, session_id){
+            Ok(r)=>r,
+            Err(e)=>{let meta=analyzer.meta();ModuleResult{module_id:id.into(),summary:json!({"error":e.to_string()}),data:json!({"error":e.to_string()}),artifacts:vec![],warnings:vec![format!("analyzer {} failed: {}",meta.name,e)]}}
+        };
+        let elapsed=start.elapsed();
+        if elapsed.as_millis()>50{eprintln!("analyzer {id} took {}ms",elapsed.as_millis())}
+        db.save_module_result(session_id, &result)?;
+        out.push(result);
+    }
+    if let Some(recovered)=out.iter().find(|r|r.module_id=="sqli").and_then(|r|r.data["blind_injection"]["flags"].as_array()).filter(|x|!x.is_empty()){
+        let recovered=recovered.iter().filter_map(|x|x.as_str().map(|s|s.to_string())).collect::<Vec<_>>();
+        if let Some(flags)=out.iter_mut().find(|r|r.module_id=="flags"){
+            if let Some(arr)=flags.data["flags"].as_array_mut(){
+                let mut seen=arr.iter().filter_map(|x|x["value"].as_str().map(|s|s.to_string())).collect::<std::collections::BTreeSet<_>>();
+                for value in recovered{if seen.insert(value.clone()){arr.push(json!({"value":value,"encoding":"blind_sqli"}))}}
+                flags.summary=json!({"flags":arr.len()});
+                db.save_module_result(session_id,flags)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn result(id: &str, summary: serde_json::Value, data: serde_json::Value) -> ModuleResult {
+    ModuleResult { module_id: id.into(), summary, data, artifacts: vec![], warnings: vec![] }
+}
+
+pub(crate) fn lossy_preview(bytes: &[u8], max: usize) -> String {
+    let mut s = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).to_string();
+    s = s.chars().map(|c| if c.is_control() && c != '\n' && c != '\r' && c != '\t' { '.' } else { c }).collect();
+    s
+}
+
+struct OverviewAnalyzer;
+impl PcapAnalyzer for OverviewAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"overview", name:"分析概览", group:AnalyzerGroup::Overview, description:"包数、协议分布、会话数和时间范围", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let packets = db.packet_count(session_id)?;
+        let protocols = db.protocol_counts(session_id)?;
+        let streams = db.list_streams(session_id)?;
+        let stream_count = streams.as_array().map(|x| x.len()).unwrap_or(0);
+        Ok(result("overview", json!({"packets":packets,"streams":stream_count}), json!({"packet_count":packets,"stream_count":stream_count,"protocols":protocols})))
+    }
+}
+
+struct StreamAnalyzer;
+impl PcapAnalyzer for StreamAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"streams", name:"数据流", group:AnalyzerGroup::Overview, description:"TCP/UDP 会话清单和双向字节统计", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let streams = db.list_streams(session_id)?;
+        let count = streams.as_array().map(|x| x.len()).unwrap_or(0);
+        Ok(result("streams", json!({"streams":count}), json!({"streams":streams})))
+    }
+}
+
+struct HttpAnalyzer;
+impl PcapAnalyzer for HttpAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"http", name:"HTTP", group:AnalyzerGroup::Webapp, description:"HTTP 请求/响应、Host、路径、状态码、长连接多请求和对象线索", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let streams = db.list_streams(session_id)?;
+        let mut exchanges = Vec::new();
+        let req_re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+([^\s]+)\s+HTTP/(1\.[01]|2)").unwrap();
+        let host_re=regex::Regex::new(r"(?im)^host:\s*([^\r\n]+)").unwrap();
+        if let Some(arr) = streams.as_array() {
+            for s in arr {
+                let sid = s["stream_id"].as_i64().unwrap_or(0);
+                let chunks = db.stream_payloads(session_id, sid)?;
+                let mut dirs=[Vec::new(),Vec::new()];
+                for (dir,p) in chunks.iter() { if (*dir as usize)<2{dirs[*dir as usize].extend_from_slice(p)} }
+                let text0=lossy_preview(&dirs[0],16384);let text1=lossy_preview(&dirs[1],16384);
+                let server_dir=if [80,8080,8000,8081,8888].contains(&(s["port_a"].as_i64().unwrap_or(0) as u16)){0}else if [80,8080,8000,8081,8888].contains(&(s["port_b"].as_i64().unwrap_or(0) as u16)){1}else if req_re.is_match(&text0)&&!req_re.is_match(&text1){1}else{0};
+                let req_dir=1-server_dir;let c2s=&dirs[req_dir];let s2c=&dirs[server_dir];
+                let text=lossy_preview(c2s,131072);let rtext=lossy_preview(s2c,8192);
+                let statuses=regex::Regex::new(r"HTTP/1\.[01]\s+(\d{3})").unwrap().captures_iter(&rtext).map(|c|c[1].parse::<u16>().unwrap_or(0)).collect::<Vec<_>>();
+                let matches=req_re.captures_iter(&text).collect::<Vec<_>>();
+                for (idx,cap) in matches.iter().enumerate(){
+                    let host=host_re.captures(&text[cap.get(0).unwrap().end()..(cap.get(0).unwrap().end()+4096).min(text.len())]).map(|x|x[1].trim().to_string());
+                    exchanges.push(json!({"stream_id":sid,"request_index":idx+1,"method":cap[1].to_string(),"uri":cap[2].to_string(),"http_version":cap[3].to_string(),"host":host,"status":statuses.get(idx).copied().or_else(||statuses.first().copied()),"request_preview":lossy_preview(&c2s,512),"response_preview":lossy_preview(&s2c,512)}));
+                }
+            }
+        }
+        Ok(result("http", json!({"exchanges":exchanges.len()}), json!({"exchanges":exchanges})))
+    }
+}
+
+struct DnsAnalyzer;
+impl PcapAnalyzer for DnsAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"dns", name:"DNS", group:AnalyzerGroup::Network, description:"DNS 查询名、类型和响应统计", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let mut stmt = db.conn.prepare("SELECT packet_no,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='udp' AND (sport=53 OR dport=53)").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let mut queries = Vec::new();
+        for row in rows {
+            let (packet_no,sport,dport,payload) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            if let Some(msg) = parse_dns_message(&payload) {
+                queries.push(json!({"packet_no":packet_no,"sport":sport,"dport":dport,"response":sport==Some(53),"id":msg["id"],"qr":msg["qr"],"opcode":msg["opcode"],"rcode":msg["rcode"],"questions":msg["questions"],"answers":msg["answers"],"name":msg["questions"].as_array().and_then(|x|x.first()).map(|q|q["name"].clone()).unwrap_or(json!(null))}));
+            }
+        }
+        Ok(result("dns", json!({"queries":queries.len()}), json!({"queries":queries})))
+    }
+}
+
+fn dns_query_name(p: &[u8]) -> Option<String> {
+    if p.len() < 13 { return None; }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    while pos < p.len() {
+        let len = p[pos] as usize;
+        if len == 0 { break; }
+        if len > 63 || pos + 1 + len > p.len() { return None; }
+        labels.push(String::from_utf8_lossy(&p[pos+1..pos+1+len]).to_string());
+        pos += 1 + len;
+        if labels.len() > 32 { return None; }
+    }
+    if labels.is_empty() { None } else { Some(labels.join(".")) }
+}
+
+
+fn dns_name(p:&[u8],mut pos:usize,depth:u8)->Option<(String,usize)>{
+    if depth>12{return None}
+    let mut labels=Vec::new();let mut consumed=None;let mut jumped=false;
+    while pos<p.len(){
+        let len=p[pos] as usize;
+        if len==0{pos+=1;if consumed.is_none(){consumed=Some(pos)}break}
+        if len&0xc0==0xc0{
+            if pos+1>=p.len(){return None}
+            let ptr=(((len&0x3f)<<8)|p[pos+1] as usize) as usize;
+            if !jumped{consumed=Some(pos+2)}
+            if let Some((suffix,_))=dns_name(p,ptr,depth+1){if !suffix.is_empty(){labels.push(suffix)}}
+            pos+=2;break;
+        }
+        if len>63||pos+1+len>p.len(){return None}
+        labels.push(String::from_utf8_lossy(&p[pos+1..pos+1+len]).to_string());pos+=1+len;
+        if labels.len()>64{return None}
+    }
+    let end=consumed.unwrap_or(pos);
+    Some((labels.iter().filter(|x|!x.is_empty()).cloned().collect::<Vec<_>>().join("."),end))
+}
+
+fn dns_type_name(t:u16)->&'static str{match t{1=>"A",2=>"NS",5=>"CNAME",6=>"SOA",12=>"PTR",15=>"MX",16=>"TXT",28=>"AAAA",33=>"SRV",255=>"ANY",_=>"UNKNOWN"}}
+
+pub(crate) fn parse_dns_message(p:&[u8])->Option<serde_json::Value>{
+    if p.len()<12{return None}
+    let id=u16::from_be_bytes([p[0],p[1]]);let flags=u16::from_be_bytes([p[2],p[3]]);
+    let qd=u16::from_be_bytes([p[4],p[5]]) as usize;let an=u16::from_be_bytes([p[6],p[7]]) as usize;
+    let mut pos=12usize;let mut questions=Vec::new();
+    for _ in 0..qd.min(32){
+        let (name,end)=dns_name(p,pos,0)?;pos=end;
+        if pos+4>p.len(){return None}
+        let qtype=u16::from_be_bytes([p[pos],p[pos+1]]);let qclass=u16::from_be_bytes([p[pos+2],p[pos+3]]);pos+=4;
+        questions.push(json!({"name":name,"type":dns_type_name(qtype),"type_code":qtype,"class":qclass}));
+    }
+    let mut answers=Vec::new();
+    for _ in 0..an.min(128){
+        let Some((name,end))=dns_name(p,pos,0) else{break};pos=end;
+        if pos+10>p.len(){break}
+        let typ=u16::from_be_bytes([p[pos],p[pos+1]]);let class=u16::from_be_bytes([p[pos+2],p[pos+3]]);let ttl=u32::from_be_bytes([p[pos+4],p[pos+5],p[pos+6],p[pos+7]]);let rdlen=u16::from_be_bytes([p[pos+8],p[pos+9]]) as usize;pos+=10;
+        if pos+rdlen>p.len(){break}
+        let rd=&p[pos..pos+rdlen];
+        let value=match typ{
+            1 if rdlen==4=>json!(rd.iter().map(|x|x.to_string()).collect::<Vec<_>>().join(".")),
+            28 if rdlen==16=>json!(format!("{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",u16::from_be_bytes([rd[0],rd[1]]),u16::from_be_bytes([rd[2],rd[3]]),u16::from_be_bytes([rd[4],rd[5]]),u16::from_be_bytes([rd[6],rd[7]]),u16::from_be_bytes([rd[8],rd[9]]),u16::from_be_bytes([rd[10],rd[11]]),u16::from_be_bytes([rd[12],rd[13]]),u16::from_be_bytes([rd[14],rd[15]]))),
+            5|2|12=>dns_name(p,pos,0).map(|x|json!(x.0)).unwrap_or(json!(hex::encode(rd))),
+            16=>{let mut parts=Vec::new();let mut q=0;while q<rdlen{let l=rd[q] as usize;q+=1;if q+l>rdlen{break}parts.push(String::from_utf8_lossy(&rd[q..q+l]).to_string());q+=l}json!(parts)},
+            _=>json!(hex::encode(rd))
+        };
+        answers.push(json!({"name":name,"type":dns_type_name(typ),"type_code":typ,"class":class,"ttl":ttl,"data":value}));
+        pos+=rdlen;
+    }
+    Some(json!({"id":id,"qr":flags&0x8000!=0,"opcode":(flags>>11)&0xf,"rcode":flags&0xf,"questions":questions,"answers":answers}))
+}
+
+struct IcmpAnalyzer;
+impl PcapAnalyzer for IcmpAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"icmp", name:"ICMP", group:AnalyzerGroup::Network, description:"ICMP 包统计、隧道/隐写 payload 线索和可打印数据重组", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<u8>>::new();
+        for row in rows {
+            let (packet_no,src,dst,len,payload) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let icmp_type=payload.first().copied().unwrap_or(0);let code=payload.get(1).copied().unwrap_or(0);
+            let data=if payload.len()>8{&payload[8..]}else{&[]};
+            let printable=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count() as f64/data.len() as f64};
+            if printable>0.65&&!data.is_empty(){
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+            }
+            packets.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"icmp_type":icmp_type,"code":code,"payload_len":len,"data_len":data.len(),"printable_ratio":printable,"preview":lossy_preview(data,96)}));
+        }
+        let mut reassembled=Vec::new();
+        for ((src,dst),data) in flows{
+            let text=String::from_utf8_lossy(&data).to_string();
+            let hexish=text.chars().filter(|c|c.is_ascii_hexdigit()).collect::<String>();
+            let hex_decoded=if hexish.len()>=16&&hexish.len()%2==0{hex::decode(&hexish).ok().map(|b|String::from_utf8_lossy(&b).to_string())}else{None};
+            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"entropy":shannon_entropy(&data)}));
+        }
+        Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len()}), json!({"packets":packets,"reassembled_flows":reassembled})))
+    }
+}
+
+fn shannon_entropy(data:&[u8])->f64{
+    if data.is_empty(){return 0.0}
+    let mut counts=[0usize;256];for b in data{counts[*b as usize]+=1}
+    counts.iter().filter(|c|**c>0).map(|c|{let p=*c as f64/data.len() as f64;-p*p.log2()}).sum()
+}
+
+struct FtpAnalyzer;
+impl PcapAnalyzer for FtpAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"ftp", name:"FTP", group:AnalyzerGroup::Remote, description:"FTP 命令、响应、账号线索和文件传输线索", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let streams = db.list_streams(session_id)?;
+        let mut sessions = Vec::new();
+        if let Some(arr) = streams.as_array() {
+            for s in arr {
+                let sid = s["stream_id"].as_i64().unwrap_or(0);
+                let port_match = s["port_a"].as_i64() == Some(21) || s["port_b"].as_i64() == Some(21);
+                let chunks = db.stream_events(session_id, sid)?;
+                let mut all = Vec::new(); for (_,p) in chunks.iter() { all.extend_from_slice(p); }
+                let text = lossy_preview(&all, 8192);
+                if port_match || text.contains("USER ") || text.contains("PASS ") || text.starts_with("220") {
+                    let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("USER ") || l.starts_with("PASS ") || l.starts_with("RETR ") || l.starts_with("STOR ") || l.starts_with("LIST") || l.starts_with("PWD") || l.starts_with("CWD ")).collect();
+                    let epsv_re=regex::Regex::new(r"229[^\r\n]*\(\|\|\|(\d+)\|\)").unwrap();
+                    let pasv_re=regex::Regex::new(r"227[^\r\n]*\((\d+,\d+,\d+,\d+),(\d+),(\d+)\)").unwrap();
+                    let transfer_re=regex::Regex::new(r"(?i)^(RETR|STOR)\s+([^\r\n]+)").unwrap();
+                    let mut transfers=Vec::new();let mut current_port=None;
+                    for line in text.lines(){
+                        if let Some(c)=epsv_re.captures(line){current_port=c[1].parse::<u16>().ok()}
+                        if let Some(c)=pasv_re.captures(line){current_port=Some(c[2].parse::<u16>().unwrap_or(0)*256+c[3].parse::<u16>().unwrap_or(0))}
+                        if let Some(cap)=transfer_re.captures(line){
+                            let command=cap[1].to_uppercase();let filename=cap[2].trim().to_string();
+                            let mut transfer=json!({"command":command,"filename":filename,"passive_port":current_port,"status":"unresolved"});
+                            if let Some(port)=current_port{
+                                if let Some(arr2)=streams.as_array(){
+                                    for ds in arr2{
+                                        let dports=[ds["port_a"].as_i64(),ds["port_b"].as_i64()];
+                                        if dports.contains(&Some(port as i64))&&ds["stream_id"].as_i64()!=Some(sid){
+                                            let dsid=ds["stream_id"].as_i64().unwrap_or(0);let dchunks=db.stream_payloads(session_id,dsid)?;
+                                            let mut d0=Vec::new();let mut d1=Vec::new();for (dir,p) in dchunks.iter(){if *dir==0{d0.extend_from_slice(p)}else{d1.extend_from_slice(p)}}
+                                            let (data,direction)=if d0.len()>=d1.len(){(d0,0)}else{(d1,1)};
+                                            if !data.is_empty(){
+                                                if let Ok(artifact)=db.store_file_artifact(session_id,"ftp_transfer",&filename,None,&data,json!({"control_stream":sid,"data_stream":dsid,"command":command})){
+                                                    transfer=json!({"command":command,"filename":filename,"passive_port":current_port,"status":"extracted","data_stream":dsid,"direction":direction,"bytes":data.len(),"artifact":artifact});
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            transfers.push(transfer);
+                        }
+                    }
+                    sessions.push(json!({"stream_id":sid,"commands":commands,"transfers":transfers,"preview":lossy_preview(&all,1024)}));
+                }
+            }
+        }
+        Ok(result("ftp", json!({"sessions":sessions.len()}), json!({"sessions":sessions})))
+    }
+}
+
+struct FileCarvingAnalyzer;
+impl PcapAnalyzer for FileCarvingAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"file_carving", name:"文件雕刻", group:AnalyzerGroup::Files, description:"基于常见文件魔数从 TCP/UDP 流中提取文件", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let streams = db.list_streams(session_id)?;
+        let mut files = Vec::new();
+        if let Some(arr) = streams.as_array() {
+            for s in arr {
+                let sid = s["stream_id"].as_i64().unwrap_or(0);
+                let chunks = db.stream_payloads(session_id, sid)?;
+                for direction in [0u8,1u8] {
+                    let mut data = Vec::new();
+                    for (dir,p) in chunks.iter() { if *dir == direction { data.extend_from_slice(p); } }
+                    if data.len() < 4 { continue; }
+                    if let Some((offset,ext,mime)) = detect_file_magic(&data) {
+                        let carved = &data[offset..];
+                        if carved.len() < 16 { continue; }
+                        let name = format!("stream{}_dir{}.{}", sid, direction, ext);
+                        let stored = db.store_file_artifact(session_id, "carved_file", &name, Some(mime), carved, json!({"stream_id":sid,"direction":direction,"offset":offset}))?;
+                        files.push(stored);
+                    }
+                }
+            }
+        }
+        Ok(result("file_carving", json!({"files":files.len()}), json!({"files":files})))
+    }
+}
+
+fn detect_file_magic(data: &[u8]) -> Option<(usize,&'static str,&'static str)> {
+    let sigs: &[(&[u8],&str,&str)] = &[
+        (b"PK\x03\x04","zip","application/zip"),
+        (b"MZ","exe","application/vnd.microsoft.portable-executable"),
+        (b"%PDF-","pdf","application/pdf"),
+        (b"\x89PNG\r\n\x1a\n","png","image/png"),
+        (b"\xff\xd8\xff","jpg","image/jpeg"),
+        (b"\x1f\x8b\x08","gz","application/gzip"),
+        (b"7z\xbc\xaf\x27\x1c","7z","application/x-7z-compressed"),
+        (b"Rar!\x1a\x07","rar","application/vnd.rar"),
+    ];
+    let limit = data.len().min(4096);
+    for i in 0..limit {
+        for (sig,ext,mime) in sigs {
+            if data.len() >= i + sig.len() && &data[i..i+sig.len()] == *sig { return Some((i,ext,mime)); }
+        }
+    }
+    None
+}
+
+struct FlagsAnalyzer;
+impl PcapAnalyzer for FlagsAnalyzer {
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"flags", name:"Flag 检测", group:AnalyzerGroup::Files, description:"常见 flag{...} 格式直接扫描", default_enabled:true, heavy:false } }
+    fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
+        let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key)\{[ -~]{4,256}\}").unwrap();
+        let payloads = db.payloads(session_id)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut flags = Vec::new();
+        for payload in payloads.iter() {
+            for m in re.find_iter(payload) {
+                let value = String::from_utf8_lossy(m.as_bytes()).to_string();
+                if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
+            }
+        }
+        Ok(result("flags", json!({"flags":flags.len()}), json!({"flags":flags})))
+    }
+}

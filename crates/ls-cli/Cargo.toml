@@ -1,0 +1,19 @@
+[package]
+name = "ls-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ls-core = { path = "../ls-core" }
+ls-db = { path = "../ls-db" }
+ls-pcap = { path = "../ls-pcap" }
+ls-analyzers = { path = "../ls-analyzers" }
+ls-logs = { path = "../ls-logs" }
+ls-export = { path = "../ls-export" }
+ls-ops = { path = "../ls-ops" }
+ls-mcp = { path = "../ls-mcp" }
+serde_json.workspace = true
+uuid.workspace = true
+tokio.workspace = true
