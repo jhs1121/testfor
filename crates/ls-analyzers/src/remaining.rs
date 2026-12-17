@@ -40,7 +40,7 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
                 let headers=lossy_preview(&resp[pos..header_end],8192);let lower=headers.to_ascii_lowercase();
                 let content_length=lower.lines().find_map(|l|l.strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok()));
                 let mime=headers.lines().find_map(|l|if l.to_ascii_lowercase().starts_with("content-type:"){Some(l[13..].trim().split(';').next().unwrap_or("application/octet-stream").to_string())}else{None}).unwrap_or("application/octet-stream".into());
-                let max_end=resp.len();let end=content_length.map(|l|(header_end+l).min(max_end)).unwrap_or(max_end);
+                let max_end=resp.len();let end=content_length.map(|l|header_end.saturating_add(l).min(max_end)).unwrap_or(max_end);
                 let raw_body=&resp[header_end..end];idx+=1;
                 let (body,transforms)=decode_http_transfer(&headers,raw_body);
                 if body.len()>=16{
