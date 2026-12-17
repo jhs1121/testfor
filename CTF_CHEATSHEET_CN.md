@@ -21,6 +21,11 @@ target\release\lovelyspark-clone-app.exe
 | DNS 隧道 | `tunnel` 模块：hex/base32/base64 子域名自动解码落盘 |
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
+| TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
+| RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV 音频 artifact 直接可听；MPEG-TS 视频重组 .ts |
+| ICMP/字段藏图 | `icmp`+`covert_channel`：文件 magic 自动 carve 落盘（PNG/ZIP/EXE） |
+| IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
+| 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
 | 加密压缩包 | `crack_zip` op：传 db+session_id 自动收割本抓包密码候选（FTP PASS/HTTP表单/文件名），ZipCrypto+WinZipAES |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确） |
