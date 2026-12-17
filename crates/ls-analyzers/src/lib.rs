@@ -243,6 +243,7 @@ impl PcapAnalyzer for IcmpAnalyzer {
         let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload,summary_json FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<u8>>::new();
+        let mut len_flows=std::collections::BTreeMap::<(String,String),Vec<(i64,bool)>>::new();
         for row in rows {
             let (packet_no,src,dst,len,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
@@ -250,20 +251,38 @@ impl PcapAnalyzer for IcmpAnalyzer {
             let printable=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count() as f64/data.len() as f64};
             if printable>0.65&&!data.is_empty()&&icmp_type!=8{
                 if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
+            }
             if icmp_type==8&&!data.is_empty(){
                 if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().extend_from_slice(data)}
             }
+            if icmp_type==8{
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){len_flows.entry((a,b)).or_default().push((len,data.iter().all(|b|*b==0)))}
             }
             packets.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"icmp_type":icmp_type,"code":code,"payload_len":len,"data_len":data.len(),"printable_ratio":printable,"preview":lossy_preview(data,96)}));
         }
         let mut reassembled=Vec::new();
         for ((src,dst),data) in flows{
-            let text=String::from_utf8_lossy(&data).to_string();
+            // null-stripping: captures like icmp3 carry "50   "-style padded bytes
+            let stripped:Vec<u8>=if data.iter().filter(|b|**b==0).count()*5>data.len(){data.iter().copied().filter(|b|*b!=0).collect()}else{data.clone()};
+            let text=String::from_utf8_lossy(&stripped).to_string();
             let hexish=text.chars().filter(|c|c.is_ascii_hexdigit()).collect::<String>();
             let hex_decoded=if hexish.len()>=16&&hexish.len()%2==0{hex::decode(&hexish).ok().map(|b|String::from_utf8_lossy(&b).to_string())}else{None};
             reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"entropy":shannon_entropy(&data)}));
         }
-        Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len()}), json!({"packets":packets,"reassembled_flows":reassembled})))
+        let mut len_channels=Vec::new();
+        for ((src,dst),lens) in &len_flows{
+            let zeros=lens.iter().filter(|(_,z)|*z).count();
+            if lens.len()<8||zeros*5<lens.len()*4{continue}
+            let all:Vec<u8>=lens.iter().map(|(l,_)|(*l&0xff) as u8).collect();
+            let printable_count=all.iter().filter(|b|(32u8..=126u8).contains(b)).count();
+            // accept if mostly printable OR has a long printable prefix (e.g. FLAG[ + binary tail)
+            let mut prefix=0usize;
+            for b in &all{if (32u8..=126u8).contains(b){prefix+=1}else{break}}
+            if printable_count*5<lens.len()*4&&prefix<5{continue}
+            let text:String=all.iter().map(|b|if (32u8..=126u8).contains(b){*b as char}else{'.'}).collect();
+            len_channels.push(json!({"src":src,"dst":dst,"channel":"icmp_payload_length","packets":lens.len(),"printable_prefix":prefix,"text":text}));
+        }
+        Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len(),"len_channels":len_channels.len()}), json!({"packets":packets,"reassembled_flows":reassembled,"len_channels":len_channels})))
     }
 }
 
