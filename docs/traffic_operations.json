@@ -161,5 +161,6 @@
 "webshell_saved_result",
 "artifact_bytes",
 "save_artifact",
-"follow_stream_segments"
+"follow_stream_segments",
+"render_usb_mouse"
 ]

@@ -69,6 +69,55 @@ fn follow_stream_segments_op(args:&serde_json::Value)->Result<serde_json::Value>
     Ok(json!({"stream_id":stream_id,"segments":segs,"count":segs.len()}))
 }
 
+fn render_usb_mouse_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let db=open_db(args)?;let sid=arg_str(args,&["session_id","session"])?;
+    let mods=db.load_module_results(&sid)?;
+    let mut events=Vec::new();
+    if let Some(arr)=mods.as_array(){
+        for m in arr{
+            if m["module_id"].as_str()==Some("usb_mouse")||m["module_id"].as_str()==Some("usb_hid_reports"){
+                if let Some(ev)=m["data"]["events"].as_array(){events=ev.clone();break}
+                // data stored directly as result json in some paths
+            }
+        }
+    }
+    if events.is_empty(){
+        // fallback: query usb packets directly is complex; report empty
+        return Ok(json!({"error":"no usb mouse events found in module results","hint":"run full analysis first"}));
+    }
+    // integrate movement; draw only while left button (bit0) pressed; also record all positions
+    let mut x=0f64;let mut y=0f64;
+    let mut strokes:Vec<Vec<(f64,f64)>>=Vec::new();
+    let mut cur:Vec<(f64,f64)>=Vec::new();
+    let mut minx=0f64;let mut miny=0f64;let mut maxx=0f64;let mut maxy=0f64;
+    let any_button=events.iter().any(|e|e["buttons"].as_i64().unwrap_or(0)!=0);
+    for e in &events{
+        let dx=e["dx"].as_f64().unwrap_or(0.0);let dy=e["dy"].as_f64().unwrap_or(0.0);
+        let btn=e["buttons"].as_i64().unwrap_or(0);
+        x+=dx;y+=dy;
+        minx=minx.min(x);miny=miny.min(y);maxx=maxx.max(x);maxy=maxy.max(y);
+        let big_jump=dx.abs()>20.0||dy.abs()>20.0;
+        let drawing=if any_button{btn&1==1}else{!big_jump};
+        if drawing&&!big_jump{
+            cur.push((x,y));
+        }else{
+            if cur.len()>1{strokes.push(std::mem::take(&mut cur))}else{cur.clear()}
+        }
+    }
+    if cur.len()>1{strokes.push(cur)}
+    let w=(maxx-minx).max(1.0)+20.0;let h=(maxy-miny).max(1.0)+20.0;
+    let mut svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='900'><rect x='{}' y='{}' width='{}' height='{}' fill='white'/>",
+        minx-10.0,miny-10.0,w,h,minx-10.0,miny-10.0,w,h);
+    for st in &strokes{
+        let pts=st.iter().map(|(a,b)|format!("{},{}",a,b)).collect::<Vec<_>>().join(" ");
+        svg.push_str(&format!("<polyline points='{}' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round'/>",pts));
+    }
+    svg.push_str("</svg>");
+    let out=args["output_path"].as_str().map(|x|x.to_string());
+    if let Some(o)=&out{std::fs::write(o,&svg)?}
+    Ok(json!({"strokes":strokes.len(),"points":events.len(),"svg_len":svg.len(),"output_path":out,"svg":if out.is_none(){Some(svg)}else{None}}))
+}
+
 fn compile_yara_rules(rules_text:&str)->Result<yara_x::Rules>{
     let mut compiler=yara_x::Compiler::new();
     compiler.add_source(rules_text).map_err(|e|CoreError::InvalidInput(format!("yara compile: {e}")))?;
@@ -512,6 +561,7 @@ pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Va
         "query_extracted_files"|"export_http_objects"=>query_or_export_artifacts(&args),
         "save_artifact"=>save_artifact_op(&args),
         "artifact_bytes"=>artifact_bytes_op(&args),
+        "render_usb_mouse"=>render_usb_mouse_op(&args),
         "follow_stream_segments"=>follow_stream_segments_op(&args),
         "export_tcp_stream_bytes"=>export_stream_bytes(&args),
         "export_pcap_packet_csv"=>export_packet_csv(&args),
