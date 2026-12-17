@@ -154,7 +154,30 @@ fn parse_pcapng(data: &[u8]) -> Result<CaptureData> {
     Ok(CaptureData { linktype: linktypes.first().copied().unwrap_or(1), packets, metadata: json!({"pcapng":{"tls_keylog":keylogs.concat(),"tls_keylog_blocks":keylogs.len(),"packet_comments":packet_comments,"big_endian":be}}) })
 }
 
+
+fn parse_frame_ethpayload(body:&[u8],proto:u16)->Result<PacketRecord>{
+    match proto{
+        0x0800=>parse_ipv4(body),
+        0x86dd=>parse_ipv6(body),
+        _=>Ok(PacketRecord{protocol:format!("ethertype_{proto:#x}"),payload:body.to_vec(),summary:json!({}),..Default::default()})
+    }
+}
+
 pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
+    if linktype==276{
+        // LINKTYPE_LINUX_SLL2: 20-byte header, proto(2) res(2) ifindex(4) hatype(2) pkttype(1) halen(1) addr(8)
+        if frame.len()<20{return Ok(PacketRecord{protocol:"sll2".into(),payload:frame.to_vec(),summary:json!({"error":"short sll2"}),..Default::default()})}
+        let proto=u16::from_be_bytes([frame[0],frame[1]]);
+        let body=&frame[20..];
+        return parse_frame_ethpayload(body,proto)
+    }
+    if linktype==113{
+        // LINKTYPE_LINUX_SLL: 16-byte header proto at offset 14
+        if frame.len()<16{return Ok(PacketRecord{protocol:"sll".into(),payload:frame.to_vec(),summary:json!({"error":"short sll"}),..Default::default()})}
+        let proto=u16::from_be_bytes([frame[14],frame[15]]);
+        let body=&frame[16..];
+        return parse_frame_ethpayload(body,proto)
+    }
     if linktype==249{
         if frame.len()>=27{
             let header_len=u16::from_le_bytes([frame[0],frame[1]]) as usize;

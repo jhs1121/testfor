@@ -590,6 +590,7 @@ impl PcapAnalyzer for ModbusAnalyzer{
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let fnames=[(1u8,"read_coils"),(2,"read_discrete_inputs"),(3,"read_holding_registers"),(4,"read_input_registers"),(5,"write_single_coil"),(6,"write_single_register"),(15,"write_multiple_coils"),(16,"write_multiple_registers"),(20,"read_file_record"),(21,"write_file_record"),(22,"mask_write_register"),(23,"read_write_multiple_registers"),(43,"encapsulated_interface")];
         let mut transactions=Vec::new();let mut fc_counts=std::collections::BTreeMap::<String,u64>::new();let mut exceptions=Vec::new();let mut writes=Vec::new();
+        let mut exfil_writes=Vec::<(i64,Vec<u8>)>::new();
         for r in rows{
             let (pn,sport,dport,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let mut pos=0usize;
@@ -626,12 +627,17 @@ impl PcapAnalyzer for ModbusAnalyzer{
                         5|6 if data.len()>=4=>{
                             detail["address"]=json!(u16::from_be_bytes([data[0],data[1]]));
                             detail["value"]=json!(u16::from_be_bytes([data[2],data[3]]));
-                            writes.push(json!({"packet_no":pn,"function":fname,"address":u16::from_be_bytes([data[0],data[1]]),"value":u16::from_be_bytes([data[2],data[3]]),"direction":direction}))
+                            writes.push(json!({"packet_no":pn,"function":fname,"address":u16::from_be_bytes([data[0],data[1]]),"value":u16::from_be_bytes([data[2],data[3]]),"direction":direction}));
+                            if base_fc==6&&!is_response{exfil_writes.push((pn,data[2..4].to_vec()))}
                         }
                         15|16 if !is_response&&data.len()>=5=>{
                             detail["start_address"]=json!(u16::from_be_bytes([data[0],data[1]]));
                             detail["quantity"]=json!(u16::from_be_bytes([data[2],data[3]]));
-                            writes.push(json!({"packet_no":pn,"function":fname,"start_address":u16::from_be_bytes([data[0],data[1]]),"quantity":u16::from_be_bytes([data[2],data[3]]),"direction":direction}))
+                            let byte_count=data[4] as usize;
+                            let wbytes=&data[5..(5+byte_count).min(data.len())];
+                            detail["data_hex"]=json!(hex::encode(wbytes));
+                            writes.push(json!({"packet_no":pn,"function":fname,"start_address":u16::from_be_bytes([data[0],data[1]]),"quantity":u16::from_be_bytes([data[2],data[3]]),"direction":direction}));
+                            exfil_writes.push((pn,wbytes.to_vec()));
                         }
                         _=>{}
                     }
@@ -641,7 +647,92 @@ impl PcapAnalyzer for ModbusAnalyzer{
             }
             let _=(sport,dport);
         }
-        Ok(result("modbus",json!({"transactions":transactions.len(),"writes":writes.len(),"exceptions":exceptions.len()}),json!({"transactions":transactions.into_iter().take(500).collect::<Vec<_>>() ,"function_counts":fc_counts,"writes":writes,"exceptions":exceptions})))
+        // exfiltration extraction: dedup loopback-duplicated writes, assemble register payload stream, try decodes
+        let mut exfil=serde_json::json!(null);
+        if exfil_writes.len()>=8{
+            let mut dedup=Vec::new();
+            for (pn,d) in &exfil_writes{
+                if dedup.last().map(|(_,ld):&(_,Vec<u8>)|ld==d)!=Some(true){dedup.push((pn,d.clone()))}
+            }
+            let _=dedup.len();
+            let mut blob=Vec::new();
+            for (_,d) in &dedup{blob.extend_from_slice(d)}
+            // low bytes of each register (u16) — common 1-byte-per-write exfil
+            let mut lows=Vec::new();
+            for (_,d) in &dedup{let mut i=0usize;while i+1<d.len()+1&&i+1<=d.len(){if i+1<d.len(){lows.push(d[i+1])}else if i<d.len(){lows.push(d[i])}i+=2}}
+            use base64::Engine;
+            let mut decodes=Vec::new();
+            for (label,bytes) in [("raw",&blob),("register_low_bytes",&lows)]{
+                if bytes.len()<8{continue}
+                let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len() as f64;
+                let text=String::from_utf8_lossy(bytes).to_string();
+                let b64text:String=text.chars().filter(|c|c.is_ascii_alphanumeric()||*c=='+'||*c=='/'||*c=='=').collect();
+                let mut entry=json!({"stream":label,"bytes":bytes.len(),"printable_ratio":pr,"text_preview":text.chars().take(500).collect::<String>()});
+                // base64 chain decode: utf8 / utf16le interpretations
+                if b64text.len()>=16{
+                    // brute-force start offsets: exfil streams often have junk/noise prefix bytes breaking alignment
+                    let mut best:Option<(usize,Vec<u8>,f64,String)>=None;
+                    for off in 0..8usize{
+                        if off>=b64text.len(){break}
+                        let mut tok=b64text[off..].to_string();
+                        tok.truncate(tok.len()/4*4);
+                        if tok.len()<12{continue}
+                        if let Ok(dec)=base64::engine::general_purpose::STANDARD.decode(&tok){
+                            let utf8=String::from_utf8_lossy(&dec).to_string();
+                            let sample:Vec<char>=utf8.chars().take(300).collect();
+                            if sample.is_empty(){continue}
+                            let printable_chars=|cs:&[char]|cs.iter().filter(|c|c.is_ascii_graphic()||**c==char::from(32u8)||(**c as u32)==10||(**c as u32)==13).count() as f64/cs.len() as f64;
+                            let pr8=printable_chars(&sample);
+                            let nul_ratio=sample.iter().filter(|c|(**c as u32)==0).count() as f64/sample.len() as f64;
+                            let score=if nul_ratio>0.2{
+                                let u16v:Vec<u16>=dec.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect();
+                                let u16s:Vec<char>=u16v.iter().take(150).map(|c|char::from_u32(*c as u32).unwrap_or(char::from(46u8))).collect();
+                                printable_chars(&u16s).max(pr8*0.5)
+                            }else{pr8};
+                            if best.as_ref().map(|(_,_,bpr,_)|score>*bpr).unwrap_or(true){
+                                best=Some((off,dec.clone(),score,utf8));
+                            }
+                        }
+                    }
+                    if let Some((off,dec,pr8,utf8))=best{
+                        let u16v:Vec<u16>=dec.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect();
+                        let utf16:String=u16v.iter().map(|c|char::from_u32(*c as u32).unwrap_or('.')).collect();
+                        entry["base64_decode"]=json!({"bytes":dec.len(),"start_offset":off,"printable_ratio":pr8,"utf8_preview":utf8.chars().take(400).collect::<String>(),"utf16le_preview":utf16.chars().take(400).collect::<String>()});
+                        // save best-decoded plaintext as artifact too — the decoded payload is the answer in most exfil challenges
+                        if pr8>0.35&&dec.len()>=16{
+                            let name=format!("modbus_exfil_decoded_off{off}.txt");
+                            if let Ok(_a)=db.store_file_artifact(session_id,"modbus_exfil",&name,Some("text/plain"),&dec,json!({"chain":"base64","stream":label,"offset":off})){
+                                entry["decoded_artifact"]=json!(name);
+                            }
+                        }
+                        if let Some((off2,ext,mime))=crate::detect_file_magic_pub(&dec){
+                            let blob2=&dec[off2..];
+                            if blob2.len()>=16{
+                                let name=format!("modbus_exfil_decoded.{ext}");
+                                if let Ok(_a)=db.store_file_artifact(session_id,"modbus_exfil",&name,Some(mime),blob2,json!({"chain":"base64","stream":label})){
+                                    entry["carved_file"]=json!(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                decodes.push(entry);
+            }
+            // save raw assembled streams as artifacts for manual analysis
+            let mut artifacts=Vec::new();
+            if blob.len()>=16{
+                if let Ok(a)=db.store_file_artifact(session_id,"modbus_exfil","modbus_writes_raw.bin",Some("application/octet-stream"),&blob,json!({"writes":dedup.len()})){
+                    artifacts.push(json!("modbus_writes_raw.bin"));
+                }
+            }
+            if lows.len()>=16{
+                if let Ok(a)=db.store_file_artifact(session_id,"modbus_exfil","modbus_writes_lowbytes.bin",Some("application/octet-stream"),&lows,json!({"writes":dedup.len()})){
+                    artifacts.push(json!("modbus_writes_lowbytes.bin"));
+                }
+            }
+            exfil=json!({"writes":exfil_writes.len(),"after_dedup":dedup.len(),"streams":decodes,"artifacts":artifacts});
+        }
+        Ok(result("modbus",json!({"transactions":transactions.len(),"writes":writes.len(),"exceptions":exceptions.len()}),json!({"transactions":transactions.into_iter().take(500).collect::<Vec<_>>() ,"function_counts":fc_counts,"writes":writes,"exceptions":exceptions,"exfil":exfil})))
     }
 }
 
