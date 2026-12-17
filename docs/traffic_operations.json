@@ -159,5 +159,7 @@
 "summarize_tls_keylog",
 "webshell_analyze",
 "webshell_saved_result",
-"artifact_bytes"
+"artifact_bytes",
+"save_artifact",
+"follow_stream_segments"
 ]

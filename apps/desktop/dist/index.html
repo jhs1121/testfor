@@ -82,7 +82,10 @@ function renderOverview(){
   const total=Object.values(protos).reduce((a,b)=>a+b,0)||1;
   const rows=Object.entries(protos).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="proto-row"><span>${esc(k)}</span><div class="bar"><div style="width:${Math.round(100*v/total)}%"></div></div><span>${v}</span></div>`).join('');
   const fs=collectFlags();
-  setOut(`<h2>分析完成</h2>${kv({session_id:r.session_id,db_path:r.db_path,packets:r.packets,cached:r.cached,artifacts:(r.artifacts||[]).length,flags_detected:fs.length})}
+  const ss=r.streams||[];const talkers={};ss.forEach(st=>{const ep=(st.endpoint_a||'')+''+(st.port_a??'');talkers[ep]=(talkers[ep]||0)+(st.packet_count||0)});
+  const top=Object.entries(talkers).sort((a,b)=>b[1]-a[1]).slice(0,8);
+  setOut(`<h2>分析完成</h2>${kv({session_id:r.session_id,db_path:r.db_path,packets:r.packets,cached:r.cached,streams:ss.length,artifacts:(r.artifacts||[]).length,flags_detected:fs.length})}
+  ${top.length?`<h3>活跃端点 Top${top.length}</h3><table>${top.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v} packets</td></tr>`).join('')}</table>`:''}
   ${fs.length?`<h3>Flags</h3>`+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''):''}
   <h3>协议分布</h3>${rows||'<div class="badge">无</div>'}`)
 }
@@ -110,13 +113,26 @@ function hexdumpHtml(h){
 async function loadHex(no){try{const r=await call('get_packet_hex_dump',{dbPath:state.result.db_path,sessionId:state.result.session_id,packetNo:no});state.packetHex=r;render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
 function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''))}
-function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>`<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">查看</button></td></tr>`).join('')}</tbody></table><div id="artView"></div>`)}
+function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>`<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">查看</button> <button class="mini" onclick="saveArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">存盘</button></td></tr>`).join('')}</tbody></table><div id="artView"></div>`)}
 async function downloadArtifact(sha,name){try{const r=await invokeOp('artifact_bytes',{sha256:sha});const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
   let preview;if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
   else preview=`<div class="badge">${r.size} bytes，仅显示头部 hex</div><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,512)]})}</pre>`;
   document.getElementById('artView').innerHTML=preview;
   }catch(e){document.getElementById('artView').innerHTML=`<pre class="err">${esc(e)}</pre>`}}
-async function followStream(sid){try{const r=await invokeOp('follow_stream',{stream_id:sid});const txt=r.text||r.ascii||(r.bytes_b64?atob(r.bytes_b64):JSON.stringify(r));setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(txt).slice(0,30000))}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function followStream(sid){try{const r=await invokeOp('follow_stream_segments',{stream_id:sid});
+  if(r.segments&&r.segments.length){
+    const html=r.segments.slice(0,400).map(sg=>{
+      const bytes=Uint8Array.from(atob(sg.bytes_b64),c=>c.charCodeAt(0));
+      const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);
+      const color=sg.direction===0?'#ff7b72':'#79c0ff';
+      return `<pre style="color:${color};margin:2px 0;border-left:3px solid ${color};padding-left:8px">${esc(txt.slice(0,6000))}</pre>`}).join('');
+    setOut(`<h2>Stream ${sid} <span class="small">红=方向0 蓝=方向1，共 ${r.count} 段</span></h2>${html}`);
+  }else{
+    const r2=await invokeOp('follow_stream',{stream_id:sid});
+    setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(r2.text||'').slice(0,30000))}</pre>`);
+  }
+}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function saveArtifact(sha,name){const out=prompt('保存到路径','C:\Users\Administrator\Downloads\'+name);if(!out)return;try{const r=await invokeOp('save_artifact',{sha256:sha,output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
 init();
 </script>
 </body>

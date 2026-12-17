@@ -46,6 +46,23 @@ fn artifact_bytes_op(args:&serde_json::Value)->Result<serde_json::Value>{
     Err(CoreError::InvalidInput("artifact not found".into()))
 }
 
+fn save_artifact_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let inner=artifact_bytes_op(args)?;
+    use base64::Engine;
+    let bytes=base64::engine::general_purpose::STANDARD.decode(inner["bytes_b64"].as_str().unwrap_or("")).map_err(|e|CoreError::InvalidInput(e.to_string()))?;
+    let out=arg_str(args,&["output_path","output","out"])?;
+    std::fs::write(&out,&bytes)?;
+    Ok(json!({"saved":out,"size":bytes.len()}))
+}
+
+fn follow_stream_segments_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let db=open_db(args)?;let sid=arg_str(args,&["session_id","session"])?;let stream_id=arg_u64(args,&["stream_id","stream"])? as i64;
+    let chunks=db.stream_payloads(&sid,stream_id)?;
+    use base64::Engine;
+    let segs=chunks.iter().map(|(d,p)|json!({"direction":d,"len":p.len(),"bytes_b64":base64::engine::general_purpose::STANDARD.encode(p)})).collect::<Vec<_>>();
+    Ok(json!({"stream_id":stream_id,"segments":segs,"count":segs.len()}))
+}
+
 fn compile_yara_rules(rules_text:&str)->Result<yara_x::Rules>{
     let mut compiler=yara_x::Compiler::new();
     compiler.add_source(rules_text).map_err(|e|CoreError::InvalidInput(format!("yara compile: {e}")))?;
@@ -487,7 +504,9 @@ pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Va
         "get_pcap_packet_overview"|"get_capture_properties"=>{let db=open_db(&args)?;db.packet_overview(&arg_str(&args,&["session_id","session"])?)},
         "get_pcap_db_stats"|"get_pcap_cache_usage"=>{let db=open_db(&args)?;db.db_stats(&arg_str(&args,&["session_id","session"])?)},
         "query_extracted_files"|"export_http_objects"=>query_or_export_artifacts(&args),
+        "save_artifact"=>save_artifact_op(&args),
         "artifact_bytes"=>artifact_bytes_op(&args),
+        "follow_stream_segments"=>follow_stream_segments_op(&args),
         "export_tcp_stream_bytes"=>export_stream_bytes(&args),
         "export_pcap_packet_csv"=>export_packet_csv(&args),
         "export_iocs"=>export_iocs(&args),
