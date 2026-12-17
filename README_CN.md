@@ -25,6 +25,11 @@
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
+- `render_usb_mouse`：USB 鼠标轨迹重建 → SVG（直接读原始 usb 包，连续绘制模型，点击/跳变自动分段）
+- `follow_stream_segments`：双向分段字节流（按 first_packet 时间交错，供前端红蓝渲染）
+- `artifact_bytes`/`save_artifact`：artifact 内容读取/存盘
+- `crack_zip`：ZipCrypto+WinZip AES 字典爆破，支持 wordlist 文件
+
 ## 前端功能（round 11）
 
 - 概览页：协议分布条形图 + flag 自动汇总
