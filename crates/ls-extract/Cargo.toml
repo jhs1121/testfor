@@ -16,3 +16,4 @@ regex.workspace = true
 flate2.workspace = true
 tar.workspace = true
 sevenz-rust2.workspace = true
+unrar-rs.workspace = true

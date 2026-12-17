@@ -19,3 +19,6 @@ rsa.workspace = true
 regex.workspace = true
 
 sha2.workspace = true
+md4.workspace = true
+hmac.workspace = true
+rc4.workspace = true

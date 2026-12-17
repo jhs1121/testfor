@@ -16,6 +16,7 @@ pub fn analyze_archive(bytes:&[u8])->Result<serde_json::Value>{
     }
     if bytes.len()>262&&&bytes[257..262]==b"ustar"{return analyze_tar(bytes)}
     if bytes.len()>6&&bytes[..6]==[0x37,0x7a,0xbc,0xaf,0x27,0x1c]{return analyze_7z(bytes)}
+    if bytes.len()>7&&bytes[..7]==[0x52,0x61,0x72,0x21,0x1a,0x07,0x00]||bytes.len()>8&&bytes[..8]==[0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00]{return analyze_rar(bytes)}
     Err(CoreError::InvalidInput("unsupported archive format; currently ZIP/TAR/TAR.GZ/GZIP/7z".into()))
 }
 
@@ -52,6 +53,7 @@ fn extract_tar_entry(bytes:&[u8],entry:&str)->Result<Vec<u8>>{
 pub fn extract_archive_entry_auto(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8>>{
     if bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"PK\x05\x06"){return extract_zip_entry(bytes,entry,password)}
     if bytes.len()>6&&bytes[..6]==[0x37,0x7a,0xbc,0xaf,0x27,0x1c]{return extract_7z_entry(bytes,entry,password)}
+    if bytes.len()>7&&bytes[..7]==[0x52,0x61,0x72,0x21,0x1a,0x07,0x00]||bytes.len()>8&&bytes[..8]==[0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00]{return extract_rar_entry(bytes,entry,password)}
     let raw=if bytes.starts_with(b"\x1f\x8b"){gzip_decompress(bytes)?}else{bytes.to_vec()};
     if raw.len()>262&&&raw[257..262]==b"ustar"{return extract_tar_entry(&raw,entry)}
     if bytes.starts_with(b"\x1f\x8b")&&(entry.is_empty()||entry=="<gzip>"){return Ok(raw)}
@@ -92,4 +94,19 @@ fn extract_7z_entry(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8
     let pass=password.map(|p|sevenz_rust2::Password::from(p)).unwrap_or_else(sevenz_rust2::Password::empty);
     let mut reader=sevenz_rust2::ArchiveReader::new(cursor,pass).map_err(|e|CoreError::Parse(format!("7z open: {e}")))?;
     reader.read_file(entry).map_err(|e|CoreError::InvalidInput(format!("7z extract {entry}: {e}")))
+}
+fn analyze_rar(bytes:&[u8])->Result<serde_json::Value>{
+    let cursor=std::io::Cursor::new(bytes.to_vec());
+    let archive=unrar_rs::RarArchive::open(cursor).map_err(|e|CoreError::Parse(format!("rar parse: {e}")))?;
+    let entries=archive.entries().enumerate().map(|(i,f)|json!({"index":i,"name":f.name,"size":f.unpacked_size,"compressed_size":f.unpacked_size,"encrypted":f.is_encrypted,"compression":"rar","crc32":f.crc32})).collect::<Vec<_>>();
+    let encrypted=entries.iter().filter(|e|e["encrypted"].as_bool().unwrap_or(false)).count();
+    Ok(json!({"format":"rar","entries":entries.clone(),"entry_count":entries.len(),"encrypted_entries":encrypted}))
+}
+
+fn extract_rar_entry(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8>>{
+    let cursor=std::io::Cursor::new(bytes.to_vec());
+    let mut archive=if let Some(pw)=password{unrar_rs::RarArchive::open_with_password(cursor,pw).map_err(|e|CoreError::Parse(format!("rar open: {e}")))?}else{unrar_rs::RarArchive::open(cursor).map_err(|e|CoreError::Parse(format!("rar open: {e}")))?};
+    let mut out=Vec::new();
+    archive.by_name(entry).map_err(|e|CoreError::InvalidInput(format!("rar entry {entry}: {e}")))?.copy_to(&mut out).map_err(|e|CoreError::Parse(format!("rar extract: {e}")))?;
+    Ok(out)
 }

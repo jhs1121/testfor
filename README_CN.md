@@ -15,6 +15,12 @@
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
 - NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。
+- Kerberos：ASN.1 DER 解析 TGS-REP/AS-REP，提取 Kerberoast(hashcat 13100)/AS-REP roast(18200) 哈希，etype23 可直接爆破。
+- WPA：`export_wifi_handshake` 导出 hashcat 22000 格式（M1+M2 配对 + ESSID）。
+- SMB3：`derive_ntlm_keys`/`smb_wireshark_keys` 从密码+NTLM 交换派生 SMB3.0/3.1.1 AES-CCM 会话密钥（NT hash 测试向量验证通过），输出 Wireshark smb2_seskey_list 格式。
+- Sigma：简化 Sigma YAML 引擎 `sigma_scan`（contains/startswith/endswith/re 修饰符、关键字、1 of them/all of them）。
+- 工业协议：Modbus TCP 完整 MBAP/功能码/寄存器值/异常解析；S7 ROSCTR/读写任务；IEC104 ASDU 类型/控制命令。
+- 压缩包：RAR 已支持列表与提取（unrar-rs 纯 Rust），ZIP/TAR/TAR.GZ/GZIP/7z。
 - USB HID：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），鼠标 dx/dy/按键解析；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
@@ -144,10 +150,10 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 4. RDP 解密覆盖 TLS/CredSSP 子集；早期专有 RDP Security 加密未完成。
 5. Kerberos 解密依赖 tshark/Wireshark 的 Kerberos 支持；keytab 文件可本地生成。
 6. Suricata 模块只有在本机安装/配置 Suricata 后可用，默认关闭。
-7. YARA 已接入完整 yara-x 引擎；Sigma 尚未接入，目前提供简化 CRS/条件表达式/威胁情报匹配。
+7. YARA 已接入完整 yara-x 引擎；Sigma 为简化 YAML 引擎（单 selection 条件），完整多条件逻辑尚未实现。
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
-9. RAR 完整解压尚未实现（7z 已支持）。
-10. Kerberos 为启发式 realm/principal/etype 提取，未做完整 ASN.1 票据解析；工业/无线/游戏协议多数仍是识别级。
+9. SMB3 密钥派生已实现，但 SMB2 加密消息本体 AES-CCM 解密还需借助 tshark（密钥表已可生成）。
+10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；无线/游戏/医疗协议多数仍是识别级。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 
 ## 安全边界

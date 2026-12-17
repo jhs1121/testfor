@@ -401,6 +401,90 @@ impl PcapAnalyzer for AttackTimelineAnalyzer{
     }
 }
 
+#[derive(Debug,Clone)]
+pub struct DerNode{
+    pub class:u8,
+    pub tag:u32,
+    pub constructed:bool,
+    pub value:Vec<u8>,
+    pub children:Vec<DerNode>,
+}
+
+pub fn parse_der(data:&[u8])->Vec<DerNode>{
+    let mut pos=0usize;let mut out=Vec::new();
+    while pos+2<=data.len(){
+        let b0=data[pos];pos+=1;
+        let class=b0>>6;let constructed=b0&0x20!=0;
+        let mut tag=(b0&0x1f) as u32;
+        if tag==0x1f{
+            tag=0;
+            loop{
+                if pos>=data.len(){return out}
+                let tb=data[pos];pos+=1;
+                tag=(tag<<7)|(tb&0x7f) as u32;
+                if tb&0x80==0{break}
+            }
+        }
+        if pos>=data.len(){break}
+        let lb=data[pos];pos+=1;
+        let len=if lb&0x80==0{lb as usize}else{
+            let n=(lb&0x7f) as usize;
+            if n==0||n>4||pos+n>data.len(){break}
+            let mut l=0usize;for i in 0..n{l=(l<<8)|data[pos+i] as usize}
+            pos+=n;l
+        };
+        if pos+len>data.len(){break}
+        let value=data[pos..pos+len].to_vec();
+        pos+=len;
+        let children=if constructed{parse_der(&value)}else{Vec::new()};
+        out.push(DerNode{class,tag,constructed,value,children});
+    }
+    out
+}
+
+pub fn find_encrypted_data(nodes:&[DerNode],results:&mut Vec<(i64,Vec<u8>)>){
+    for n in nodes{
+        if n.constructed{
+            if n.class==0&&n.tag==16&&n.children.len()>=2{
+                let mut etype=None;let mut cipher=None;
+                for c in &n.children{
+                    if c.class==2&&c.tag==0{
+                        if let Some(i)=c.children.iter().find(|x|x.class==0&&x.tag==2){
+                            if i.value.len()<=4{etype=Some(i.value.iter().fold(0i64,|a,b|(a<<8)|*b as i64))}
+                        }
+                    }
+                    if c.class==2&&c.tag==2{
+                        if let Some(o)=c.children.iter().find(|x|x.class==0&&x.tag==4){
+                            cipher=Some(o.value.clone())
+                        }
+                    }
+                }
+                if let (Some(e),Some(c))=(etype,cipher){
+                    if c.len()>24{results.push((e,c))}
+                }
+            }
+            find_encrypted_data(&n.children,results);
+        }
+    }
+}
+
+pub fn extract_kerberoast(payload:&[u8])->Option<serde_json::Value>{
+    for (tagbyte,kind) in [(0x6bu8,"AS-REP"),(0x6d,"TGS-REP")]{
+        if let Some(start)=payload.iter().position(|b|*b==tagbyte){
+            let nodes=parse_der(&payload[start..]);
+            let mut ciphers=Vec::new();
+            find_encrypted_data(&nodes,&mut ciphers);
+            for (etype,cipher) in ciphers{
+                if cipher.len()>32{
+                    let first16=hex::encode(&cipher[..16]);let rest=hex::encode(&cipher[16..]);
+                    return Some(json!({"kind":kind,"etype":etype,"cipher_len":cipher.len(),"checksum16":first16,"edata":rest}))
+                }
+            }
+        }
+    }
+    None
+}
+
 pub struct KerberosAnalyzer;
 impl PcapAnalyzer for KerberosAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"kerberos",name:"Kerberos",group:AnalyzerGroup::Threat,description:"Kerberos AS/TGS 消息类型、realm、principal 和加密类型线索",default_enabled:true,heavy:false}}
@@ -426,11 +510,27 @@ impl PcapAnalyzer for KerberosAnalyzer{
             for st in strings.iter().filter(|x|x.len()<=64&&x.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='-'||c=='_'||c=='@'||c=='/'||c=='$')){
                 let clean=st.trim_matches(|c:char|c=='.');
                 if clean.chars().all(|c|c.is_uppercase()||c.is_ascii_digit()||c=='.'||c=='-'||c=='_')&&clean.contains('.'){realms.insert(clean.to_string());}
-                else if clean.len()>=3&&!clean.chars().all(|c|c.is_ascii_digit())&&!clean.contains('.')||(clean.contains('@'))||(clean.ends_with('$')){principals.insert(clean.to_string());}
+                else if clean.len()>=3&&!clean.chars().all(|c|c.is_ascii_digit())&&(!clean.contains('.')||clean.contains('/')){principals.insert(clean.to_string());}
             }
-            if packets.len()<100{packets.push(json!({"packet_no":pn,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>()}))}
+            let roast=extract_kerberoast(&payload);
+            if packets.len()<100{packets.push(json!({"packet_no":pn,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>() ,"kerberoast":roast}))}
         }
-        Ok(result("kerberos",json!({"packets":packets.len(),"realms":realms.len(),"principals":principals.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set})))
+        let mut hashcat=Vec::new();
+        for pk in &packets{
+            if let Some(r)=pk.get("kerberoast").and_then(|x|if x.is_null(){None}else{Some(x)}){
+                let realm=realms.iter().next().cloned().unwrap_or_default();
+                let user=principals.iter().find(|x|!x.ends_with('$')&&!x.contains('/')).cloned().unwrap_or_default();
+                let spn=principals.iter().find(|x|x.contains('/')).cloned().unwrap_or_else(||"krbtgt".to_string());
+                if r["etype"].as_i64()==Some(23){
+                    if r["kind"].as_str()==Some("TGS-REP"){
+                        hashcat.push(format!("$krb5tgs$23$*{}${}${}*${}${}",user,realm,spn,r["checksum16"].as_str().unwrap_or(""),r["edata"].as_str().unwrap_or("")))
+                    }else{
+                        hashcat.push(format!("$krb5asrep$23${}@{}:{}${}",user,realm,r["checksum16"].as_str().unwrap_or(""),r["edata"].as_str().unwrap_or("")))
+                    }
+                }
+            }
+        }
+        Ok(result("kerberos",json!({"packets":packets.len(),"realms":realms.len(),"principals":principals.len(),"roastable":hashcat.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set,"hashcat_lines":hashcat,"hashcat_modes":{"krb5tgs":13100,"krb5asrep":18200},"note":"etype23 RC4-HMAC 可直接爆破；AES etype 17/18 格式为 19900/19700 需完整 principal"})))
     }
 }
 
@@ -482,9 +582,143 @@ impl PcapAnalyzer for WiFiAnalyzer{
 }
 
 
+pub struct ModbusAnalyzer;
+impl PcapAnalyzer for ModbusAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"modbus",name:"Modbus",group:AnalyzerGroup::IcsIot,description:"Modbus TCP MBAP 解析：功能码、读写线圈/寄存器地址和值、异常响应",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=502 OR dport=502) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let fnames=[(1u8,"read_coils"),(2,"read_discrete_inputs"),(3,"read_holding_registers"),(4,"read_input_registers"),(5,"write_single_coil"),(6,"write_single_register"),(15,"write_multiple_coils"),(16,"write_multiple_registers"),(20,"read_file_record"),(21,"write_file_record"),(22,"mask_write_register"),(23,"read_write_multiple_registers"),(43,"encapsulated_interface")];
+        let mut transactions=Vec::new();let mut fc_counts=std::collections::BTreeMap::<String,u64>::new();let mut exceptions=Vec::new();let mut writes=Vec::new();
+        for r in rows{
+            let (pn,sport,dport,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let mut pos=0usize;
+            while pos+8<=payload.len(){
+                let tid=u16::from_be_bytes([payload[pos],payload[pos+1]]);
+                let proto=u16::from_be_bytes([payload[pos+2],payload[pos+3]]);
+                if proto!=0{break}
+                let len=u16::from_be_bytes([payload[pos+4],payload[pos+5]]) as usize;
+                if len<2||pos+6+len>payload.len(){break}
+                let unit=payload[pos+6];let fc=payload[pos+7];let data=&payload[pos+8..pos+6+len];
+                let is_response=sport==Some(502);let direction=if is_response{"response"}else{"request"};
+                let base_fc=fc&0x7f;let is_exception=fc&0x80!=0;
+                let fname=fnames.iter().find(|(c,_)|*c==base_fc).map(|(_,n)|*n).unwrap_or("unknown");
+                *fc_counts.entry(fname.to_string()).or_insert(0)+=1;
+                let mut detail=json!({"packet_no":pn,"transaction_id":tid,"unit_id":unit,"function":fname,"function_code":base_fc,"direction":direction});
+                if is_exception&&!data.is_empty(){
+                    let exc=match data[0]{1=>"illegal function",2=>"illegal data address",3=>"illegal data value",4=>"slave device failure",6=>"slave device busy",8=>"memory parity error",10=>"gateway path unavailable",11=>"gateway target failed",x=>"unknown"};
+                    detail["exception"]=json!({"code":data[0],"name":exc});
+                    exceptions.push(json!({"packet_no":pn,"function":fname,"exception":exc}))
+                }else{
+                    match base_fc{
+                        1|2|3|4 if !is_response&&data.len()>=4=>{
+                            detail["start_address"]=json!(u16::from_be_bytes([data[0],data[1]]));
+                            detail["quantity"]=json!(u16::from_be_bytes([data[2],data[3]]));
+                        }
+                        3|4 if is_response&&!data.is_empty()=>{
+                            let count=data[0] as usize;
+                            let mut regs=Vec::new();
+                            for i in 0..count/2{
+                                if 1+i*2+1<data.len(){regs.push(u16::from_be_bytes([data[1+i*2],data[2+i*2]]))}
+                            }
+                            detail["registers"]=json!(regs);
+                        }
+                        5|6 if data.len()>=4=>{
+                            detail["address"]=json!(u16::from_be_bytes([data[0],data[1]]));
+                            detail["value"]=json!(u16::from_be_bytes([data[2],data[3]]));
+                            writes.push(json!({"packet_no":pn,"function":fname,"address":u16::from_be_bytes([data[0],data[1]]),"value":u16::from_be_bytes([data[2],data[3]]),"direction":direction}))
+                        }
+                        15|16 if !is_response&&data.len()>=5=>{
+                            detail["start_address"]=json!(u16::from_be_bytes([data[0],data[1]]));
+                            detail["quantity"]=json!(u16::from_be_bytes([data[2],data[3]]));
+                            writes.push(json!({"packet_no":pn,"function":fname,"start_address":u16::from_be_bytes([data[0],data[1]]),"quantity":u16::from_be_bytes([data[2],data[3]]),"direction":direction}))
+                        }
+                        _=>{}
+                    }
+                }
+                transactions.push(detail);
+                pos+=6+len;
+            }
+            let _=(sport,dport);
+        }
+        Ok(result("modbus",json!({"transactions":transactions.len(),"writes":writes.len(),"exceptions":exceptions.len()}),json!({"transactions":transactions.into_iter().take(500).collect::<Vec<_>>() ,"function_counts":fc_counts,"writes":writes,"exceptions":exceptions})))
+    }
+}
+
+pub struct S7Analyzer;
+impl PcapAnalyzer for S7Analyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"s7",name:"Siemens S7",group:AnalyzerGroup::IcsIot,description:"S7comm over COTP：ROSCTR 类型、读写作业、DB/区域线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=102 OR dport=102) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut messages=Vec::new();let mut rosctr_counts=std::collections::BTreeMap::<String,u64>::new();let mut jobs=Vec::new();
+        for r in rows{
+            let (pn,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            if let Some(pos)=payload.windows(2).position(|w|w==[0x32,0x01]).or_else(||payload.iter().position(|b|*b==0x32)){
+                if payload.len()>=pos+12{
+                    let rosctr=payload[pos+1];
+                    let rname=match rosctr{1=>"job",2=>"ack",3=>"ack_data",7=>"userdata",x=>"unknown"};
+                    *rosctr_counts.entry(rname.to_string()).or_insert(0)+=1;
+                    let pdu_ref=u16::from_be_bytes([payload[pos+6],payload[pos+7]]);
+                    let param_len=u16::from_be_bytes([payload[pos+8],payload[pos+9]]) as usize;
+                    let mut msg=json!({"packet_no":pn,"rosctr":rname,"pdu_reference":pdu_ref,"param_len":param_len});
+                    if rosctr==1&&payload.len()>pos+12{
+                        let func=payload[pos+12];
+                        msg["function"]=json!(match func{0x04=>"read_var",0x05=>"write_var",0x1a=>"request_download",0x1b=>"download_block",0x1c=>"download_end",0x1d=>"start_upload",0x1e=>"upload",0x1f=>"end_upload",0x28=>"plc_control",0x29=>"plc_stop",0xf0=>"setup_communication",x=>"other"});
+                        if func==0x04||func==0x05{
+                            let param=&payload[pos+12..payload.len().min(pos+12+param_len)];
+                            let text=String::from_utf8_lossy(param);
+                            if let Some(dbstart)=text.find("DB"){
+                                msg["db_hint"]=json!(text[dbstart..text.len().min(dbstart+12)].trim_end_matches(|c:char|!c.is_ascii_alphanumeric()&&c!='.').to_string())
+                            }
+                            jobs.push(msg.clone())
+                        }
+                    }
+                    messages.push(msg);
+                }
+            }
+        }
+        Ok(result("s7",json!({"messages":messages.len(),"jobs":jobs.len()}),json!({"messages":messages.into_iter().take(500).collect::<Vec<_>>() ,"rosctr_counts":rosctr_counts,"jobs":jobs})))
+    }
+}
+
+pub struct Iec104Analyzer;
+impl PcapAnalyzer for Iec104Analyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"iec104",name:"IEC 104",group:AnalyzerGroup::IcsIot,description:"IEC 60870-5-104 APCI/ASDU 类型、IOA 地址、控制命令",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=2404 OR dport=2404) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let type_names=[(1u8,"M_SP_NA_1 single point"),(3,"M_DP_NA_1 double point"),(9,"M_ME_NA_1 measured normalized"),(11,"M_ME_NB_1 measured scaled"),(13,"M_ME_NC_1 measured short float"),(30,"M_SP_TB_1 single point time56"),(45,"C_SC_NA_1 single command"),(46,"C_DC_NA_1 double command"),(47,"C_RC_NA_1 regulating step"),(48,"C_SE_NA_1 setpoint normalized"),(100,"C_IC_NA_1 interrogation"),(101,"C_CI_NA_1 counter interrogation"),(103,"C_CS_NA_1 clock sync"),(105,"C_RP_NA_1 reset process")];
+        let mut frames=Vec::new();let mut type_counts=std::collections::BTreeMap::<String,u64>::new();let mut commands=Vec::new();
+        for r in rows{
+            let (pn,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let mut pos=0usize;
+            while pos+6<=payload.len(){
+                if payload[pos]!=0x68{pos+=1;continue}
+                let len=payload[pos+1] as usize;
+                if len<4||pos+2+len>payload.len(){break}
+                let ctrl=&payload[pos+2..pos+6];
+                let frame_type=if ctrl[0]&1==0{"I"}else if ctrl[0]&3==1{"S"}else{"U"};
+                if len>=6&&frame_type=="I"{
+                    let typeid=payload[pos+6];let vsq=payload[pos+7];
+                    let tname=type_names.iter().find(|(c,_)|*c==typeid).map(|(_,n)|*n).unwrap_or("other");
+                    *type_counts.entry(tname.to_string()).or_insert(0)+=1;
+                    let ioa=if len>=12{u32::from_le_bytes([payload[pos+12+2],payload[pos+12+3],payload[pos+12+4],0])}else{0};
+                    frames.push(json!({"packet_no":pn,"frame_type":frame_type,"type":tname,"type_id":typeid,"count":vsq&0x7f,"ioa_first":ioa}));
+                    if typeid>=45&&typeid<=48{commands.push(json!({"packet_no":pn,"type":tname,"ioa":ioa}))}
+                }else{
+                    frames.push(json!({"packet_no":pn,"frame_type":frame_type}))
+                }
+                pos+=2+len;
+            }
+        }
+        Ok(result("iec104",json!({"frames":frames.len(),"commands":commands.len()}),json!({"frames":frames.into_iter().take(500).collect::<Vec<_>>() ,"type_counts":type_counts,"control_commands":commands})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
@@ -493,7 +727,7 @@ pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         ("quic","QUIC",AnalyzerGroup::Webapp,&[443,8443],&[]),("grpc","gRPC",AnalyzerGroup::Webapp,&[50051],&["grpc"]),("rtsp","RTSP",AnalyzerGroup::Webapp,&[554,8554],&["RTSP/"]),("rtmp","RTMP",AnalyzerGroup::Webapp,&[1935],&[]),("sip","SIP",AnalyzerGroup::Webapp,&[5060,5061],&["INVITE sip:","REGISTER sip:"]),("coap","CoAP",AnalyzerGroup::Webapp,&[5683,5684],&[]),("irc","IRC",AnalyzerGroup::Webapp,&[6667,6697],&["NICK ","JOIN #","PRIVMSG"]),("wechat","微信流量线索",AnalyzerGroup::Webapp,&[80,443],&["weixin","wechat","micromessenger"]),("qq","QQ 流量线索",AnalyzerGroup::Webapp,&[80,443,8080],&["tencent","qq.com"]),("cms","CMS 识别",AnalyzerGroup::Webapp,&[80,8080],&["wp-content","wp-login","dedecms","phpcms","thinkphp"]),
         ("rdp","RDP",AnalyzerGroup::Remote,&[3389],&[]),("vnc","VNC",AnalyzerGroup::Remote,&[5900,5901],&["RFB "]),("rmcp","RMCP/IPMI",AnalyzerGroup::Remote,&[623],&[]),
         ("radius","RADIUS",AnalyzerGroup::Network,&[1812,1813],&[]),("ike","IKE/IPsec",AnalyzerGroup::Network,&[500,4500],&[]),("ssdp","SSDP",AnalyzerGroup::Network,&[1900],&["M-SEARCH","NOTIFY * HTTP"]),("stun","STUN",AnalyzerGroup::Network,&[3478,5349],&[]),("wireguard","WireGuard",AnalyzerGroup::Network,&[51820],&[]),("zabbix","Zabbix",AnalyzerGroup::Network,&[10050,10051],&["ZBXD"]),("loopback","Loopback",AnalyzerGroup::Network,&[],&["localhost","127.0.0.1"]),
-        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("modbus","Modbus",AnalyzerGroup::IcsIot,&[502],&[]),("iec104","IEC 104",AnalyzerGroup::IcsIot,&[2404],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("s7","Siemens S7",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("bluetooth","Bluetooth",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth_le","Bluetooth LE",AnalyzerGroup::IcsIot,&[],&[]),("can_pcap","CAN",AnalyzerGroup::IcsIot,&[],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("zigbee","Zigbee",AnalyzerGroup::IcsIot,&[17754],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
+        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("bluetooth","Bluetooth",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth_le","Bluetooth LE",AnalyzerGroup::IcsIot,&[],&[]),("can_pcap","CAN",AnalyzerGroup::IcsIot,&[],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("zigbee","Zigbee",AnalyzerGroup::IcsIot,&[17754],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
         ("ldap","LDAP",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("ldap_seal","LDAP Seal",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("smb3","SMB3",AnalyzerGroup::Threat,&[445],&[]),("winrm","WinRM",AnalyzerGroup::Threat,&[5985,5986],&["wsman","wsman.xsd"]),("k8s","Kubernetes",AnalyzerGroup::Threat,&[6443,10250,2379,2380],&["kubernetes","/api/v1/"]),("ad_domain","AD 域名线索",AnalyzerGroup::Threat,&[88,389,445],&["_ldap._tcp","_kerberos._tcp"]),
     ];
     for (id,name,group,ports,keys) in specs{out.push(Box::new(PortTextAnalyzer{id,name,group:*group,ports,keywords:keys}))}

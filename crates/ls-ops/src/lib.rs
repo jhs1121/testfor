@@ -19,7 +19,7 @@ pub fn implemented_operations() -> &'static [&'static str] {
         "list_packet_comments","get_packet_comment","set_packet_comment","archived_packet_comments",
         "open_log_preview","import_log_full","analyze_evtx","compute_file_carving","compute_traffic_stats","compute_entropy_analysis","compute_unified_extraction","compute_password_clues","compute_dns_subdomain_decode",
         "crypto_transform_text","decode_text","detect_encoding","extract_base64_strings","decrypt_shiro_rememberme","crack_shiro_rememberme","decrypt_webshell_payload","brute_force_behinder","recover_tls_session_keys","summarize_tls_keylog",
-        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat"
+        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat","export_wifi_handshake","sigma_scan","derive_ntlm_keys","smb_wireshark_keys"
     ]
 }
 
@@ -85,6 +85,217 @@ fn export_ntlm_hashcat_op(args:&serde_json::Value)->Result<serde_json::Value>{
     Ok(json!({"count":lines.len(),"lines":lines,"hashcat_mode":5600,"usage":"hashcat -m 5600 hashes.txt wordlist.txt"}))
 }
 
+
+struct EapolKeyFrame{
+    packet_no:i64,src:String,dst:String,keyinfo:u16,replay:u64,nonce:Vec<u8>,mic:Vec<u8>,eapol_raw:Vec<u8>,
+}
+
+fn parse_eapol_key_frame(packet_no:i64,frame:&[u8])->Option<EapolKeyFrame>{
+    if frame.len()<24{return None}
+    let fc=u16::from_le_bytes([frame[0],frame[1]]);
+    let ftype=(fc>>2)&3;if ftype!=2{return None}
+    let subtype=(fc>>4)&15;
+    let tods=fc&0x0100!=0;let fromds=fc&0x0200!=0;
+    let hdrlen=if tods&&fromds{30}else{24};let qos=if subtype&0x8!=0{2}else{0};
+    let off=hdrlen+qos;
+    if frame.len()<off+8+99{return None}
+    if !(frame[off]==0xaa&&frame[off+1]==0xaa&&frame[off+2]==0x03){return None}
+    let etype=u16::from_be_bytes([frame[off+6],frame[off+7]]);
+    if etype!=0x888e{return None}
+    let base=off+8;
+    if frame[base+1]!=3{return None}
+    let keyinfo=u16::from_be_bytes([frame[base+5],frame[base+6]]);
+    let replay=u64::from_be_bytes(frame[base+9..base+17].try_into().ok()?);
+    let nonce=frame[base+17..base+49].to_vec();
+    let mic=frame[base+81..base+97].to_vec();
+    let eapol_len=4+u16::from_be_bytes([frame[base+2],frame[base+3]]) as usize;
+    let end=(base+eapol_len).min(frame.len());
+    Some(EapolKeyFrame{packet_no,src:mac_str(&frame[10..16]),dst:mac_str(&frame[4..10]),keyinfo,replay,nonce,mic,eapol_raw:frame[base..end].to_vec()})
+}
+
+fn mac_str(b:&[u8])->String{b.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join(":")}
+
+fn export_wifi_handshake_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let db=ls_db::SessionDb::open(std::path::Path::new(&arg_str(args,&["db_path","db"])?))?;
+    let sid=arg_str(args,&["session_id"])?;
+    let mut stmt=db.conn.prepare("SELECT packet_no,protocol,payload,summary_json FROM packets WHERE session_id=?1 AND protocol IN ('eapol','wlan_mgmt') ORDER BY packet_no").map_err(|e|CoreError::Database(e.to_string()))?;
+    let rows=stmt.query_map(rusqlite::params![sid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?))).map_err(|e|CoreError::Database(e.to_string()))?;
+    let mut m1s=Vec::new();let mut m2s=Vec::new();let mut ssids=std::collections::BTreeMap::<String,String>::new();
+    for r in rows{
+        let (pn,proto,payload,sumtxt)=r.map_err(|e|CoreError::Database(e.to_string()))?;
+        if proto=="wlan_mgmt"{
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            if let (Some(ssid),Some(bssid))=(sum["ssid"].as_str(),sum["bssid"].as_str()){ssids.insert(bssid.to_string(),ssid.to_string());}
+            continue
+        }
+        if let Some(f)=parse_eapol_key_frame(pn,&payload){
+            let ack=f.keyinfo&0x0080!=0;let mic_set=f.keyinfo&0x0100!=0;
+            let nonce_zero=f.nonce.iter().all(|b|*b==0);
+            if ack&&!mic_set{m1s.push(f)}else if !ack&&mic_set&&!nonce_zero{m2s.push(f)}
+        }
+    }
+    let mut lines=Vec::new();let mut details=Vec::new();
+    for m2 in &m2s{
+        let m1=m1s.iter().find(|m1|m1.replay==m2.replay&&((m1.src==m2.dst&&m1.dst==m2.src)||(m1.src==m2.src))).or_else(||m1s.iter().find(|m1|m1.src==m2.dst||m1.dst==m2.dst));
+        let Some(m1)=m1 else{continue};
+        let ap=if m1.keyinfo&0x0080!=0{&m1.src}else{&m2.dst};
+        let client=if ap==&m1.src{&m1.dst}else{&m2.src};
+        let essid=ssids.get(ap).cloned().unwrap_or_default();
+        if essid.is_empty(){continue}
+        let mut eapol_zeroed=m2.eapol_raw.clone();
+        if eapol_zeroed.len()>=97{for i in 81..97{eapol_zeroed[i]=0}}
+        let line=format!("WPA*02*{}*{}*{}*{}*{}*{}*00",
+            hex::encode(&m2.mic),ap.replace(":",""),client.replace(":",""),hex::encode(essid.as_bytes()),hex::encode(&m1.nonce),hex::encode(&eapol_zeroed));
+        details.push(json!({"ap":ap,"client":client,"essid":essid,"m1_packet":m1.packet_no,"m2_packet":m2.packet_no,"replay":m2.replay}));
+        lines.push(line);
+    }
+    lines.sort();lines.dedup();
+    if lines.is_empty(){return Ok(json!({"lines":[],"count":0,"note":"no complete M1+M2 handshake pairs with known ESSID found"}))}
+    if let Ok(out)=arg_str(args,&["output","output_path"]){std::fs::write(&out,lines.join("
+")+"
+")?;return Ok(json!({"count":lines.len(),"output":out,"hashcat_mode":22000}))}
+    Ok(json!({"count":lines.len(),"lines":lines,"pairs":details,"hashcat_mode":22000,"usage":"hashcat -m 22000 capture.hc22000 wordlist.txt"}))
+}
+
+
+fn sigma_field_match(field_spec:&str,rule_val:&serde_json::Value,entry:&serde_json::Value)->bool{
+    let parts:Vec<&str>=field_spec.split('|').collect();
+    let field=parts[0];
+    let modifiers=&parts[1..];
+    let actual=entry.get(field).or_else(||entry.get(&field.to_lowercase())).or_else(||entry.get("fields").and_then(|f|f.get(field)));
+    let actual_str=match actual{
+        Some(serde_json::Value::String(x))=>x.clone(),
+        Some(v)=>v.to_string().trim_matches('"').to_string(),
+        None=>return false,
+    };
+    let test_one=|pat:&str|->bool{
+        let mut result=actual_str.eq_ignore_ascii_case(pat);
+        for m in modifiers{
+            match *m{
+                "contains"=>result=actual_str.to_lowercase().contains(&pat.to_lowercase()),
+                "startswith"=>result=actual_str.to_lowercase().starts_with(&pat.to_lowercase()),
+                "endswith"=>result=actual_str.to_lowercase().ends_with(&pat.to_lowercase()),
+                "re"=>result=regex::Regex::new(pat).map(|r|r.is_match(&actual_str)).unwrap_or(false),
+                _=>{}
+            }
+        }
+        result
+    };
+    match rule_val{
+        serde_json::Value::String(pat)=>test_one(pat),
+        serde_json::Value::Array(arr)=>arr.iter().any(|v|v.as_str().map(test_one).unwrap_or(false)),
+        serde_json::Value::Number(n)=>actual_str==n.to_string(),
+        _=>false,
+    }
+}
+
+fn sigma_eval_selection(sel:&serde_json::Value,entry:&serde_json::Value)->bool{
+    if let Some(map)=sel.as_object(){
+        let mut any=false;
+        for (k,v) in map{
+            if k=="keywords"||k=="keyword"{
+                let text=entry.to_string().to_lowercase();
+                let arr=if v.is_array(){v.as_array().unwrap().clone()}else{vec![v.clone()]};
+                if arr.iter().any(|kw|kw.as_str().map(|k2|text.contains(&k2.to_lowercase())).unwrap_or(false)){any=true}
+                continue
+            }
+            if sigma_field_match(k,v,entry){any=true}
+        }
+        return any
+    }
+    false
+}
+
+fn sigma_check_rule(rule:&serde_json::Value,entry:&serde_json::Value)->bool{
+    let Some(det)=rule.get("detection") else{return false};
+    let condition=det.get("condition").and_then(|x|x.as_str()).unwrap_or("");
+    let selections=det.as_object().map(|m|m.iter().filter(|(k,_)|*k!="condition"&&*k!="timeframe").map(|(k,v)|(k.clone(),v.clone())).collect::<Vec<_>>()).unwrap_or_default();
+    if selections.is_empty(){return false}
+    let results:Vec<(String,bool)>=selections.iter().map(|(k,v)|(k.clone(),sigma_eval_selection(v,entry))).collect();
+    let cond=condition.to_lowercase();
+    if cond.contains("all of them"){return results.iter().all(|(_,r)|*r)}
+    if cond.contains("1 of them")||cond.contains("any of them"){return results.iter().any(|(_,r)|*r)}
+    if let Some((_,first))=results.iter().find(|(name,_)|cond.contains(&name.to_lowercase())){return *first}
+    if let Some((name,_))=results.first(){if cond.trim()==name.to_lowercase()||cond.is_empty(){return results[0].1}}
+    results.iter().any(|(_,r)|*r)
+}
+
+fn sigma_scan_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let rules_text=read_text_or_file_arg(args,&["rules","rule","rules_path"])?;
+    let mut rules=Vec::new();
+    for doc in rules_text.split("\n---"){
+        let cleaned=doc.trim_start_matches('-').trim();
+        if cleaned.is_empty(){continue}
+        let parsed=serde_yaml::from_str::<serde_yaml::Value>(cleaned).or_else(|_|serde_yaml::from_str::<serde_yaml::Value>(doc));
+        if let Ok(v)=parsed{
+            let j=serde_json::to_value(v).unwrap_or_default();
+            if j.get("detection").is_some(){rules.push(j)}
+        }
+    }
+    if rules.is_empty(){return Err(CoreError::InvalidInput("no valid sigma rules parsed".into()))}
+    let mut entries=Vec::new();
+    if let Ok(path)=arg_str(args,&["path","log_path","file"]){
+        let text=std::fs::read_to_string(&path)?;
+        if path.to_lowercase().ends_with(".json"){
+            if let Ok(v)=serde_json::from_str::<serde_json::Value>(&text){
+                if let Some(arr)=v.as_array(){entries.extend(arr.clone())}else if let Some(arr)=v["entries"].as_array(){entries.extend(arr.clone())}else{entries.push(v)}
+            }
+        }else{
+            for line in text.lines(){entries.push(json!({"message":line,"raw":line}))}
+        }
+    }
+    if let (Ok(dbpath),Ok(sid))=(arg_str(args,&["db_path","db"]),arg_str(args,&["session_id"])){
+        let db=ls_db::SessionDb::open(std::path::Path::new(&dbpath))?;
+        let mut stmt=db.conn.prepare("SELECT message,fields_json,source,level,event_id,ts FROM logs WHERE session_id=?1").map_err(|e|CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![sid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).map_err(|e|CoreError::Database(e.to_string()))?;
+        for r in rows{
+            if let Ok((msg,fj,src,level,eid,ts))=r{
+                let mut entry=serde_json::from_str::<serde_json::Value>(&fj).unwrap_or(json!({}));
+                if let Some(obj)=entry.as_object_mut(){
+                    obj.insert("message".into(),json!(msg));
+                    if let Some(x)=src{obj.insert("source".into(),json!(x));}
+                    if let Some(x)=level{obj.insert("level".into(),json!(x));}
+                    if let Some(x)=eid{obj.insert("EventID".into(),json!(x.clone()));obj.insert("event_id".into(),json!(x));}
+                    if let Some(x)=ts{obj.insert("timestamp".into(),json!(x));}
+                }
+                entries.push(entry)
+            }
+        }
+    }
+    if entries.is_empty(){return Err(CoreError::InvalidInput("sigma_scan needs path or db_path+session_id of a log session".into()))}
+    let mut hits=Vec::new();
+    for (i,entry) in entries.iter().enumerate(){
+        for rule in &rules{
+            if sigma_check_rule(rule,entry){
+                hits.push(json!({"entry_index":i,"rule":rule["title"].as_str().unwrap_or("untitled"),"rule_id":rule["id"].as_str().unwrap_or(""),"level":rule["level"].as_str().unwrap_or(""),"entry_preview":entry.to_string().chars().take(200).collect::<String>()}))
+            }
+        }
+    }
+    Ok(json!({"rules":rules.len(),"entries":entries.len(),"hits":hits.len(),"matches":hits.into_iter().take(500).collect::<Vec<_>>() ,"note":"简化 Sigma 引擎：支持 contains/startswith/endswith/re 修饰符、关键字列表、1 of them/all of them/单 selection 条件"}))
+}
+
+
+fn derive_ntlm_keys_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let password=arg_str(args,&["password"]).unwrap_or_default();
+    let user=arg_str(args,&["user","username"]).unwrap_or_default();
+    let domain=arg_str(args,&["domain"]).unwrap_or_default();
+    let ntproof=arg_str(args,&["ntproof","nt_proof","ntproofstr"]).unwrap_or_default();
+    let esk=arg_str(args,&["encrypted_session_key","session_key_encrypted"]).unwrap_or_default();
+    if password.is_empty(){return Err(CoreError::InvalidInput("password required".into()))}
+    ls_crypto::smb3_keys_from_password(&password,&user,&domain,&ntproof,&esk)
+}
+
+fn smb_wireshark_keys_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    let keys=derive_ntlm_keys_op(args)?;
+    let sid_hex=arg_str(args,&["session_id_hex","smb_session_id"]).unwrap_or_else(|_|"0000000000000000".into());
+    let mut tables=Vec::new();
+    for variant in ["smb311","smb30"]{
+        let v=&keys[variant];
+        tables.push(json!({"variant":variant,"key_table":ls_crypto::wireshark_smb_key_table(&sid_hex,&json!({"session_key":keys["session_key"],"server_to_client_key":v["server_to_client_key"],"client_to_server_key":v["client_to_server_key"]}))}))
+    }
+    Ok(json!({"keys":keys,"wireshark_tables":tables,"usage":"tshark -o uat:smb2_seskey_list:sessionid,sessionkey,s2ckey,c2skey"}))
+}
+
 pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Value>{
     match name{
         "list_operations"=>Ok(json!({"operations":operation_catalog()})),
@@ -136,6 +347,10 @@ pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Va
         "mysql_playground_tables"|"postgresql_playground_tables"|"mongodb_playground_tables"=>sql_playground_tables(&args),
         "yara_scan"=>yara_scan_op(&args),
         "export_ntlm_hashcat"=>export_ntlm_hashcat_op(&args),
+        "export_wifi_handshake"=>export_wifi_handshake_op(&args),
+        "sigma_scan"=>sigma_scan_op(&args),
+        "derive_ntlm_keys"=>derive_ntlm_keys_op(&args),
+        "smb_wireshark_keys"=>smb_wireshark_keys_op(&args),
         "rule_engine_status"=>Ok(json!({"yara":"yara-x 1.x full engine","sigma":"builtin_subset_planned","suricata":ls_tools::detect_tool("suricata"),"simple_conditions":"available","offline":true})),
         "get_condition_schema"=>Ok(json!({"schema":{"type":"object","examples":["module:sqli hits>0","module:webshell exists","payload contains password"]}})),
         "evaluate_condition"=>evaluate_condition(&args),

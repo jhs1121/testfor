@@ -208,3 +208,122 @@ pub fn decrypt_nintendo_ldn_frame(frame:&mut [u8],keys:&NintendoLdnKeys)->Result
     aes128_ctr_crypt(&mut frame[40..40+content_len+32],&key,&nonce);
     Ok(json!({"decrypted_bytes":content_len+32,"content_len":content_len,"ssid_hex":ssid,"key_hex":hex::encode(key),"nonce_hex":hex::encode(nonce)}))
 }
+
+// NTLM/SMB3 key derivation chain:
+// NT hash = MD4(UTF16LE(password))
+// ResponseKeyNT = HMAC-MD5(NThash, UTF16LE(uppercase(user) + domain))
+// SessionBaseKey = HMAC-MD5(ResponseKeyNT, NTProofStr)
+// ExportedSessionKey = RC4(SessionBaseKey, EncryptedSessionKey)  (NTLMv2, non-keyexch simplification: if keyexch)
+// SMB3 signing/encryption keys: SP800-108 HMAC-SHA256 counter mode
+
+fn utf16le(s:&str)->Vec<u8>{
+    s.encode_utf16().flat_map(|c|c.to_le_bytes()).collect()
+}
+
+pub fn ntlm_hash(password:&str)->Vec<u8>{
+    use md4::{Md4,Digest};
+    let mut h=Md4::new();h.update(utf16le(password));
+    h.finalize().to_vec()
+}
+
+fn md5_raw(data:&[u8])->Vec<u8>{md5::compute(data).to_vec()}
+
+fn hmac_md5(key:&[u8],data:&[u8])->Vec<u8>{
+    let mut k=key.to_vec();
+    if k.len()>64{k=md5_raw(&k)}
+    k.resize(64,0);
+    let ipad=k.iter().map(|b|b^0x36).collect::<Vec<_>>();
+    let opad=k.iter().map(|b|b^0x5c).collect::<Vec<_>>();
+    let mut inner=ipad;inner.extend_from_slice(data);
+    let ih=md5_raw(&inner);
+    let mut outer=opad;outer.extend_from_slice(&ih);
+    md5_raw(&outer)
+}
+
+fn hmac_sha256(key:&[u8],data:&[u8])->Vec<u8>{
+    use hmac::{Hmac,Mac};
+    let mut m=<Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    m.update(data);
+    m.finalize().into_bytes().to_vec()
+}
+
+pub fn rc4_crypt(key:&[u8],data:&[u8])->Vec<u8>{
+    use rc4::{Rc4,KeyInit,StreamCipher};
+    use rc4::consts::U16;
+    let mut rc=Rc4::<U16>::new_from_slice(key).expect("rc4 key");
+    let mut out=data.to_vec();
+    rc.apply_keystream(&mut out);
+    out
+}
+
+pub fn response_key_nt(user:&str,domain:&str,nt_hash:&[u8])->Vec<u8>{
+    let id=utf16le(&format!("{}{}",user.to_uppercase(),domain));
+    hmac_md5(nt_hash,&id)
+}
+
+pub fn session_base_key(rknt:&[u8],ntproof:&[u8])->Vec<u8>{
+    hmac_md5(rknt,ntproof)
+}
+
+pub fn exported_session_key(base:&[u8],encrypted:&[u8],key_exchange:bool)->Vec<u8>{
+    if key_exchange{rc4_crypt(base,encrypted)}else{base.to_vec()}
+}
+
+fn sp800_108(key:&[u8],label:&[u8],context:&[u8],bits:usize)->Vec<u8>{
+    // counter mode KDF: K(i) = HMAC(key, i(4BE) || label || 0x00 || context || L(4BE bits))
+    let mut out=Vec::new();let mut i=1u32;
+    while out.len()*8<bits{
+        let mut data=Vec::new();
+        data.extend_from_slice(&i.to_be_bytes());
+        data.extend_from_slice(label);
+        data.push(0);
+        data.extend_from_slice(context);
+        data.extend_from_slice(&(bits as u32).to_be_bytes());
+        out.extend_from_slice(&hmac_sha256(key,&data));
+        i+=1;
+    }
+    out.truncate(bits/8);
+    out
+}
+
+pub fn derive_smb3_keys(session_key:&[u8])->serde_json::Value{
+    // SMB 3.1.1 labels
+    let signing311=sp800_108(session_key,b"SMBSigningKey",b"SmbSign",128);
+    let enc311=sp800_108(session_key,b"SMBCipherKey",b"ServerIn ",128);
+    let dec311=sp800_108(session_key,b"SMBCipherKey",b"ServerOut",128);
+    // SMB 3.0/3.0.2 labels
+    let signing30=sp800_108(session_key,b"SMB2AESCMAC",b"SmbSign",128);
+    let enc30=sp800_108(session_key,b"SMB2AESCCM",b"ServerIn ",128);
+    let dec30=sp800_108(session_key,b"SMB2AESCCM",b"ServerOut",128);
+    json!({
+        "session_key":hex::encode(session_key),
+        "smb311":{"signing_key":hex::encode(&signing311),"server_to_client_key":hex::encode(&dec311),"client_to_server_key":hex::encode(&enc311)},
+        "smb30":{"signing_key":hex::encode(&signing30),"server_to_client_key":hex::encode(&dec30),"client_to_server_key":hex::encode(&enc30)},
+        "signing_key":hex::encode(&signing311),
+        "server_to_client_key":hex::encode(&dec311),
+        "client_to_server_key":hex::encode(&enc311),
+    })
+}
+
+pub fn smb3_keys_from_password(password:&str,user:&str,domain:&str,ntproof_hex:&str,encrypted_session_key_hex:&str)->Result<serde_json::Value>{
+    let nthash=ntlm_hash(password);
+    let rknt=response_key_nt(user,domain,&nthash);
+    let ntproof=hex::decode(ntproof_hex).map_err(|e|CoreError::InvalidInput(format!("ntproof hex: {e}")))?;
+    let base=session_base_key(&rknt,&ntproof);
+    let esk=hex::decode(encrypted_session_key_hex).map_err(|e|CoreError::InvalidInput(format!("encrypted session key hex: {e}")))?;
+    let session_key=if esk.is_empty(){base.clone()}else{rc4_crypt(&base,&esk)};
+    let mut v=derive_smb3_keys(&session_key);
+    v["nt_hash"]=json!(hex::encode(&nthash));
+    v["session_base_key"]=json!(hex::encode(&base));
+    v["key_exchange"]=json!(!esk.is_empty());
+    v["note"]=json!("SMB3.0/3.1.1 AES-128-CCM 密钥；可用于 Wireshark smb2_seskey_list 或本工具的 SMB 解密路径");
+    Ok(v)
+}
+
+pub fn wireshark_smb_key_table(session_id_hex:&str,keys:&serde_json::Value)->String{
+    format!("{},{},{},{}",
+        session_id_hex,
+        keys["session_key"].as_str().unwrap_or(""),
+        keys["server_to_client_key"].as_str().unwrap_or(""),
+        keys["client_to_server_key"].as_str().unwrap_or(""))
+}
