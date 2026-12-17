@@ -6,7 +6,7 @@ pub fn analyze_archive(bytes:&[u8])->Result<serde_json::Value>{
     if bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"PK\x05\x06"){
         let cursor=Cursor::new(bytes);let mut zip=zip::ZipArchive::new(cursor).map_err(|e|CoreError::Parse(e.to_string()))?;
         let mut entries=Vec::new();let mut encrypted=0;
-        for i in 0..zip.len(){let f=zip.by_index(i).map_err(|e|CoreError::Parse(e.to_string()))?;let enc=f.encrypted();if enc{encrypted+=1}entries.push(json!({"index":i,"name":f.name(),"size":f.size(),"compressed_size":f.compressed_size(),"encrypted":enc,"compression":format!("{:?}",f.compression()),"crc32":f.crc32()}))}
+        for i in 0..zip.len(){let f=zip.by_index_raw(i).map_err(|e|CoreError::Parse(e.to_string()))?;let enc=f.encrypted();if enc{encrypted+=1}entries.push(json!({"index":i,"name":f.name(),"size":f.size(),"compressed_size":f.compressed_size(),"encrypted":enc,"compression":format!("{:?}",f.compression()),"crc32":f.crc32()}))}
         return Ok(json!({"format":"zip","entries":entries,"entry_count":entries.len(),"encrypted_entries":encrypted}))
     }
     if bytes.starts_with(b"\x1f\x8b"){
@@ -109,4 +109,36 @@ fn extract_rar_entry(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u
     let mut out=Vec::new();
     archive.by_name(entry).map_err(|e|CoreError::InvalidInput(format!("rar entry {entry}: {e}")))?.copy_to(&mut out).map_err(|e|CoreError::Parse(format!("rar extract: {e}")))?;
     Ok(out)
+}
+
+pub fn crack_zip(bytes:&[u8],passwords:&[String])->Result<serde_json::Value>{
+    let mut archive=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e|CoreError::Parse(format!("zip open: {e}")))?;
+    let mut entry_name=None;let mut encrypted=false;
+    for i in 0..archive.len(){
+        if let Ok(f)=archive.by_index_raw(i){
+            if entry_name.is_none(){entry_name=Some(f.name().to_string())}
+            if f.encrypted(){entry_name=Some(f.name().to_string());encrypted=true;break}
+        }
+    }
+    let Some(entry)=entry_name else{return Err(CoreError::InvalidInput("empty archive".into()))};
+    if !encrypted{return Ok(json!({"encrypted":false,"note":"archive entries are not encrypted"}))}
+    let mut tries=0usize;
+    for pw in passwords{
+        tries+=1;
+        let extracted:Option<Vec<u8>>={
+            let mut archive2=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e|CoreError::Parse(e.to_string()))?;
+            let attempt=archive2.by_name_decrypt(&entry,pw.as_bytes());
+            match attempt{
+                Ok(mut f)=>{
+                    let mut out=Vec::new();
+                    if f.read_to_end(&mut out).is_ok()&&!out.is_empty(){Some(out)}else{None}
+                }
+                Err(_)=>None,
+            }
+        };
+        if let Some(out)=extracted{
+            return Ok(json!({"cracked":true,"password":pw,"entry":entry,"size":out.len(),"tries":tries,"content":String::from_utf8_lossy(&out[..out.len().min(8192)]).to_string()}))
+        }
+    }
+    Ok(json!({"cracked":false,"tries":tries,"note":"no password matched"}))
 }

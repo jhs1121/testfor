@@ -20,7 +20,7 @@
 - SMB3：`derive_ntlm_keys`/`smb_wireshark_keys` 从密码+NTLM 交换派生 SMB3.0/3.1.1 AES-CCM 会话密钥（NT hash 测试向量验证通过），输出 Wireshark smb2_seskey_list 格式。
 - Sigma：简化 Sigma YAML 引擎 `sigma_scan`（contains/startswith/endswith/re 修饰符、关键字、1 of them/all of them）。
 - 工业协议：Modbus TCP 完整 MBAP/功能码/寄存器值/异常解析；S7 ROSCTR/读写任务；IEC104 ASDU 类型/控制命令。
-- 压缩包：RAR 已支持列表与提取（unrar-rs 纯 Rust），ZIP/TAR/TAR.GZ/GZIP/7z。
+- 压缩包：RAR/ZIP/TAR/TAR.GZ/GZIP/7z。ZIP 支持加密检测与 WinZip AES 解密；`crack_zip` 内置字典爆破（实测：FTP 流量中 flag.zip 用 FTP 密码一次解出 DASCTF flag）。
 - USB HID：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），鼠标 dx/dy/按键解析；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。

@@ -76,7 +76,8 @@ impl PcapAnalyzer for TunnelAnalyzer{
                         let long_label=labels.iter().map(|x|x.len()).max().unwrap_or(0)>=24;
                         let hexchars=encoded.chars().filter(|c|c.is_ascii_hexdigit()).count();let encoded_hexish=encoded.len()>=16&&hexchars*100>=encoded.len()*90;
                         let encoded_b32ish=encoded.len()>=16&&encoded.chars().all(|c|matches!(c,'a'..='z'|'A'..='Z'|'2'..='7'|'='));
-                        if long_label||encoded_hexish||encoded_b32ish||labels.len()>=5{
+                        let is_reverse=name.ends_with(".arpa")||name.ends_with(".arpa.");
+                        if !is_reverse&&(long_label||encoded_hexish||encoded_b32ish||(labels.len()>=5&&encoded.len()>=16)){
                             suspicious.push(json!({"packet_no":packet_no,"name":name,"encoded":encoded,"suffix":suffix,"long_label":long_label,"hexish":encoded_hexish,"base32ish":encoded_b32ish}));
                             groups.entry(suffix).or_default().push(encoded);
                         }

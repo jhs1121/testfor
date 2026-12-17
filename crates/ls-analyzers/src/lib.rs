@@ -91,6 +91,12 @@ pub(crate) fn lossy_preview(bytes: &[u8], max: usize) -> String {
     s
 }
 
+pub(crate) fn safe_tail(text:&str,start:usize,max_len:usize)->&str{
+    let mut end=(start+max_len).min(text.len());
+    while end>start&&!text.is_char_boundary(end){end-=1}
+    text.get(start..end).unwrap_or("")
+}
+
 struct OverviewAnalyzer;
 impl PcapAnalyzer for OverviewAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"overview", name:"分析概览", group:AnalyzerGroup::Overview, description:"包数、协议分布、会话数和时间范围", default_enabled:true, heavy:false } }
@@ -134,7 +140,7 @@ impl PcapAnalyzer for HttpAnalyzer {
                 let statuses=regex::Regex::new(r"HTTP/1\.[01]\s+(\d{3})").unwrap().captures_iter(&rtext).map(|c|c[1].parse::<u16>().unwrap_or(0)).collect::<Vec<_>>();
                 let matches=req_re.captures_iter(&text).collect::<Vec<_>>();
                 for (idx,cap) in matches.iter().enumerate(){
-                    let host=host_re.captures(&text[cap.get(0).unwrap().end()..(cap.get(0).unwrap().end()+4096).min(text.len())]).map(|x|x[1].trim().to_string());
+                    let host=host_re.captures(safe_tail(&text,cap.get(0).unwrap().end(),4096)).map(|x|x[1].trim().to_string());
                     exchanges.push(json!({"stream_id":sid,"request_index":idx+1,"method":cap[1].to_string(),"uri":cap[2].to_string(),"http_version":cap[3].to_string(),"host":host,"status":statuses.get(idx).copied().or_else(||statuses.first().copied()),"request_preview":lossy_preview(&c2s,512),"response_preview":lossy_preview(&s2c,512)}));
                 }
             }
