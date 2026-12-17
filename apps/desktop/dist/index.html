@@ -6,60 +6,117 @@
   <title>LovelySpark Clone</title>
   <style>
     :root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922}
-    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--border);background:#0a0d12}h1{font-size:18px;margin:0}.badge{color:var(--muted);font-size:12px}.wrap{display:grid;grid-template-columns:320px 1fr;gap:14px;padding:14px}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;overflow:hidden}input,button{height:34px;border-radius:8px;border:1px solid var(--border);background:#0d1117;color:var(--text);padding:0 10px}input{width:100%;margin:5px 0}button{background:#21262d;cursor:pointer}button.primary{background:var(--accent);border-color:var(--accent);color:#06111f;font-weight:700}button:hover{filter:brightness(1.15)}label{font-size:12px;color:var(--muted)}.row{display:flex;gap:8px}.row button{flex:1}.tabs{display:flex;gap:4px;margin-bottom:10px}.tabs button{height:30px;font-size:12px}.tabs button.active{border-color:var(--accent);color:var(--accent)}#output{height:calc(100vh - 160px);overflow:auto}pre{background:#0a0d12;border:1px solid var(--border);padding:12px;border-radius:8px;white-space:pre-wrap;font-size:12px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--border);padding:6px;text-align:left}th{color:var(--muted);font-weight:500}.module{border:1px solid var(--border);border-radius:10px;margin:8px 0;padding:10px}.module h3{font-size:14px;margin:0 0 6px}.kv{display:grid;grid-template-columns:90px 1fr;gap:4px;font-size:12px}.kv span:nth-child(odd){color:var(--muted)}.err{color:#ff7b72}.ok{color:var(--ok)}.warn{color:var(--warn)}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}header{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid var(--border);background:#0a0d12}h1{font-size:18px;margin:0}.badge{color:var(--muted);font-size:12px}.wrap{display:grid;grid-template-columns:300px 1fr;gap:14px;padding:14px;height:calc(100vh - 58px)}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;overflow:auto}input,button{height:32px;border-radius:8px;border:1px solid var(--border);background:#0d1117;color:var(--text);padding:0 10px}input{width:100%;margin:4px 0}button{background:#21262d;cursor:pointer}button.primary{background:var(--accent);border-color:var(--accent);color:#06111f;font-weight:700}button:hover{filter:brightness(1.15)}label{font-size:12px;color:var(--muted)}.row{display:flex;gap:8px}.row button{flex:1}.tabs{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}.tabs button{height:28px;font-size:12px;padding:0 10px}.tabs button.active{border-color:var(--accent);color:var(--accent)}pre{background:#0a0d12;border:1px solid var(--border);padding:10px;border-radius:8px;white-space:pre-wrap;font-size:12px;overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--border);padding:5px 8px;text-align:left}th{color:var(--muted);font-weight:500}tr.clickable{cursor:pointer}tr.clickable:hover{background:#1c2129}.module{border:1px solid var(--border);border-radius:10px;margin:8px 0;padding:10px}.module h3{font-size:14px;margin:0 0 6px;cursor:pointer}.kv{display:grid;grid-template-columns:110px 1fr;gap:4px;font-size:12px}.kv span:nth-child(odd){color:var(--muted)}.err{color:#ff7b72}.ok{color:var(--ok)}.warn{color:var(--warn)}.flagbox{font-family:monospace;font-size:15px;color:var(--ok);border:1px solid #2ea04355;border-radius:8px;padding:8px 12px;margin:6px 0;background:#3fb95011}.bar{height:10px;background:#21262d;border-radius:5px;overflow:hidden}.bar>div{height:100%;background:var(--accent)}.proto-row{display:grid;grid-template-columns:110px 1fr 70px;gap:8px;align-items:center;font-size:12px;margin:4px 0}.hexdump{font-family:Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre}.hex-ascii{color:#7ee787}.side-sec{border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:12px}details.module pre{max-height:420px}summary{cursor:pointer;font-weight:600;font-size:13px}.small{font-size:11px;color:var(--muted)}button.mini{height:22px;font-size:11px;padding:0 8px}
   </style>
 </head>
 <body>
 <header><h1>LovelySpark Clone</h1><div class="badge" id="catalogBadge">catalog loading...</div></header>
 <div class="wrap">
   <aside class="panel">
-    <h2>导入分析</h2>
-    <label>PCAP / PCAPNG 路径</label><input id="pcapPath" placeholder="C:\samples\challenge.pcapng">
-    <button class="primary" onclick="analyzePcap()">分析流量</button>
-    <hr style="border-color:#30363d;margin:18px 0">
-    <label>日志路径</label><input id="logPath" placeholder="C:\samples\access.log">
-    <button onclick="analyzeLog()">分析日志</button>
-    <hr style="border-color:#30363d;margin:18px 0">
-    <label>导出路径</label><input id="exportPath" placeholder="C:\reports\report.json">
-    <div class="row"><button onclick="exportReport('json')">导出 JSON</button><button onclick="exportReport('html')">导出 HTML</button></div>
-    <hr style="border-color:#30363d;margin:18px 0">
-    <label>协议过滤</label><input id="protocol" placeholder="HTTP / TCP / UDP">
-    <label>IP 过滤</label><input id="ipFilter" placeholder="192.168">
-    <button onclick="loadPackets()">查询数据包</button>
-    <hr style="border-color:#30363d;margin:18px 0">
-    <label>Operation 名称</label><input id="opName" placeholder="decode_text / crypto_transform_text">
-    <label>Operation 参数 JSON</label><textarea id="opArgs" style="width:100%;height:90px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px">{"input":"","encoding":"base64"}</textarea>
-    <button onclick="executeOperation()">执行 Operation</button>
+    <div class="side-sec">
+      <label>PCAP / PCAPNG 路径</label><input id="pcapPath" placeholder="C:\samples\challenge.pcapng">
+      <button class="primary" onclick="analyzePcap()">分析流量</button>
+      <label style="margin-top:8px;display:block">日志 / EVTX 路径</label><input id="logPath" placeholder="C:\samples\access.log">
+      <button onclick="analyzeLog()">分析日志</button>
+    </div>
+    <div class="side-sec">
+      <label>显示过滤表达式</label><input id="filterExpr" placeholder='tcp.port == 80 && ip.src contains "192.168"'>
+      <button onclick="runDisplayFilter()">应用过滤器</button>
+      <div class="row" style="margin-top:6px"><button onclick="loadPackets()">查询数据包</button></div>
+      <div class="row" style="margin-top:4px"><input id="protocol" placeholder="协议" style="margin:0"><input id="ipFilter" placeholder="IP 包含" style="margin:0"></div>
+    </div>
+    <div class="side-sec">
+      <label>报告导出路径</label><input id="exportPath" placeholder="C:\reports\report.html">
+      <div class="row"><button onclick="exportReport('html')">HTML</button><button onclick="exportReport('json')">JSON</button><button onclick="exportReport('markdown')">MD</button></div>
+    </div>
+    <div class="side-sec">
+      <label>Operation</label><select id="opSelect" style="width:100%;height:30px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;margin:4px 0" onchange="document.getElementById('opName').value=this.value"></select>
+      <input id="opName" placeholder="decode_text">
+      <textarea id="opArgs" style="width:100%;height:80px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:12px">{"input":"","encoding":"base64"}</textarea>
+      <button onclick="executeOperation()">执行 Operation</button>
+    </div>
   </aside>
-  <main class="panel">
-    <div class="tabs"><button class="active" onclick="showTab('overview')">概览</button><button onclick="showTab('modules')">模块</button><button onclick="showTab('streams')">Streams</button><button onclick="showTab('flags')">Flags</button><button onclick="showTab('artifacts')">Artifacts</button><button onclick="showTab('packets')">Packets</button><button onclick="showTab('raw')">原始 JSON</button></div>
-    <div id="output"><div class="badge">等待分析。当前版本实现核心工作流，不包含 license、遥测和强制更新。</div></div>
+  <main class="panel" id="mainPanel">
+    <div class="tabs" id="tabbar">
+      <button class="active" data-tab="overview" onclick="showTab('overview')">概览</button>
+      <button data-tab="modules" onclick="showTab('modules')">模块</button>
+      <button data-tab="streams" onclick="showTab('streams')">Streams</button>
+      <button data-tab="packets" onclick="showTab('packets')">Packets</button>
+      <button data-tab="flags" onclick="showTab('flags')">Flags</button>
+      <button data-tab="artifacts" onclick="showTab('artifacts')">Artifacts</button>
+      <button data-tab="raw" onclick="showTab('raw')">原始 JSON</button>
+    </div>
+    <div id="output"><div class="badge">等待分析。不含 license、遥测和强制更新。</div></div>
   </main>
 </div>
 <script>
 const invoke = window.__TAURI__?.core?.invoke;
-let state = { result:null, tab:'overview', packets:null };
+let state = { result:null, tab:'overview', packets:null, packetHex:null, modulesOpen:{} };
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function pretty(x){return esc(JSON.stringify(x,null,2))}
 function setOut(html){document.getElementById('output').innerHTML=html}
 function kv(obj){return '<div class="kv">'+Object.entries(obj||{}).map(([k,v])=>`<span>${esc(k)}</span><span>${esc(typeof v==='object'?JSON.stringify(v):v)}</span>`).join('')+'</div>'}
-function showTab(t){state.tab=t;render()}
+function showTab(t){state.tab=t;document.querySelectorAll('#tabbar button').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));render()}
 async function call(name,args){if(!invoke)throw new Error('Tauri bridge unavailable');return await invoke(name,args)}
-async function init(){try{const c=await call('get_analyzer_catalog');document.getElementById('catalogBadge').textContent=`${c.analyzers.length} PCAP modules in catalog`}catch(e){document.getElementById('catalogBadge').textContent='catalog error'}}
-async function analyzePcap(){try{setOut('<div class="warn">正在解析 PCAP 并运行分析器...</div>');const r=await call('analyze_pcap',{path:document.getElementById('pcapPath').value});state={result:r,tab:'overview',packets:null};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function analyzeLog(){try{setOut('<div class="warn">正在导入日志并运行日志模块...</div>');const r=await call('analyze_log',{path:document.getElementById('logPath').value});state={result:r,tab:'modules',packets:null};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function loadPackets(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');state.packets=await call('query_packets',{dbPath:state.result.db_path,sessionId:state.result.session_id,page:1,pageSize:200,protocol:document.getElementById('protocol').value||null,ip:document.getElementById('ipFilter').value||null});state.tab='packets';render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function invokeOp(name,args){if(state.result?.db_path&&!args.db_path){args.db_path=state.result.db_path;args.session_id=state.result.session_id}return await call('invoke_operation',{name,args})}
+async function init(){
+  try{
+    const c=await call('get_analyzer_catalog');
+    document.getElementById('catalogBadge').textContent=`${c.analyzers.filter(a=>a.implemented).length}/${c.analyzers.length} modules implemented`;
+    const ops=await call('invoke_operation',{name:'list_operations',args:{}}).catch(()=>null);
+    if(ops&&ops.operations){document.getElementById('opSelect').innerHTML='<option value="">常用 operations...</option>'+ops.operations.map(o=>`<option>${esc(o)}</option>`).join('')}
+  }catch(e){document.getElementById('catalogBadge').textContent='catalog error'}
+}
+async function analyzePcap(){try{setOut('<div class="warn">正在解析 PCAP 并运行全部分析器...</div>');const r=await call('analyze_pcap',{path:document.getElementById('pcapPath').value});state={result:r,tab:'overview',packets:null,packetHex:null,modulesOpen:{}};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function analyzeLog(){try{setOut('<div class="warn">正在导入日志并运行日志模块...</div>');const r=await call('analyze_log',{path:document.getElementById('logPath').value});state={result:r,tab:'modules',packets:null,packetHex:null,modulesOpen:{}};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function loadPackets(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');state.packets=await call('query_packets',{dbPath:state.result.db_path,sessionId:state.result.session_id,page:1,pageSize:200,protocol:document.getElementById('protocol').value||null,ip:document.getElementById('ipFilter').value||null});state.tab='packets';showTab('packets')}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function runDisplayFilter(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');const expr=document.getElementById('filterExpr').value;const r=await invokeOp('query_pcap_display_filter',{expression:expr,protocol:document.getElementById('protocol').value||undefined,ip:document.getElementById('ipFilter').value||undefined,page_size:300});state.packets=r.result||r;state.tab='packets';showTab('packets')}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function exportReport(format){try{if(!state.result)return setOut('<pre class="err">先完成一次分析</pre>');const r=await call('export_report',{dbPath:state.result.db_path,sessionId:state.result.session_id,outputPath:document.getElementById('exportPath').value,format});setOut(`<pre class="ok">${pretty(r)}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function executeOperation(){try{let args={};try{args=JSON.parse(document.getElementById('opArgs').value||'{}')}catch(e){return setOut(`<pre class="err">参数 JSON 无效: ${esc(e)}</pre>`)}if(state.result&&state.result.db_path&&!args.db_path){args.db_path=state.result.db_path;args.session_id=state.result.session_id}setOut('<div class="warn">正在执行 operation...</div>');const r=await call('invoke_operation',{name:document.getElementById('opName').value,args});setOut(`<pre class="ok">${pretty(r)}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-function render(){if(!state.result){setOut('<div class="badge">等待分析</div>');return} if(state.tab==='modules')return renderModules();if(state.tab==='streams')return renderStreams();if(state.tab==='flags')return renderFlags();if(state.tab==='artifacts')return renderArtifacts();if(state.tab==='packets')return renderPackets();if(state.tab==='raw')return setOut(`<pre>${pretty(state.result)}</pre>`);renderOverview()}
-function renderOverview(){const r=state.result;const ov=r.overview||{};setOut(`<h2>分析完成</h2>${kv({session_id:r.session_id,db_path:r.db_path,packets:ov.packet_count||r.packets,streams:ov.stream_count||r.streams||'-',entries:r.entries})}<h3>协议分布</h3><pre>${pretty(ov.protocols||{})}</pre>`)}
-function renderModules(){const ms=state.result.modules||[];setOut(ms.map(m=>`<div class="module"><h3>${esc(m.module_id)}</h3><h4>summary</h4><pre>${pretty(m.summary)}</pre><h4>data</h4><pre>${pretty(m.data)}</pre></div>`).join(''))}
-function renderStreams(){const ss=state.result.streams||[];setOut(`<table><thead><tr><th>id</th><th>protocol</th><th>src</th><th>dst</th><th>packets</th><th>bytes</th></tr></thead><tbody>${ss.map(s=>`<tr style="cursor:pointer" onclick="followStream(${s.stream_id})"><td>${s.stream_id}</td><td>${esc(s.transport||s.protocol)}</td><td>${esc(s.endpoint_a||s.src)}:${esc(s.port_a||s.sport)}</td><td>${esc(s.endpoint_b||s.dst)}:${esc(s.port_b||s.dport)}</td><td>${s.packet_count||'-'}</td><td>${(s.bytes_a_to_b||0)+(s.bytes_b_to_a||0)||s.byte_count||'-'}</td></tr>`).join('')}</tbody></table>`)}
-function renderPackets(){if(!state.packets)return setOut('<div class="badge">点击“查询数据包”</div>');const ps=state.packets.packets||[];setOut(`<div class="badge">total: ${state.packets.total}</div><table><thead><tr><th>#</th><th>proto</th><th>src</th><th>dst</th><th>len</th></tr></thead><tbody>${ps.map(p=>`<tr><td>${p.packet_no}</td><td>${esc(p.protocol)}</td><td>${esc(p.src)}:${esc(p.sport)}</td><td>${esc(p.dst)}:${esc(p.dport)}</td><td>${p.payload_len}</td></tr>`).join('')}</tbody></table>`)}
+async function executeOperation(){try{let args={};try{args=JSON.parse(document.getElementById('opArgs').value||'{}')}catch(e){return setOut(`<pre class="err">参数 JSON 无效: ${esc(e)}</pre>`)}setOut('<div class="warn">正在执行 operation...</div>');const r=await invokeOp(document.getElementById('opName').value,args);setOut(`<pre class="ok">${pretty(r)}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+function render(){if(!state.result){setOut('<div class="badge">等待分析</div>');return}
+  const fn={overview:renderOverview,modules:renderModules,streams:renderStreams,packets:renderPackets,flags:renderFlags,artifacts:renderArtifacts,raw:()=>setOut(`<pre>${pretty(state.result)}</pre>`)}[state.tab];
+  (fn||renderOverview)()}
+function renderOverview(){
+  const r=state.result;const ov=r.overview||{};
+  const protos=ov.protocols||{};
+  const total=Object.values(protos).reduce((a,b)=>a+b,0)||1;
+  const rows=Object.entries(protos).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="proto-row"><span>${esc(k)}</span><div class="bar"><div style="width:${Math.round(100*v/total)}%"></div></div><span>${v}</span></div>`).join('');
+  const fs=collectFlags();
+  setOut(`<h2>分析完成</h2>${kv({session_id:r.session_id,db_path:r.db_path,packets:r.packets,cached:r.cached,artifacts:(r.artifacts||[]).length,flags_detected:fs.length})}
+  ${fs.length?`<h3>Flags</h3>`+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''):''}
+  <h3>协议分布</h3>${rows||'<div class="badge">无</div>'}`)
+}
+function renderModules(){const ms=state.result.modules||[];setOut(`<div class="small">${ms.length} 个模块结果，点击展开</div>`+ms.map(m=>{
+  const hasErr=m.summary&&m.summary.error;
+  return `<details class="module"><summary>${esc(m.module_id)}${hasErr?' <span class="err">[error]</span>':''} <span class="small">${esc(summarizeOne(m.summary))}</span></summary><h4>summary</h4><pre>${pretty(m.summary)}</pre><h4>data</h4><pre>${pretty(m.data)}</pre></details>`}).join(''))}
+function summarizeOne(s){if(!s||typeof s!=='object')return'';const e=Object.entries(s).slice(0,3).map(([k,v])=>`${k}:${typeof v==='object'?JSON.stringify(v).slice(0,30):v}`).join(' ');return e.slice(0,90)}
+function renderStreams(){const ss=state.result.streams||[];setOut(`<table><thead><tr><th>id</th><th>proto</th><th>endpoint A</th><th>endpoint B</th><th>packets</th></tr></thead><tbody>${ss.map(s=>`<tr class="clickable" onclick="followStream(${s.stream_id})"><td>${s.stream_id}</td><td>${esc(s.transport||s.protocol)}</td><td>${esc(s.endpoint_a||s.src)}:${esc(s.port_a??s.sport??'')}</td><td>${esc(s.endpoint_b||s.dst)}:${esc(s.port_b??s.dport??'')}</td><td>${s.packet_count??'-'}</td></tr>`).join('')}</tbody></table><div class="small">点击行查看 stream 内容</div>`)}
+function renderPackets(){if(!state.packets)return setOut('<div class="badge">点击左侧"查询数据包"或应用过滤器</div>');const ps=state.packets.packets||[];let hex='';if(state.packetHex){hex=`<h3>Packet #${state.packetHex.packet_no} hex dump</h3><pre class="hexdump">${hexdumpHtml(state.packetHex)}</pre>`}
+  setOut(`<div class="badge">total: ${state.packets.total??ps.length}</div><table><thead><tr><th>#</th><th>proto</th><th>src</th><th>dst</th><th>len</th></tr></thead><tbody>${ps.map(p=>`<tr class="clickable" onclick="loadHex(${p.packet_no})"><td>${p.packet_no}</td><td>${esc(p.protocol)}</td><td>${esc(p.src)}:${esc(p.sport??'')}</td><td>${esc(p.dst)}:${esc(p.dport??'')}</td><td>${p.payload_len??p.len??''}</td></tr>`).join('')}</tbody></table>${hex}<div class="small">点击行查看 hex dump</div>`)}
+function hexdumpHtml(h){
+  if(typeof h.hex_dump==='string'){return esc(h.hex_dump)}
+  const bytes=h.bytes||h.payload||[];
+  if(typeof bytes==='string'){return esc(bytes)}
+  if(!Array.isArray(bytes)){return esc(JSON.stringify(h).slice(0,2000))}
+  let out='';
+  for(let i=0;i<bytes.length;i+=16){
+    const chunk=bytes.slice(i,i+16);
+    const hexs=chunk.map(b=>b.toString(16).padStart(2,'0')).join(' ');
+    const asc=chunk.map(b=>b>=32&&b<127?String.fromCharCode(b):'.').join('');
+    out+=i.toString(16).padStart(4,'0')+'  '+hexs.padEnd(48,' ')+'  <span class="hex-ascii">'+esc(asc)+'</span>\n';
+  }
+  return out;
+}
+async function loadHex(no){try{const r=await call('get_packet_hex_dump',{dbPath:state.result.db_path,sessionId:state.result.session_id,packetNo:no});state.packetHex=r;render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
-function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="module ok" style="font-family:monospace;font-size:15px">${esc(f)}</div>`).join(''))}
-function renderArtifacts(){const arts=state.result.artifacts||state.result.artifact_list||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operation: carve_files / extract_http_objects / export_stream_bytes</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th></tr></thead><tbody>${arts.map(a=>`<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td>${esc((a.sha256||'').slice(0,16))}</td></tr>`).join('')}</tbody></table>`)}
-function followStream(sid){call('invoke_operation',{name:'export_stream_bytes',args:{db_path:state.result.db_path,session_id:state.result.session_id,stream_id:sid}}).then(r=>{const txt=atob(r.bytes_b64||'');setOut(`<h2>Stream ${sid}</h2><pre>${esc(txt.slice(0,20000))}</pre>`)}).catch(e=>setOut(`<pre class="err">${esc(e)}</pre>`))}
+function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''))}
+function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>`<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">查看</button></td></tr>`).join('')}</tbody></table><div id="artView"></div>`)}
+async function downloadArtifact(sha,name){try{const r=await invokeOp('artifact_bytes',{sha256:sha});const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
+  let preview;if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
+  else preview=`<div class="badge">${r.size} bytes，仅显示头部 hex</div><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,512)]})}</pre>`;
+  document.getElementById('artView').innerHTML=preview;
+  }catch(e){document.getElementById('artView').innerHTML=`<pre class="err">${esc(e)}</pre>`}}
+async function followStream(sid){try{const r=await invokeOp('follow_stream',{stream_id:sid});const txt=r.text||r.ascii||(r.bytes_b64?atob(r.bytes_b64):JSON.stringify(r));setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(txt).slice(0,30000))}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 init();
 </script>
 </body>
