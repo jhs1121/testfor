@@ -159,6 +159,15 @@ impl PcapAnalyzer for UsbAnalyzer{
         for r in rows{
             let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            // USBPcap/usbmon: skip control/descriptor traffic; keep interrupt IN data-stage packets
+            let transfer=sum["usbpcap_transfer"].as_i64().unwrap_or(-1);
+            let endpoint=sum["usbpcap_endpoint"].as_i64().unwrap_or(-1);
+            if transfer>=0{
+                let is_interrupt=transfer==1;
+                let in_dir=endpoint<0||endpoint>=0x80;
+                if !is_interrupt||!in_dir{continue}
+                if p.len()==8&&p[0]==0x80&&(p[1]==6||p[1]==9){continue} // residual setup frames
+            }
             if self.keyboard{
                 if p.len()>=8&&p.len()<=64{
                     let modifier=p[0];let mut keys_now=std::collections::BTreeSet::new();
@@ -189,7 +198,39 @@ impl PcapAnalyzer for UsbAnalyzer{
             let _=sum;
         }
         if self.keyboard{
-            Ok(result(self.id,json!({"key_events":events.len(),"decoded_len":text.len()}),json!({"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":text,"note":"boot protocol 键盘报告，边沿触发重建"})))
+            // post-process: backspace semantics, then detect hex-typed blobs and embedded files/flags
+            let mut cleaned=String::new();
+            for ch in text.chars(){
+                if ch==char::from(8){cleaned.pop();}else if ch!=char::from(9){cleaned.push(ch)}
+            }
+            let hexchars=cleaned.chars().filter(|c|c.is_ascii_hexdigit()).count();
+            let mut extra=json!({});
+            if cleaned.len()>=40&&hexchars*100>=cleaned.len()*85{
+                let hexstr:String=cleaned.chars().filter(|c|c.is_ascii_hexdigit()).collect();
+                let n=if hexstr.len()%2==1{hexstr.len()-1}else{hexstr.len()};
+                let blob=(0..n/2).filter_map(|i|u8::from_str_radix(&hexstr[i*2..i*2+2],16).ok()).collect::<Vec<u8>>();
+                extra["hex_blob_len"]=json!(blob.len());
+                let mut carved=Vec::new();
+                let sigs: Vec<(&[u8], &str)> = vec![
+                    (&[0x52,0x61,0x72,0x21], "rar"),
+                    (&[0x50,0x4b,0x03,0x04], "zip"),
+                    (&[0x37,0x7a,0xbc,0xaf], "7z"),
+                    (&[0x50,0x4b,0x05,0x06], "zip_eocd"),
+                ];
+                for (sig,name) in sigs{
+                    if blob.len()>=sig.len()&& blob.starts_with(sig){carved.push(name)}
+                }
+                if !carved.is_empty(){extra["hex_blob_file_type"]=json!(carved)}
+                extra["hex_blob"]=json!(hex::encode(&blob));
+                extra["hex_hint"]=json!("键盘输入内容为 hex 编码文件,可用 hex_blob 字段导出后用 compute_archive_analysis/extract_archive_entry 处理");
+            }
+            // direct flag scan in decoded text
+            let re=regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[^{}]{4,256}\}").unwrap();
+            let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
+            if !flags.is_empty(){extra["flags"]=json!(flags)}
+            let mut detail=json!({"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"note":"boot protocol 键盘报告，边沿触发重建"});
+            if let serde_json::Value::Object(m)=&extra{if !m.is_empty(){detail["analysis"]=extra}}
+            Ok(result(self.id,json!({"key_events":detail["events"].as_array().map(|x|x.len()).unwrap_or(0),"decoded_len":detail["decoded_keys"].as_str().map(|x|x.len()).unwrap_or(0),"flags":detail["analysis"]["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),detail))
         }else{
             Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"note":"boot protocol 鼠标报告 dx/dy/buttons"})))
         }
