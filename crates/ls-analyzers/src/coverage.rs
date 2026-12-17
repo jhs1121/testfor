@@ -423,9 +423,56 @@ impl PcapAnalyzer for KerberosAnalyzer{
 }
 
 
+pub struct WiFiAnalyzer;
+impl PcapAnalyzer for WiFiAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴和 WPA 四次握手消息识别",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,protocol,src,dst,summary_json FROM packets WHERE session_id=?1 AND protocol IN ('wlan_mgmt','wlan_data','eapol','wlan') ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut ssids=std::collections::BTreeMap::<String,serde_json::Value>::new();let mut deauth=0u64;let mut disassoc=0u64;let mut mgmt_counts=std::collections::BTreeMap::<String,u64>::new();
+        let mut handshakes=std::collections::BTreeMap::<String,serde_json::Value>::new();let mut total=0u64;
+        for r in rows{
+            let (pn,proto,src,dst,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            total+=1;let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            if proto=="wlan_mgmt"{
+                let mt=sum["mgmt_type"].as_str().unwrap_or("other");*mgmt_counts.entry(mt.into()).or_insert(0)+=1;
+                if mt=="deauth"{deauth+=1}
+                if mt=="disassoc"{disassoc+=1}
+                if let Some(ssid)=sum["ssid"].as_str(){
+                    if !ssid.is_empty(){
+                        let e=ssids.entry(ssid.to_string()).or_insert_with(||json!({"ssid":ssid,"bssids":[],"channels":[],"frames":0}));
+                        e["frames"]=json!(e["frames"].as_u64().unwrap_or(0)+1);
+                        if let Some(b)=sum["bssid"].as_str(){let arr=e["bssids"].as_array().cloned().unwrap_or_default();if !arr.iter().any(|x|x.as_str()==Some(b)){let mut v=arr;v.push(json!(b));e["bssids"]=json!(v)}}
+                        if let Some(c)=sum["channel"].as_u64(){let arr=e["channels"].as_array().cloned().unwrap_or_default();if !arr.iter().any(|x|x.as_u64()==Some(c)){let mut v=arr;v.push(json!(c));e["channels"]=json!(v)}}
+                    }
+                }
+            }
+            if proto=="eapol"{
+                if let Some(hs)=sum.get("wpa_handshake"){
+                    let a=src.clone().unwrap_or_default();let b=dst.clone().unwrap_or_default();
+                    let key=if a<b{format!("{a}<->{b}")}else{format!("{b}<->{a}")};
+                    let e=handshakes.entry(key).or_insert_with(||json!({"messages":[],"frames":[]}));
+                    let m=hs["message_guess"].as_u64().unwrap_or(0);
+                    let mut msgs=e["messages"].as_array().cloned().unwrap_or_default();
+                    if !msgs.iter().any(|x|x.as_u64()==Some(m)){msgs.push(json!(m));e["messages"]=json!(msgs)}
+                    let mut fr=e["frames"].as_array().cloned().unwrap_or_default();fr.push(json!(pn));e["frames"]=json!(fr);
+                }
+            }
+        }
+        let mut hs_out=Vec::new();
+        for (pair,e) in handshakes{
+            let msgs=e["messages"].as_array().cloned().unwrap_or_default().iter().filter_map(|x|x.as_u64()).collect::<Vec<_>>();
+            let crackable=msgs.contains(&1)&&msgs.contains(&2);
+            hs_out.push(json!({"pair":pair,"messages":msgs,"crackable_m1_m2":crackable,"frame_count":e["frames"].as_array().map(|x|x.len()).unwrap_or(0)}));
+        }
+        Ok(result("wifi",json!({"wlan_packets":total,"ssids":ssids.len(),"handshake_pairs":hs_out.len(),"deauth":deauth}),json!({"ssids":ssids.values().collect::<Vec<_>>() ,"mgmt_counts":mgmt_counts,"deauth":deauth,"disassoc":disassoc,"wpa_handshakes":hs_out,"note":"有 M1+M2 的握手可用 hashcat 22000/2500 格式离线爆破，转换需外部工具"})))
+    }
+}
+
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
@@ -434,7 +481,7 @@ pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         ("quic","QUIC",AnalyzerGroup::Webapp,&[443,8443],&[]),("grpc","gRPC",AnalyzerGroup::Webapp,&[50051],&["grpc"]),("rtsp","RTSP",AnalyzerGroup::Webapp,&[554,8554],&["RTSP/"]),("rtmp","RTMP",AnalyzerGroup::Webapp,&[1935],&[]),("sip","SIP",AnalyzerGroup::Webapp,&[5060,5061],&["INVITE sip:","REGISTER sip:"]),("coap","CoAP",AnalyzerGroup::Webapp,&[5683,5684],&[]),("irc","IRC",AnalyzerGroup::Webapp,&[6667,6697],&["NICK ","JOIN #","PRIVMSG"]),("wechat","微信流量线索",AnalyzerGroup::Webapp,&[80,443],&["weixin","wechat","micromessenger"]),("qq","QQ 流量线索",AnalyzerGroup::Webapp,&[80,443,8080],&["tencent","qq.com"]),("cms","CMS 识别",AnalyzerGroup::Webapp,&[80,8080],&["wp-content","wp-login","dedecms","phpcms","thinkphp"]),
         ("rdp","RDP",AnalyzerGroup::Remote,&[3389],&[]),("vnc","VNC",AnalyzerGroup::Remote,&[5900,5901],&["RFB "]),("rmcp","RMCP/IPMI",AnalyzerGroup::Remote,&[623],&[]),
         ("radius","RADIUS",AnalyzerGroup::Network,&[1812,1813],&[]),("ike","IKE/IPsec",AnalyzerGroup::Network,&[500,4500],&[]),("ssdp","SSDP",AnalyzerGroup::Network,&[1900],&["M-SEARCH","NOTIFY * HTTP"]),("stun","STUN",AnalyzerGroup::Network,&[3478,5349],&[]),("wireguard","WireGuard",AnalyzerGroup::Network,&[51820],&[]),("zabbix","Zabbix",AnalyzerGroup::Network,&[10050,10051],&["ZBXD"]),("loopback","Loopback",AnalyzerGroup::Network,&[],&["localhost","127.0.0.1"]),
-        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("modbus","Modbus",AnalyzerGroup::IcsIot,&[502],&[]),("iec104","IEC 104",AnalyzerGroup::IcsIot,&[2404],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("s7","Siemens S7",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("wifi","WiFi",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth","Bluetooth",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth_le","Bluetooth LE",AnalyzerGroup::IcsIot,&[],&[]),("can_pcap","CAN",AnalyzerGroup::IcsIot,&[],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("zigbee","Zigbee",AnalyzerGroup::IcsIot,&[17754],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
+        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("modbus","Modbus",AnalyzerGroup::IcsIot,&[502],&[]),("iec104","IEC 104",AnalyzerGroup::IcsIot,&[2404],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("s7","Siemens S7",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("bluetooth","Bluetooth",AnalyzerGroup::IcsIot,&[],&[]),("bluetooth_le","Bluetooth LE",AnalyzerGroup::IcsIot,&[],&[]),("can_pcap","CAN",AnalyzerGroup::IcsIot,&[],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("zigbee","Zigbee",AnalyzerGroup::IcsIot,&[17754],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
         ("ldap","LDAP",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("ldap_seal","LDAP Seal",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("smb3","SMB3",AnalyzerGroup::Threat,&[445],&[]),("winrm","WinRM",AnalyzerGroup::Threat,&[5985,5986],&["wsman","wsman.xsd"]),("k8s","Kubernetes",AnalyzerGroup::Threat,&[6443,10250,2379,2380],&["kubernetes","/api/v1/"]),("ad_domain","AD 域名线索",AnalyzerGroup::Threat,&[88,389,445],&["_ldap._tcp","_kerberos._tcp"]),
     ];
     for (id,name,group,ports,keys) in specs{out.push(Box::new(PortTextAnalyzer{id,name,group:*group,ports,keywords:keys}))}

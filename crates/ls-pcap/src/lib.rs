@@ -167,6 +167,17 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
         }
         return Ok(PacketRecord{protocol:"usb".into(),payload:Vec::new(),summary:json!({"error":"short usbmon frame"}),..Default::default()})
     }
+    if linktype==105||linktype==127{
+        let mut body=frame;
+        let mut rt=serde_json::json!(null);
+        if linktype==127{
+            if frame.len()<8{return Ok(PacketRecord{protocol:"wlan".into(),payload:frame.to_vec(),summary:json!({"error":"short radiotap"}),..Default::default()})}
+            let rtlen=u16::from_le_bytes([frame[2],frame[3]]) as usize;
+            rt=json!({"radiotap_len":rtlen,"radiotap_version":frame[0]});
+            body=&frame[rtlen.min(frame.len())..];
+        }
+        return parse_80211(body,rt);
+    }
     let mut cur = frame;
     if linktype == 1 {
         if cur.len() < 14 { return Err(CoreError::Parse("short ethernet frame".into())); }
@@ -265,3 +276,54 @@ fn parse_transport(data: &[u8], proto: u8, src: String, dst: String) -> Result<P
     }
     Ok(p)
 }
+
+pub fn parse_80211(f:&[u8],rt:serde_json::Value)->Result<PacketRecord>{
+    if f.len()<24{return Ok(PacketRecord{protocol:"wlan".into(),payload:f.to_vec(),summary:json!({"error":"short 802.11 frame","radiotap":rt}),..Default::default()})}
+    let fc=u16::from_le_bytes([f[0],f[1]]);let ftype=(fc>>2)&3;let subtype=(fc>>4)&15;
+    let tods=fc&0x0100!=0;let fromds=fc&0x0200!=0;
+    let addr1=mac_addr(&f[4..10]);let addr2=mac_addr(&f[10..16]);let addr3=mac_addr(&f[16..22]);
+    let mut summary=json!({"frame_type":ftype,"subtype":subtype,"addr1":addr1,"addr2":addr2,"addr3":addr3,"to_ds":tods,"from_ds":fromds,"radiotap":rt});
+    let mut protocol="wlan".to_string();
+    if ftype==0{
+        protocol="wlan_mgmt".into();
+        summary["mgmt_type"]=json!(match subtype{0=>"assoc_req",1=>"assoc_resp",2=>"reassoc_req",4=>"probe_req",5=>"probe_resp",8=>"beacon",10=>"disassoc",11=>"auth",12=>"deauth",_=>"other"});
+        if matches!(subtype,4|5|8){
+            let mut pos=if subtype==4{24}else{36};let mut ssid=None;let mut channels=None;
+            while pos+2<=f.len(){
+                let tag=f[pos];let len=f[pos+1] as usize;pos+=2;
+                if pos+len>f.len(){break}
+                if tag==0{ssid=Some(String::from_utf8_lossy(&f[pos..pos+len]).to_string())}
+                if tag==3&&len>0{channels=Some(f[pos])}
+                pos+=len;
+            }
+            if let Some(s2)=ssid{summary["ssid"]=json!(s2)}
+            if let Some(c)=channels{summary["channel"]=json!(c)}
+            summary["bssid"]=json!(addr3);
+        }
+    }else if ftype==2{
+        protocol="wlan_data".into();
+        let hdrlen=if tods&&fromds{30}else{24};let qos=if subtype&0x8!=0{2}else{0};
+        let off=hdrlen+qos;
+        if f.len()>=off+8&&f[off]==0xaa&&f[off+1]==0xaa&&f[off+2]==0x03{
+            let etype=u16::from_be_bytes([f[off+6],f[off+7]]);
+            summary["llc_ethertype"]=json!(format!("0x{etype:04x}"));
+            if etype==0x888e&&f.len()>=off+12{
+                protocol="eapol".into();
+                let eapol_type=f[off+9];
+                summary["eapol_type"]=json!(eapol_type);
+                if eapol_type==3&&f.len()>=off+8+97{
+                    let base=off+8;
+                    let keyinfo=u16::from_be_bytes([f[base+5],f[base+6]]);
+                    let nonce=&f[base+17..base+49];let mic=&f[base+81..base+97];
+                    let key_ack=keyinfo&0x0080!=0;let key_mic=keyinfo&0x0100!=0;let install=keyinfo&0x0040!=0;
+                    let nonce_zero=nonce.iter().all(|b|*b==0);
+                    let guess=if key_ack&&!key_mic{1u8}else if !key_ack&&key_mic&&!nonce_zero{2u8}else if key_ack&&key_mic{3u8}else if !key_ack&&key_mic&&nonce_zero{4u8}else{0u8};
+                    summary["wpa_handshake"]=json!({"key_info":format!("0x{keyinfo:04x}"),"ack":key_ack,"mic":key_mic,"install":install,"message_guess":guess,"nonce_zero":nonce_zero,"mic_hex":hex_encode_bytes(mic),"nonce_hex":hex_encode_bytes(nonce)});
+                }
+            }
+        }
+    }
+    Ok(PacketRecord{protocol,payload:f.to_vec(),src:Some(addr2),dst:Some(addr1),summary,..Default::default()})
+}
+
+pub fn hex_encode_bytes(b:&[u8])->String{b.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join("")}

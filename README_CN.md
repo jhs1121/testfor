@@ -11,6 +11,10 @@
 - 已实现深化协议：HTTP（含 chunked/gzip/multipart 上传提取）、FTP/EPSV、DNS、ICMP、SMTP、SMB2/NTLM、MQTT、WebSocket、MySQL、PostgreSQL、Redis、MongoDB、ARP、Kerberos（realm/principal/etype）、USB HID。
 - PCAPNG 增强：解析 packet comment 与 Decryption Secrets Block（TLS keylog），支持 classic PCAP 正确 linktype。
 - 隧道检测：IPIP/GRE 统计 + DNS 隧道子域名 hex 重组并落盘 artifact。
+- WiFi：802.11/radiotap 解析，beacon/probe SSID、BSSID、信道、deauth 统计，WPA 四次握手 M1-M4 识别并标记可爆破对。
+- YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
+- 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
+- USB HID：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），鼠标 dx/dy/按键解析；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
@@ -104,6 +108,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 - `decrypt_nintendo_ldn`
 - `python_ide_run` / `mysql_playground_run` / `evaluate_condition`
 - `run_tshark` / `run_hashcat` / `run_john`
+- `yara_scan`（rules/input/path/db_path+session_id，scan_payloads 可选）
 
 ## 已验证样例
 
@@ -137,9 +142,9 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 4. RDP 解密覆盖 TLS/CredSSP 子集；早期专有 RDP Security 加密未完成。
 5. Kerberos 解密依赖 tshark/Wireshark 的 Kerberos 支持；keytab 文件可本地生成。
 6. Suricata 模块只有在本机安装/配置 Suricata 后可用，默认关闭。
-7. YARA/Sigma 尚未接入完整规则引擎；目前提供简化 CRS/条件表达式/威胁情报匹配。
+7. YARA 已接入完整 yara-x 引擎；Sigma 尚未接入，目前提供简化 CRS/条件表达式/威胁情报匹配。
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
-9. 压缩包支持 ZIP/TAR/TAR.GZ/GZIP（含 ZIP 密码）；RAR/7z 完整解压尚未实现。
+9. RAR 完整解压尚未实现（7z 已支持）。
 10. Kerberos 为启发式 realm/principal/etype 提取，未做完整 ASN.1 票据解析；工业/无线/游戏协议多数仍是识别级。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 

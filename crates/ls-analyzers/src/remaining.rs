@@ -149,19 +149,70 @@ impl PcapAnalyzer for CrsAnalyzer{
 
 pub struct UsbAnalyzer{pub id:&'static str,pub name:&'static str,pub keyboard:bool}
 impl PcapAnalyzer for UsbAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:"USB HID 报文统计与按键/移动线索（依赖捕获链路类型，当前为启发式）",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:"USB HID 键盘按键重建（边沿检测/修饰键）和鼠标移动解析",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
-        let payloads=db.payloads(session_id)?;let mut events=Vec::new();let mut keys=String::new();
-        for (i,p) in payloads.iter().enumerate(){
-            if p.len()>=8&&(p[0]==0||p[0]==1)&&p[2]!=0{
-                let code=p[2];events.push(json!({"payload_index":i,"usage":format!("0x{code:02x}")}));
-                if self.keyboard{if let Some(ch)=hid_key_char(code,p[0]){keys.push(ch)}}
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut events=Vec::new();let mut text=String::new();let mut prev_keys=std::collections::BTreeSet::<u8>::new();let mut cur_modifier=0u8;
+        let mut mouse_moves=Vec::new();let mut clicks=0u64;
+        for r in rows{
+            let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            if self.keyboard{
+                if p.len()>=8&&p.len()<=64{
+                    let modifier=p[0];let mut keys_now=std::collections::BTreeSet::new();
+                    for k in &p[2..8]{if *k!=0&&*k!=1{keys_now.insert(*k);}}
+                    let has_keydata=keys_now.iter().any(|k|(4u8..=101).contains(k));
+                    if has_keydata||!prev_keys.is_empty(){
+                        for k in keys_now.iter(){
+                            if !prev_keys.contains(k){
+                                if let Some(ch)=hid_key_char_full(*k,modifier){text.push(ch)}
+                                events.push(json!({"packet_no":pn,"usage":format!("0x{k:02x}"),"modifier":format!("0x{modifier:02x}"),"char":hid_key_char_full(*k,modifier).map(|c|c.to_string())}));
+                            }
+                        }
+                        prev_keys=keys_now;cur_modifier=modifier;
+                        if !has_keydata{prev_keys.clear()}
+                    }
+                    let _=cur_modifier;
+                }
+            }else{
+                if p.len()>=3&&p.len()<=8{
+                    let buttons=p[0];let x=p[1] as i8;let y=p[2] as i8;
+                    if x!=0||y!=0||buttons!=0{
+                        mouse_moves.push(json!({"packet_no":pn,"buttons":buttons,"dx":x,"dy":y}));
+                        if buttons!=0{clicks+=1}
+                    }
+                    if mouse_moves.len()>2000{break}
+                }
             }
+            let _=sum;
         }
-        Ok(result(self.id,json!({"events":events.len()}),json!({"events":events.into_iter().take(200).collect::<Vec<_>>() ,"decoded_keys":keys,"note":"USBPCAP/usbmon 链路层解析仍是雏形"})))
+        if self.keyboard{
+            Ok(result(self.id,json!({"key_events":events.len(),"decoded_len":text.len()}),json!({"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":text,"note":"boot protocol 键盘报告，边沿触发重建"})))
+        }else{
+            Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"note":"boot protocol 鼠标报告 dx/dy/buttons"})))
+        }
     }
 }
-fn hid_key_char(code:u8,modifier:u8)->Option<char>{let lower=(4u8..=29).contains(&code);if lower{let base=(code-4)+b'a';let c=base as char;return Some(if modifier&0x22!=0{c.to_ascii_uppercase()}else{c})}if (30u8..=38).contains(&code){return Some((b'1'+code-30) as char)}if code==39{return Some('0')}if code==40{return Some('\n')}if code==44{return Some(' ')}None}
+fn hid_key_char_full(code:u8,modifier:u8)->Option<char>{
+    let shift=modifier&0x22!=0;
+    if (4u8..=29).contains(&code){let base=(code-4)+b'a';let c=base as char;return Some(if shift{c.to_ascii_uppercase()}else{c})}
+    if (30u8..=38).contains(&code){
+        let digit=code-30;
+        if shift{return Some(['!','@','#','$','%','^','&','*','('][digit as usize])}
+        return Some((b'1'+digit) as char)
+    }
+    if code==39{return Some(if shift{')'}else{'0'})}
+    let c=match code{
+        40=>char::from(10),41=>char::from(27),42=>char::from(8),43=>char::from(9),44=>char::from(32),
+        45=>char::from(if shift{95}else{45}),46=>char::from(if shift{43}else{61}),47=>char::from(if shift{123}else{91}),48=>char::from(if shift{125}else{93}),
+        49=>char::from(if shift{124}else{92}),51=>char::from(if shift{58}else{59}),52=>char::from(if shift{34}else{39}),53=>char::from(if shift{126}else{96}),
+        54=>char::from(if shift{60}else{44}),55=>char::from(if shift{62}else{46}),56=>char::from(if shift{63}else{47}),
+        _=>return None,
+    };
+    Some(c)
+}
+
 
 pub struct ThreatIntelAnalyzer;
 impl PcapAnalyzer for ThreatIntelAnalyzer{

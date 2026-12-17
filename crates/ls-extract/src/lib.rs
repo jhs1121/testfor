@@ -15,7 +15,8 @@ pub fn analyze_archive(bytes:&[u8])->Result<serde_json::Value>{
         return Ok(json!({"format":"gzip","entries":[{"index":0,"name":"<gzip>","size":raw.len(),"compressed_size":bytes.len(),"encrypted":false,"compression":"gzip"}],"entry_count":1,"encrypted_entries":0,"decompressed_size":raw.len()}))
     }
     if bytes.len()>262&&&bytes[257..262]==b"ustar"{return analyze_tar(bytes)}
-    Err(CoreError::InvalidInput("unsupported archive format; currently ZIP/TAR/TAR.GZ/GZIP".into()))
+    if bytes.len()>6&&bytes[..6]==[0x37,0x7a,0xbc,0xaf,0x27,0x1c]{return analyze_7z(bytes)}
+    Err(CoreError::InvalidInput("unsupported archive format; currently ZIP/TAR/TAR.GZ/GZIP/7z".into()))
 }
 
 pub fn extract_zip_entry(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8>>{
@@ -50,6 +51,7 @@ fn extract_tar_entry(bytes:&[u8],entry:&str)->Result<Vec<u8>>{
 
 pub fn extract_archive_entry_auto(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8>>{
     if bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"PK\x05\x06"){return extract_zip_entry(bytes,entry,password)}
+    if bytes.len()>6&&bytes[..6]==[0x37,0x7a,0xbc,0xaf,0x27,0x1c]{return extract_7z_entry(bytes,entry,password)}
     let raw=if bytes.starts_with(b"\x1f\x8b"){gzip_decompress(bytes)?}else{bytes.to_vec()};
     if raw.len()>262&&&raw[257..262]==b"ustar"{return extract_tar_entry(&raw,entry)}
     if bytes.starts_with(b"\x1f\x8b")&&(entry.is_empty()||entry=="<gzip>"){return Ok(raw)}
@@ -76,4 +78,18 @@ pub fn find_file_signatures(bytes:&[u8])->serde_json::Value{
     let sigs:&[(&[u8],&str)]=&[(b"PK\x03\x04","zip"),(b"MZ","pe"),(b"%PDF-","pdf"),(b"\x89PNG\r\n\x1a\n","png"),(b"\xff\xd8\xff","jpeg"),(b"\x1f\x8b\x08","gzip"),(b"7z\xbc\xaf\x27\x1c","7z"),(b"Rar!\x1a\x07","rar"),(b"-----BEGIN","pem")];
     let mut hits=Vec::new();for (sig,kind) in sigs{let mut start=0;while let Some(pos)=bytes[start..].windows(sig.len()).position(|w|w==*sig).map(|x|x+start){hits.push(json!({"offset":pos,"type":kind}));start=pos+1;if hits.len()>=500{break}}}
     json!({"hits":hits,"count":hits.len()})
+}
+
+fn analyze_7z(bytes:&[u8])->Result<serde_json::Value>{
+    let mut cursor=std::io::Cursor::new(bytes);
+    let archive=sevenz_rust2::Archive::read(&mut cursor,&sevenz_rust2::Password::empty()).map_err(|e|CoreError::Parse(format!("7z parse: {e}")))?;
+    let entries=archive.files.iter().enumerate().filter(|(_,f)|!f.is_directory).map(|(i,f)|json!({"index":i,"name":f.name,"size":f.size,"compressed_size":f.compressed_size,"encrypted":false,"compression":"lzma/7z","crc32":f.crc})).collect::<Vec<_>>();
+    Ok(json!({"format":"7z","entries":entries.clone(),"entry_count":entries.len(),"encrypted_entries":0}))
+}
+
+fn extract_7z_entry(bytes:&[u8],entry:&str,password:Option<&str>)->Result<Vec<u8>>{
+    let cursor=std::io::Cursor::new(bytes);
+    let pass=password.map(|p|sevenz_rust2::Password::from(p)).unwrap_or_else(sevenz_rust2::Password::empty);
+    let mut reader=sevenz_rust2::ArchiveReader::new(cursor,pass).map_err(|e|CoreError::Parse(format!("7z open: {e}")))?;
+    reader.read_file(entry).map_err(|e|CoreError::InvalidInput(format!("7z extract {entry}: {e}")))
 }
