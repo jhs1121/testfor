@@ -70,3 +70,9 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 **多层编码通用心法**：流量里的外泄数据常见编码链 base64→xor单字节、hex→base64、base64→zlib。`deep_decode` 自动尝试这些链并给出转换链标注（如 `["base64","xor_55"]`），artifact 落盘解码结果；解不出来的多层自定义编码属于题目人工环节——拿 artifact 去 CyberChef 接力。
 
 **Linux `tcpdump -i any` 抓包**（linktype 113/276）已支持——遇到解析为零的先怀疑格式。
+
+## WiFi / WPA 题
+- `crack_wpa` 爆破握手密码（内置弱口令字典，可传 passwords 数组或 wordlist 文件）
+- `decrypt_wpa`：**不传密码也会自动试内置弱口令**——命中后自动派生 PTK 解密 CCMP/TKIP 数据帧，输出明文预览+flag扫描
+- 加 `"out":"路径.pcap"` 参数：解密流量导出为标准 Ethernet pcap，可丢回 ls-cli 二次分析（TCP/UDP 重组、artifact 提取全可用）
+- 注意：老抓包工具可能带帧尾 FCS（已自动检测剥离）；组播/广播帧用 GTK 加密解不了（属正常）
