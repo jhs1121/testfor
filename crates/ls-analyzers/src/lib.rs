@@ -84,6 +84,18 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
             let stream_uris=http_stream_uris(&out);
             if let Some(flags_pos)=out.iter().position(|r|r.module_id=="flags"){
                 let module_flag_blobs=out.iter().filter(|m|m.module_id!="flags").map(|m|(m.module_id.clone(),format!("{}{}",m.summary,m.data))).collect::<Vec<_>>();
+                let mut structured_module_flags=Vec::<String>::new();
+                for module in out.iter().filter(|m|m.module_id=="rtp"){
+                    if let Some(fsks)=module.data["fsk_decodes"].as_array(){
+                        for fsk in fsks{
+                            if let Some(decs)=fsk["decryptions"].as_array(){
+                                for dec in decs{
+                                    if let Some(value)=dec["flag"].as_str(){structured_module_flags.push(value.to_string())}
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut updated=false;
                 {
                     let flags=&mut out[flags_pos];
@@ -96,6 +108,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                         // direct scan of artifact bytes too (carved files often contain plaintext flags)
                         for m in re_flag.find_iter(&data){
                             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                            if !crate::decode::plausible_flag_candidate(&value){continue}
                             if seen.insert(value.clone()){arr.push(json!({"value":value,"encoding":"artifact_plain","artifact":name}));updated=true}
                         }
                         if data.len()<=50*1024*1024{
@@ -243,9 +256,16 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                     }
                     // analyzer-produced structured recoveries (covert-channel text, RTP metadata,
                     // archive passwords) are outcomes too; scan their serialized JSON for flags.
+                    for value in &structured_module_flags{
+                        if seen.insert(value.clone()){
+                            arr.push(json!({"value":value,"encoding":"module:rtp.fsk_xor"}));
+                            updated=true;
+                        }
+                    }
                     for (module_id,blob) in &module_flag_blobs{
                         for m in re_flag.find_iter(blob.as_bytes()){
                             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                            if !crate::decode::plausible_flag_candidate(&value){continue}
                             if seen.insert(value.clone()){
                                 arr.push(json!({"value":value,"encoding":format!("module:{module_id}")}));
                                 updated=true;
@@ -670,18 +690,22 @@ fn telephone_digit(event:u8)->Option<char>{
 }
 
 fn telephone_event_sequences(events:&[(i64,u32,u8,bool)])->Vec<serde_json::Value>{
-    let mut by_ssrc=std::collections::BTreeMap::<u32,Vec<(u8,bool)>>::new();
-    for &(_,ssrc,event,end) in events{if event<=15{by_ssrc.entry(ssrc).or_default().push((event,end))}}
+    let mut by_ssrc=std::collections::BTreeMap::<u32,Vec<(i64,u8,bool)>>::new();
+    for &(seq,ssrc,event,end) in events{if event<=15{by_ssrc.entry(ssrc).or_default().push((seq,event,end))}}
     let mut out=Vec::new();
     for (ssrc,rows) in by_ssrc{
-        let mut digits=String::new();let mut active:Option<u8>=None;let mut closed=true;let mut log=Vec::new();
-        for (event,end) in rows{
+        let mut digits=String::new();let mut active:Option<u8>=None;let mut closed=true;let mut log=Vec::new();let mut last_seq:Option<i64>=None;
+        for (seq,event,end) in rows{
+            if closed&&!digits.is_empty()&&last_seq.map(|last|seq-last>150).unwrap_or(false){
+                out.push(serde_json::json!({"ssrc":format!("{ssrc:x}"),"digits":std::mem::take(&mut digits),"events":std::mem::take(&mut log)}));
+            }
+            last_seq=Some(seq);
             if active==Some(event){
                 if end{closed=true;continue}
                 if !closed{continue}
             }
             if let Some(d)=telephone_digit(event){
-                digits.push(d);log.push(serde_json::json!({"event":event,"digit":d}));
+                digits.push(d);log.push(serde_json::json!({"event":event,"digit":d,"rtp_seq":seq}));
                 active=Some(event);closed=end;
             }
         }
@@ -699,9 +723,23 @@ fn printable_ratio(data:&[u8])->f64{
     data.iter().filter(|b|(32..=126).contains(*b)||matches!(**b,b'\n'|b'\r'|b'\t')).count() as f64/data.len() as f64
 }
 
+fn store_rtp_audio_dtmf(db:&SessionDb,session_id:&str,wav:&[u8],ssrc:u32,src:&str,dst:&str)->(Option<String>,usize){
+    if let Some(digits)=crate::decode::try_wav_dtmf(wav){
+        let text=String::from_utf8_lossy(&digits).to_string();
+        let name=format!("rtp_{ssrc:x}_audio_dtmf.txt");
+        let mut saved=db.store_file_artifact(session_id,"rtp_audio_dtmf",&name,Some("text/plain"),&digits,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"digits":text,"note":"DTMF tones decoded from compressed audio; add challenge-specific flag wrapper manually"})).is_ok() as usize;
+        if let Some(ascii)=crate::decode::try_dtmf_ascii_decimal(&digits){
+            let aname=format!("rtp_{ssrc:x}_audio_dtmf_ascii.txt");
+            saved+=db.store_file_artifact(session_id,"rtp_audio_dtmf_ascii",&aname,Some("text/plain"),&ascii,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"digits":text,"note":"#-separated DTMF decimal byte values decoded as ASCII"})).is_ok() as usize;
+        }
+        return (Some(text),saved)
+    }
+    (None,0)
+}
+
 struct RtpAnalyzer;
 impl PcapAnalyzer for RtpAnalyzer {
-    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、G.711 WAV、RFC2833 电话事件、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、G.711/G.722 WAV、RFC2833/音频 DTMF、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
         let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='udp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
@@ -750,7 +788,7 @@ impl PcapAnalyzer for RtpAnalyzer {
             let body=payload[hdr..].to_vec();
             if body.is_empty(){continue}
             if (pt==101||codecmap.get(&pt).map(|x|x.contains("telephone-event")).unwrap_or(false))&&body.len()>=4&&body[0]<=15{
-                telephone_rows.push((pno,ssrc,body[0],body[1]&0x80!=0));
+                telephone_rows.push((seq as i64,ssrc,body[0],body[1]&0x80!=0));
             }
             flows.entry((src.clone().unwrap_or_default(),dst.clone().unwrap_or_default(),sport,dport,ssrc,pt)).or_default().push((seq,ts,body,pno));
         }
@@ -772,7 +810,7 @@ impl PcapAnalyzer for RtpAnalyzer {
             let is_h264=mapped.contains("h264")||(mapped.is_empty()&&h264_guess);
             let is_opus=mapped.contains("opus");
             let codec=if is_h264{"H264"}else if is_opus{"Opus"}else{static_codec};
-            let mut wav_name=None;
+            let mut wav_name=None;let mut stream_audio_dtmf=None;
             if is_h264{
                 let annexb=depacketize_h264(&bodies);
                 if annexb.len()>=32{
@@ -795,6 +833,16 @@ impl PcapAnalyzer for RtpAnalyzer {
                 if let Ok(_a)=db.store_file_artifact(session_id,"rtp_video",&name,Some("video/mp2t"),&audio,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len()})){
                     saved+=1;wav_name=Some(name);
                 }
+            }else if pt==9{
+                let mut decoder=oxideav_g722::Decoder::new(oxideav_g722::Mode::Mode1);
+                let pcm_samples=decoder.decode_pcm16(&audio);
+                let pcm:Vec<u8>=pcm_samples.iter().flat_map(|v|v.to_le_bytes()).collect();
+                let wav=build_wav(&pcm,16000,1,16);
+                let name=format!("rtp_{ssrc:x}_g722.wav");
+                if let Ok(_a)=db.store_file_artifact(session_id,"rtp_audio",&name,Some("audio/wav"),&wav,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len(),"sample_rate":16000,"mode":"64kbit/s"})){
+                    saved+=1;wav_name=Some(name);
+                }
+                let (dtmf,extra)=store_rtp_audio_dtmf(db,session_id,&wav,ssrc,&src,&dst);stream_audio_dtmf=dtmf;saved+=extra;
             }else if pt==0||pt==8{
                 let pcm_samples:Vec<i16>=audio.iter().map(|b|if pt==0{ulaw_to_pcm(*b)}else{alaw_to_pcm(*b)}).collect();
                 let pcm:Vec<u8>=pcm_samples.iter().flat_map(|v|v.to_le_bytes()).collect();
@@ -803,6 +851,7 @@ impl PcapAnalyzer for RtpAnalyzer {
                 if let Ok(_a)=db.store_file_artifact(session_id,"rtp_audio",&name,Some("audio/wav"),&wav,serde_json::json!({"src":src,"dst":dst,"ssrc":ssrc,"codec":codec,"packets":plist.len()})){
                     saved+=1;wav_name=Some(name);
                 }
+                let (dtmf,extra)=store_rtp_audio_dtmf(db,session_id,&wav,ssrc,&src,&dst);stream_audio_dtmf=dtmf;saved+=extra;
                 if pcm_samples.len()>=8000{
                     if let Some(fsk)=demodulate_bell103(&pcm_samples,8000){
                         let tname=format!("rtp_{ssrc:x}_bell103.txt");
@@ -867,7 +916,7 @@ impl PcapAnalyzer for RtpAnalyzer {
             }
             let first_ts=plist.first().map(|(_,t,_,_)|*t).unwrap_or(0);
             let last_ts=plist.last().map(|(_,t,_,_)|*t).unwrap_or(0);
-            streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name}));
+            streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name,"audio_dtmf_digits":stream_audio_dtmf}));
         }
         Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len()}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results})))
     }
@@ -1916,7 +1965,7 @@ impl PcapAnalyzer for FtpAnalyzer {
 
 struct FileCarvingAnalyzer;
 impl PcapAnalyzer for FileCarvingAnalyzer {
-    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"file_carving", name:"文件雕刻", group:AnalyzerGroup::Files, description:"基于常见文件魔数从 TCP/UDP 流中提取文件", default_enabled:true, heavy:false } }
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"file_carving", name:"文件雕刻", group:AnalyzerGroup::Files, description:"基于常见文件魔数从 TCP/UDP 流中提取文件，JPEG/PE/gzip 短魔数二次校验降低随机噪声误雕刻", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
         let streams = db.list_streams(session_id)?;
         let mut files = Vec::new();
@@ -1943,6 +1992,47 @@ impl PcapAnalyzer for FileCarvingAnalyzer {
 }
 
 pub(crate) fn detect_file_magic_pub(data:&[u8])->Option<(usize,&'static str,&'static str)>{detect_file_magic(data)}
+fn plausible_jpeg_at(data:&[u8],i:usize)->bool{
+    if data.len()<i+8||data[i]!=0xff||data[i+1]!=0xd8||data[i+2]!=0xff{return false}
+    let mut pos=i+2;
+    for _ in 0..20{
+        if pos+4>data.len()||data[pos]!=0xff{return false}
+        let marker=data[pos+1];
+        if marker==0x00||marker==0xff||marker==0xd8||marker==0xd9||marker==0x01||(0xd0..=0xd7).contains(&marker){return false}
+        let seglen=u16::from_be_bytes([data[pos+2],data[pos+3]]) as usize;
+        if seglen<2||pos+2+seglen>data.len(){return false}
+        let payload=data.get(pos+4..pos+2+seglen).unwrap_or(&[]);
+        match marker{
+            0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf if seglen>=8=>return true,
+            0xdb if seglen>=67=>return true,
+            0xc4 if seglen>=18=>return true,
+            0xe0 if payload.starts_with(b"JFIF\0")||payload.starts_with(b"JFXX\0")=>return true,
+            0xe1 if payload.starts_with(b"Exif\0\0")=>return true,
+            0xe0..=0xef|0xfe|0xdd=>{}
+            _=>return false,
+        }
+        pos+=2+seglen;
+    }
+    false
+}
+
+fn file_magic_signature_matches(data:&[u8],i:usize,sig:&[u8],ext:&str)->bool{
+    if data.len()<i+sig.len()||&data[i..i+sig.len()]!=sig{return false}
+    match ext{
+        "jpg"=>plausible_jpeg_at(data,i),
+        "exe"=>{
+            let end=data.len().min(i+4096);
+            if let Some(x)=data.get(i+0x3c..i+0x40){
+                let off=u32::from_le_bytes(x.try_into().unwrap_or([0,0,0,0])) as usize;
+                let pos=i+off;
+                pos>=i+64&&pos+4<=end&&data.get(pos..pos+4)==Some(b"PE\0\0")
+            }else{false}
+        }
+        "gz"=>data.get(i+3).map(|flg|flg&0xe0==0).unwrap_or(false),
+        _=>true,
+    }
+}
+
 pub(crate) fn find_embedded_file_magic(data:&[u8])->Option<(usize,&'static str,&'static str)>{
     let sigs: &[(&[u8],&str,&str)] = &[
         (b"PK\x03\x04","zip","application/zip"),(b"MZ","exe","application/vnd.microsoft.portable-executable"),(b"%PDF-","pdf","application/pdf"),(b"\x89PNG\r\n\x1a\n","png","image/png"),(b"\xff\xd8\xff","jpg","image/jpeg"),(b"\x1f\x8b\x08","gz","application/gzip"),(b"7z\xbc\xaf\x27\x1c","7z","application/x-7z-compressed"),(b"Rar!\x1a\x07","rar","application/vnd.rar"),
@@ -1965,7 +2055,7 @@ pub(crate) fn find_embedded_file_magic(data:&[u8])->Option<(usize,&'static str,&
     }
     for i in start_i..limit{
         for (sig,ext,mime) in sigs{
-            if data.len()>=i+sig.len()&&&data[i..i+sig.len()]==*sig{return Some((i,ext,mime))}
+            if file_magic_signature_matches(data,i,sig,ext){return Some((i,ext,mime))}
         }
     }
     None
@@ -1984,7 +2074,7 @@ fn detect_file_magic(data: &[u8]) -> Option<(usize,&'static str,&'static str)> {
     let limit = data.len().min(4096);
     for i in 0..limit {
         for (sig,ext,mime) in sigs {
-            if data.len() >= i + sig.len() && &data[i..i+sig.len()] == *sig { return Some((i,ext,mime)); }
+            if file_magic_signature_matches(data,i,sig,ext) { return Some((i,ext,mime)); }
         }
     }
     None
@@ -2005,7 +2095,7 @@ impl PcapAnalyzer for FlagsAnalyzer {
         for payload in payloads.iter() {
             for m in re.find_iter(payload) {
                 let value = String::from_utf8_lossy(m.as_bytes()).to_string();
-                if css_check(&value){continue}
+                if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                 if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
             }
             // quoted-printable soft-break layer: strip =\r\n and =\n joins then rescan (mail traffic)
@@ -2022,7 +2112,7 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 }
                 for m in re.find_iter(&qp){
                     let value=String::from_utf8_lossy(m.as_bytes()).to_string();
-                    if css_check(&value){continue}
+                    if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                     if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"quoted-printable"}))}
                 }
             }
@@ -2039,7 +2129,7 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 if let Ok(decoded)=hex::decode(usable){
                     for fm in re.find_iter(&decoded){
                         let value=String::from_utf8_lossy(fm.as_bytes()).to_string();
-                        if css_check(&value){continue}
+                        if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                         if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"hex","token":String::from_utf8_lossy(tok).chars().take(80).collect::<String>()}))}
                     }
                 }
@@ -2052,7 +2142,7 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 if let Ok(decoded)=base64::engine::general_purpose::STANDARD.decode(&s){
                     for fm in re.find_iter(&decoded){
                         let value=String::from_utf8_lossy(fm.as_bytes()).to_string();
-                        if css_check(&value){continue}
+                        if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                         if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"base64","token":String::from_utf8_lossy(tok).chars().take(80).collect::<String>()}))}
                     }
                 }
@@ -2084,6 +2174,15 @@ mod icmp_helper_tests {
         png.extend_from_slice(&0u32.to_be_bytes());png.extend_from_slice(b"IEND");png.extend_from_slice(&[0;4]);
         let (chunks,complete,end)=png_structure(&png,0);
         assert_eq!(chunks,2);assert!(complete);assert_eq!(end,png.len());
+    }
+
+    #[test]
+    fn file_magic_rejects_random_short_signatures() {
+        assert!(detect_file_magic_pub(b"\xff\xd8\xff\xf4random-compressed-noise").is_none());
+        assert_eq!(detect_file_magic_pub(b"\xff\xd8\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0").map(|x|x.1),Some("jpg"));
+        assert!(detect_file_magic_pub(b"MZrandom-noise").is_none());
+        let mut pe=vec![0u8;256];pe[..2].copy_from_slice(b"MZ");pe[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());pe[128..132].copy_from_slice(b"PE\0\0");
+        assert_eq!(detect_file_magic_pub(&pe).map(|x|x.1),Some("exe"));
     }
 
     #[test]

@@ -692,25 +692,99 @@ fn wav_activity_segments(samples:&[i16],rate:u32,frames_per_sec:usize)->Vec<(usi
     out
 }
 
-fn try_wav_dtmf(b:&[u8])->Option<Vec<u8>>{
+pub(crate) fn try_dtmf_ascii_decimal(b:&[u8])->Option<Vec<u8>>{
+    if b.len()<8||b.len()>4096{return None}
+    if !b.iter().all(|c|c.is_ascii_digit()||matches!(*c,b'#'|b'*')){return None}
+    let text=String::from_utf8_lossy(b);
+    let mut out=Vec::new();let mut groups=0usize;let mut valid=0usize;
+    for part in text.split('#'){
+        if part.is_empty(){continue}
+        groups+=1;
+        if part.len()>3||!part.bytes().all(|c|c.is_ascii_digit()){continue}
+        if let Ok(v)=part.parse::<u32>(){
+            if (32..=126).contains(&v){out.push(v as u8);valid+=1}else{out.push(b'?')}
+        }
+    }
+    if groups>=4&&valid*3>=groups*2&&out.len()>=4{return Some(out)}
+    if b.iter().all(|c|c.is_ascii_digit())&&b.len()>=12&&b.len()%3==0{
+        let mut triples=Vec::new();let mut good=0usize;
+        for chunk in b.chunks_exact(3){
+            let v=std::str::from_utf8(chunk).ok()?.parse::<u32>().ok()?;
+            if (32..=126).contains(&v){triples.push(v as u8);good+=1}else{triples.push(b'?')}
+        }
+        if good*4>=triples.len()*3{return Some(triples)}
+    }
+    None
+}
+
+pub(crate) fn try_wav_dtmf(b:&[u8])->Option<Vec<u8>>{
     let (rate,samples)=decode_wav_pcm(b)?;
-    let segments=wav_activity_segments(&samples,rate,50);
+    let win=(rate as usize*40/1000).max(32);
+    let step=(win/2).max(16);
+    if samples.len()<win*4{return None}
     let lows=[697.0,770.0,852.0,941.0];let highs=[1209.0,1336.0,1477.0,1633.0];
     let keys=[b'1',b'2',b'3',b'A',b'4',b'5',b'6',b'B',b'7',b'8',b'9',b'C',b'*',b'0',b'#',b'D'];
-    let mut out=Vec::new();let mut confident=0usize;
-    for (start,end,active) in segments{
-        if !active||end-start<(rate as usize/35).max(80){continue}
-        let seg=&samples[start..end];
-        let mut lp=lows.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
-        let mut hp=highs.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
-        fn top2(p:&mut Vec<f64>)->(usize,f64,f64){
+    let count=(samples.len()-win)/step+1;
+    let mut rmses=Vec::with_capacity(count);
+    for i in 0..count{
+        let seg=&samples[i*step..i*step+win];
+        let rms=(seg.iter().map(|x|(*x as f64)*(*x as f64)).sum::<f64>()/seg.len() as f64).sqrt();
+        rmses.push(rms);
+    }
+    let max_rms=rmses.iter().copied().fold(0f64,f64::max);
+    let noise_floor=(max_rms*0.08).max(50.0);
+    let mut frames=Vec::with_capacity(count);
+    for (i,&rms) in rmses.iter().enumerate(){
+        let seg=&samples[i*step..i*step+win];
+        let lp=lows.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
+        let hp=highs.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
+        fn top2(p:&[f64])->(usize,f64,f64){
             let mut idx=(0..p.len()).collect::<Vec<_>>();idx.sort_by(|a,b|p[*b].partial_cmp(&p[*a]).unwrap_or(std::cmp::Ordering::Equal));
             (idx[0],p[idx[0]],p[idx[1]])
         }
-        let (li,l1,l2)=top2(&mut lp);let (hi,h1,h2)=top2(&mut hp);
-        if l1>l2*1.5&&h1>h2*1.5{confident+=1;out.push(keys[li*4+hi])}
+        let (li,l1,l2)=top2(&lp);let (hi,h1,h2)=top2(&hp);
+        if rms>=noise_floor&&l1>=l2*10.0&&h1>=h2*10.0{
+            frames.push(Some(keys[li*4+hi]));
+        }else{
+            frames.push(None);
+        }
     }
-    if out.len()>=4&&confident*3>=out.len()*2{Some(out)}else{None}
+    let mut cur:Option<u8>=None;let mut run=0usize;let mut gap=0usize;
+    let mut presses=Vec::<(u8,usize,usize)>::new();
+    for (frame_index,frame) in frames.iter().enumerate(){
+        match *frame{
+            Some(d) if cur==Some(d)=>{run+=1;gap=0}
+            Some(d)=>{
+                if cur.is_some()&&run>=3{if let Some(cd)=cur{presses.push((cd,frame_index.saturating_sub(run+gap),frame_index.saturating_sub(gap)))}}
+                cur=Some(d);run=1;gap=0;
+            }
+            None=>{
+                if cur.is_some(){
+                    gap+=1;
+                    if gap>1{
+                        if run>=3{if let Some(cd)=cur{presses.push((cd,frame_index.saturating_sub(run+gap),frame_index.saturating_sub(gap)))}}
+                        cur=None;run=0;gap=0;
+                    }
+                }
+            }
+        }
+    }
+    if cur.is_some()&&run>=3{if let Some(cd)=cur{presses.push((cd,frames.len().saturating_sub(run),frames.len()))}}
+    if presses.len()<4{return None}
+    let max_gap=(rate as usize*3/step).max(1);
+    let mut groups=Vec::<Vec<u8>>::new();let mut cur_group=Vec::new();let mut last_end:Option<usize>=None;
+    for (digit,start,end) in presses{
+        if let Some(prev_end)=last_end{
+            if start.saturating_sub(prev_end)>max_gap&&!cur_group.is_empty(){
+                groups.push(std::mem::take(&mut cur_group));
+            }
+        }
+        cur_group.push(digit);last_end=Some(end);
+    }
+    if !cur_group.is_empty(){groups.push(cur_group)}
+    groups.sort_by_key(|g|g.len());
+    let out=groups.pop().unwrap_or_default();
+    if out.len()>=4{Some(out)}else{None}
 }
 
 fn morse_lookup(code:&str)->Option<char>{
@@ -968,10 +1042,34 @@ fn try_rot(b: &[u8]) -> Option<(u8, Vec<u8>)> {
     None
 }
 
+pub(crate) fn plausible_flag_candidate(value:&str)->bool{
+    let Some(open)=value.find('{')else{return false};
+    if !value.ends_with('}'){return false}
+    let prefix=&value[..open];
+    let inner=&value[open+1..value.len()-1];
+    if prefix.len()>12||inner.len()<4||inner.len()>160{return false}
+    let prefix_mixed=prefix.bytes().any(|c|c.is_ascii_uppercase())&&prefix.bytes().any(|c|c.is_ascii_lowercase());
+    if prefix.len()>8&&prefix_mixed{return false}
+    if inner.bytes().any(|c|matches!(c,b'\\'|b'['|b']'|b'"'|b'\''|b'`'|b';'|b'<'|b'>')){return false}
+    let len=inner.len();
+    let safe=inner.bytes().filter(|c|c.is_ascii_alphanumeric()||matches!(*c,b'_'|b'-'|b'!'|b'@'|b'#'|b'$'|b'%'|b'^'|b'&'|b'*'|b'('|b')'|b'.'|b','|b'?')).count();
+    if safe*5<len*4{return false}
+    let digits=inner.bytes().filter(|c|c.is_ascii_digit()).count();
+    let separators=inner.bytes().filter(|c|matches!(*c,b'_'|b'-')).count();
+    if len>64&&digits+separators==0{return false}
+    let upper=inner.bytes().filter(|c|c.is_ascii_uppercase()).count();
+    let lower=inner.bytes().filter(|c|c.is_ascii_lowercase()).count();
+    if len>24&&digits+separators==0&&upper*3>=lower{return false}
+    let letters=upper+lower;
+    let vowels=inner.bytes().filter(|c|matches!(*c,b'a'|b'e'|b'i'|b'o'|b'u'|b'A'|b'E'|b'I'|b'O'|b'U')).count();
+    if len>=6&&upper>0&&lower>0&&digits+separators==0&&vowels*5<letters{return false}
+    true
+}
+
 fn flag_hit(b: &[u8]) -> Option<String> {
     static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap());
-    re.find(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string())
+    re.find_iter(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string()).find(|v|plausible_flag_candidate(v))
 }
 
 /// Recursively decode a blob, returning the best chain: list of layer names, final plaintext, score.
@@ -1067,6 +1165,10 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             let mut c = chain.clone(); c.push("wav_dtmf".into());
             stack.push((dec, c, depth + 1));
         }
+        if let Some(dec) = timed!("dtmf_ascii",try_dtmf_ascii_decimal(&cur)) {
+            let mut c = chain.clone(); c.push("dtmf_ascii".into());
+            stack.push((dec, c, depth + 1));
+        }
         if let Some(dec) = timed!("wav_morse",try_wav_morse(&cur)) {
             let mut c = chain.clone(); c.push("wav_morse".into());
             stack.push((dec, c, depth + 1));
@@ -1144,6 +1246,37 @@ mod tests{
         let data=samples.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
         let mut out=b"RIFF".to_vec();out.extend_from_slice(&(36+data.len() as u32).to_le_bytes());out.extend_from_slice(b"WAVEfmt ");out.extend_from_slice(&16u32.to_le_bytes());out.extend_from_slice(&1u16.to_le_bytes());out.extend_from_slice(&1u16.to_le_bytes());out.extend_from_slice(&rate.to_le_bytes());out.extend_from_slice(&(rate*2).to_le_bytes());out.extend_from_slice(&2u16.to_le_bytes());out.extend_from_slice(&16u16.to_le_bytes());out.extend_from_slice(b"data");out.extend_from_slice(&(data.len() as u32).to_le_bytes());out.extend_from_slice(&data);out
     }
+    #[test]
+    fn flag_plausibility_rejects_xor_noise(){
+        for good in ["APRK{PHr34k1n6}","MALOY{893d0c85065c6cf39d2f3f66}","kernel{bda5f253a372c85d5e537f4998a80417}","flag{two_MAD_spies}","HTB{13713#}"]{
+            assert!(plausible_flag_candidate(good),"{good}");
+        }
+        for bad in ["FDM{z[XwhguE@APjgs\\\\}","KFKDHN{JLkIDckBkMMKkeXIITNmhIDyF^MMKJHbEHZfnMo@fHd}","cxEAvXbeGafZKEY{@WzEuzy`XEDhF@w`yWzuzTvzxddU`vtVbUPfzQUtDdDzZVfbAYW@YWetBvDzYVvHaaEWWbzTpEF}","HX_SX{rswqrstY}"]{
+            assert!(!plausible_flag_candidate(bad),"{bad}");
+        }
+    }
+
+    #[test]
+    fn decodes_dtmf_ascii_decimal(){
+        assert_eq!(try_dtmf_ascii_decimal(b"65#80#82#75#123#80#72#114#51#52#107#49#110#54#125"),Some(b"APRK{PHr34k1n6}".to_vec()));
+        assert_eq!(try_dtmf_ascii_decimal(b"104101108108111"),Some(b"hello".to_vec()));
+    }
+
+    #[test]
+    fn decodes_dtmf_sequence(){
+        let rate=8000u32;let mut samples=Vec::new();
+        let rows=[697.0,770.0,852.0,941.0];let cols=[1209.0,1336.0,1477.0,1633.0];
+        for &(row,col) in &[(0usize,0usize),(1usize,1usize),(2usize,2usize),(3usize,1usize)]{
+            for i in 0..rate/5{
+                let t=i as f64/rate as f64;
+                samples.push((7000.0*(2.0*std::f64::consts::PI*rows[row]*t).sin()+7000.0*(2.0*std::f64::consts::PI*cols[col]*t).sin()) as i16);
+            }
+            samples.extend(std::iter::repeat(0).take(rate as usize/5));
+        }
+        let wav=wav16(&samples,rate);
+        assert_eq!(try_wav_dtmf(&wav),Some(b"1590".to_vec()));
+    }
+
     #[test]
     fn decodes_morse_userid(){
         let table=[('U',"..-"),('S',"..."),('E',"."),('R',".-."),('I',".."),('D',"-..")];

@@ -56,6 +56,7 @@ rsa = { version = "0.9", features = ["pkcs5", "sha2"] }
 
 flate2 = "1"
 bt-classic-sbc = "0.0.6"
+oxideav-g722 = "0.0.8"
 tar = "0.4"
 sevenz-rust2 = "0.28"
 yara-x = "1"
