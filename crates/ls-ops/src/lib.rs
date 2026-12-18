@@ -599,7 +599,7 @@ fn decrypt_wpa_op(args:&serde_json::Value)->Result<serde_json::Value>{
                 keysets.push(json!({"password":pw,"essid":essid,"ap":ap,"client":client}));
                 // decrypt data frames between ap/client
                 let mut decrypted=Vec::new();
-                let flagre=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+                let flagre=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
                 for (pn,frame,_sum) in &data_frames{
                     // keep frames involving this ap/client pair
                     let a2=hex::encode(&frame[10..16]);

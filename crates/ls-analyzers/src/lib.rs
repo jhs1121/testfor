@@ -76,7 +76,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
     }
     // artifact deep-decode post-pass: rescan extracted files through recursive decode chains after ALL modules stored artifacts
     {
-        let re_flag=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf)\{[^{}]{4,256}\}").unwrap();
+        let re_flag=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
         if let Ok(rows)=db.list_artifacts_for_flags(session_id){
             if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("postpass artifact rows: {}",rows.len())}
             if let Some(flags_pos)=out.iter().position(|r|r.module_id=="flags"){
@@ -520,6 +520,33 @@ pub(crate) fn parse_dns_message(p:&[u8])->Option<serde_json::Value>{
     Some(json!({"id":id,"qr":flags&0x8000!=0,"opcode":(flags>>11)&0xf,"rcode":flags&0xf,"questions":questions,"answers":answers}))
 }
 
+fn decycled_single_byte_channel(chunks:&[Vec<u8>])->Option<(usize,usize,Vec<u8>)>{
+    if chunks.len()<26{return None}
+    let single=chunks.iter().filter(|c|c.len()==1).count();
+    if single*5<chunks.len()*4{return None}
+    let s=chunks.iter().filter_map(|c|if c.len()==1{Some(c[0])}else{None}).collect::<Vec<u8>>();
+    if s.len()<24{return None}
+    for period in 2..=32usize{
+        if s.len()<period*3{continue}
+        let total=s.len()-period;
+        let matches=(period..s.len()).filter(|i|s[*i]==s[*i-period]).count();
+        if matches*4<total*3{continue}
+        let mut best:Option<(i64,usize,Vec<u8>)>=None;
+        for phase in 0..period{
+            let out=(phase..s.len()).step_by(period).map(|i|s[i]).collect::<Vec<u8>>();
+            if out.len()<8{continue}
+            let printable=out.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count();
+            if printable*5<out.len()*4{continue}
+            let unique=out.iter().collect::<std::collections::BTreeSet<_>>().len() as i64;
+            let punct=out.iter().filter(|b|matches!(**b,b'_'|b'{'|b'}'|b'-'|b'['|b']'|b'('|b')'|b'0'..=b'9')).count() as i64;
+            let score=unique*100+punct*8+out.len().min(200) as i64;
+            if best.as_ref().map(|x|score>x.0).unwrap_or(true){best=Some((score,phase,out))}
+        }
+        if let Some((_,phase,out))=best{return Some((period,phase,out))}
+    }
+    None
+}
+
 struct IcmpAnalyzer;
 impl PcapAnalyzer for IcmpAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"icmp", name:"ICMP", group:AnalyzerGroup::Network, description:"ICMP 包统计、隧道/隐写 payload 线索和可打印数据重组", default_enabled:true, heavy:false } }
@@ -587,7 +614,20 @@ impl PcapAnalyzer for IcmpAnalyzer {
                     }
                 }
             }
-            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"carved_file":carved_name,"entropy":shannon_entropy(&data)}));
+            let mut decycled_info=json!(null);
+            if let Some((period,phase,bytes))=decycled_single_byte_channel(&chunks){
+                let printable=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count();
+                let dtext=String::from_utf8_lossy(&bytes).to_string();
+                let mut artifact=None;
+                if bytes.len()>=8&&printable*5>=bytes.len()*4{
+                    let clean_src=src.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
+                    let clean_dst=dst.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
+                    let name=format!("icmp_decycled_{clean_src}_{clean_dst}.txt");
+                    artifact=db.store_file_artifact(session_id,"icmp_decycled_text",&name,Some("text/plain"),&bytes,serde_json::json!({"src":src,"dst":dst,"period":period,"phase":phase})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                }
+                decycled_info=json!({"period":period,"phase":phase,"bytes":bytes.len(),"text":dtext.chars().take(1000).collect::<String>(),"artifact":artifact});
+            }
+            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"carved_file":carved_name,"decycled_single_byte":decycled_info,"entropy":shannon_entropy(&data)}));
         }
         let mut len_channels=Vec::new();
         for ((src,dst),lens) in &len_flows{
@@ -632,7 +672,7 @@ impl PcapAnalyzer for IpDefragAnalyzer {
             let _=(sport,dport);
             groups.entry(key).or_default().push(Frag{offset,data:payload,first,hlen});
         }
-        let flag_re=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+        let flag_re=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
         let mut out=Vec::new();let mut saved=0usize;
         for (key,frags) in &groups{
             if frags.len()<2{continue}
@@ -891,7 +931,7 @@ struct FlagsAnalyzer;
 impl PcapAnalyzer for FlagsAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"flags", name:"Flag 检测", group:AnalyzerGroup::Files, description:"常见 flag{...} 格式直接扫描", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key)\{[^{}]{4,256}\}").unwrap();
+        let re = regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
         let payloads = db.payloads(session_id)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut flags = Vec::new();

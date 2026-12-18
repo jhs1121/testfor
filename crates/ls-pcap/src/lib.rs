@@ -427,9 +427,10 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
     if linktype==249{
         if frame.len()>=27{
             let header_len=u16::from_le_bytes([frame[0],frame[1]]) as usize;
+            let bus=u16::from_le_bytes([frame[17],frame[18]]);let device=u16::from_le_bytes([frame[19],frame[20]]);
             let endpoint=frame.get(21).copied().unwrap_or(0);let transfer=frame.get(22).copied().unwrap_or(0);let data_len=u32::from_le_bytes([frame[23],frame[24],frame[25],frame[26]]) as usize;
             let start=header_len.max(27).min(frame.len());
-            return Ok(PacketRecord{protocol:"usb".into(),payload:frame[start..].to_vec(),summary:json!({"usbpcap_endpoint":endpoint,"usbpcap_transfer":transfer,"usbpcap_data_len":data_len,"usbpcap_header_len":header_len}),..Default::default()})
+            return Ok(PacketRecord{protocol:"usb".into(),payload:frame[start..].to_vec(),summary:json!({"usbpcap_bus":bus,"usbpcap_device":device,"usbpcap_endpoint":endpoint,"usbpcap_transfer":transfer,"usbpcap_data_len":data_len,"usbpcap_header_len":header_len}),..Default::default()})
         }
         return Ok(PacketRecord{protocol:"usb".into(),payload:Vec::new(),summary:json!({"error":"short usbpcap frame"}),..Default::default()})
     }

@@ -229,7 +229,7 @@ fn infer_blind_sqli(obs:&[(i64,String,u32,u32,u64)])->serde_json::Value{
         for (threshold,is_true) in tests{if is_true{lower=lower.max(threshold+1)}else{upper=upper.min(threshold)}}
         if lower<=upper{let value=if lower==upper{lower}else{(lower+upper)/2};if (32..=126).contains(&value){let ch=(value as u8) as char;let e=extractions.entry(expr).or_default();e.0.push(json!({"position":pos,"char":ch,"ascii":value,"lower":lower,"upper":upper,"exact":lower==upper}));e.1.push(ch)}}
     }
-    let flag_re=regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[ -~]{4,256}\}").unwrap();
+    let flag_re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[ -~]{4,256}\}").unwrap();
     let mut flags=Vec::new();let mut extraction_json=Vec::new();
     for (expr,(positions,text)) in extractions{
         let found=flag_re.find_iter(&text).map(|m|m.as_str().to_string()).collect::<Vec<_>>();flags.extend(found.clone());

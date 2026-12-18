@@ -80,9 +80,30 @@ fn base64url_decode(input:&str)->Option<Vec<u8>>{
     }
     None
 }
+fn ipv6_flowlabel_from_inner(payload:&[u8])->Option<u32>{
+    if payload.len()>=4&&payload[0]>>4==6{
+        Some((((payload[1]&0x0f)as u32)<<16)|((payload[2]as u32)<<8)|payload[3]as u32)
+    }else{None}
+}
+fn inflate_maybe(data:&[u8])->Option<Vec<u8>>{
+    use std::io::Read;
+    let mut out=Vec::new();
+    if flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).is_ok()&&!out.is_empty(){return Some(out)}
+    let mut out=Vec::new();
+    if flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).is_ok()&&!out.is_empty(){return Some(out)}
+    None
+}
+fn crc32_ieee_simple(data:&[u8])->u32{
+    let mut crc=0xffffffffu32;
+    for b in data{
+        crc^=*b as u32;
+        for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xedb88320}else{crc>>1}}
+    }
+    !crc
+}
 pub struct TunnelAnalyzer;
 impl PcapAnalyzer for TunnelAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"tunnel",name:"隧道检测",group:AnalyzerGroup::Files,description:"IPIP/GRE/VXLAN/DNS 隧道线索，重组 DNS 子域名 hex/base32 风格载荷",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"tunnel",name:"隧道检测",group:AnalyzerGroup::Files,description:"IPIP/GRE/VXLAN/DNS 隧道、IPv6 FlowLabel 传输和 TCP 时序隐写重组",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='udp' AND (sport=53 OR dport=53) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -143,11 +164,179 @@ impl PcapAnalyzer for TunnelAnalyzer{
                 reconstructions.push(json!({"suffix":suffix,"encoding":encoding,"parts":parts.len(),"bytes":bytes.len(),"printable":printable,"artifact":artifact}))
             }
         }
+        // TCP timing covert channels: some challenges encode one bit per small application
+        // payload through inter-packet delay.  Use two-cluster 1D k-means on the gaps so no
+        // challenge-specific fixed threshold is needed, then expose the bitstream plus common
+        // nibble/byte interpretations and 56-bit VM-instruction frames when present.
+        let mut timing_channels=Vec::new();
+        if let Ok(mut stmtt)=db.conn.prepare("SELECT ts_ns,src,dst,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND length(payload)>0 ORDER BY ts_ns,packet_no"){
+            if let Ok(rowst)=stmtt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Vec<u8>>(5)?))){
+                let mut tgroups=std::collections::BTreeMap::<(String,String,i64,i64),Vec<(i64,Vec<u8>)>>::new();
+                for r in rowst{
+                    if let Ok((ts,src,dst,sport,dport,payload))=r{
+                        let key=(src.unwrap_or_default(),dst.unwrap_or_default(),sport.unwrap_or(-1),dport.unwrap_or(-1));
+                        tgroups.entry(key).or_default().push((ts,payload));
+                    }
+                }
+                for ((src,dst,sport,dport),events) in tgroups{
+                    if events.len()<60{continue}
+                    let small=events.iter().filter(|(_,p)|p.len()<=4).count();
+                    if small*5<events.len()*4{continue}
+                    let payload_packets=events.len();
+                    let mut gaps=Vec::<i64>::new();let mut last:Option<i64>=None;
+                    for (ts,p) in events{
+                        if p.len()<=4{
+                            for _ in &p{gaps.push(last.map(|l|ts-l).unwrap_or(0))}
+                        }
+                        last=Some(ts);
+                    }
+                    if gaps.len()<120{continue}
+                    let mut lo=*gaps.iter().min().unwrap_or(&0) as f64;
+                    let mut hi=*gaps.iter().max().unwrap_or(&0) as f64;
+                    if hi-lo<20_000_000.0{continue}
+                    for _ in 0..30{
+                        let mid=(lo+hi)/2.0;
+                        let lows=gaps.iter().filter(|x|(**x) as f64<=mid).copied().collect::<Vec<_>>();
+                        let highs=gaps.iter().filter(|x|(**x) as f64>mid).copied().collect::<Vec<_>>();
+                        if lows.is_empty()||highs.is_empty(){break}
+                        lo=lows.iter().sum::<i64>() as f64/lows.len() as f64;
+                        hi=highs.iter().sum::<i64>() as f64/highs.len() as f64;
+                    }
+                    let mid=(lo+hi)/2.0;
+                    let low_count=gaps.iter().filter(|x|(**x) as f64<=mid).count();
+                    let high_count=gaps.len()-low_count;
+                    if low_count<20||high_count<20||hi<lo*2.5+5_000_000.0{continue}
+                    let bits=gaps.iter().map(|x|(*x) as f64>mid).collect::<Vec<bool>>();
+                    let bitstring=bits.iter().map(|b|if *b{'1'}else{'0'}).collect::<String>();
+                    let mut nibbles=Vec::<u8>::new();
+                    for chunk in bitstring.as_bytes().chunks(4){
+                        if chunk.len()==4{
+                            let mut v=0u8;for b in chunk{v=(v<<1)|(b-b'0')}
+                            nibbles.push(v);
+                        }
+                    }
+                    let hexout=nibbles.iter().map(|n|char::from_digit(*n as u32,16).unwrap_or('0')).collect::<String>();
+                    let bytes8=bitstring.as_bytes().chunks(8).filter(|c|c.len()==8).map(|c|{let mut v=0u8;for b in c{v=(v<<1)|(b-b'0')}v}).collect::<Vec<u8>>();
+                    let printable8=bytes8.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count();
+                    let ascii_preview=String::from_utf8_lossy(&bytes8).chars().take(300).collect::<String>();
+                    let label=format!("{}_{}_{}_{}_{}",src.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>(),sport,dst.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>(),dport,"bits");
+                    let mut bit_artifact=None;let mut instruction_artifact=None;
+                    let mut instructions=Vec::new();
+                    if bits.len()>=168&&bits.len()%56==0{
+                        for chunk in bitstring.as_bytes().chunks(56){
+                            let nib=chunk.chunks(4).map(|c|{let mut v=0u32;for b in c{v=(v<<1)|(*b-b'0')as u32}v}).collect::<Vec<u32>>();
+                            if nib.len()==14{
+                                let mut idx=0usize;let mut vals=Vec::new();
+                                for size in [4usize,2,4,4]{
+                                    let mut v=0u32;for _ in 0..size{v=(v<<4)|nib[idx];idx+=1}
+                                    vals.push(v);
+                                }
+                                instructions.push(json!({"ip":vals[0],"instr_type":vals[1],"op_type":vals[2],"data":vals[3]}));
+                            }
+                        }
+                        if instructions.len()>=3{
+                            let lines=instructions.iter().map(|x|x.to_string()).collect::<Vec<_>>().join("\n")+"\n";
+                            if let Ok(a)=db.store_file_artifact(session_id,"tcp_timing_instructions",&format!("tcp_timing_{label}_instructions.jsonl"),Some("application/jsonl"),lines.as_bytes(),json!({"frame_bits":56,"fields":["ip:16","instr_type:8","op_type:16","data:16"],"count":instructions.len()})){
+                                instruction_artifact=Some(a["name"].as_str().unwrap_or("").to_string());artifacts.push(a);
+                            }
+                        }
+                    }
+                    if instructions.len()>=3||bits.len()%8==0{
+                        if let Ok(a)=db.store_file_artifact(session_id,"tcp_timing_bits",&format!("tcp_timing_{label}.txt"),Some("text/plain"),bitstring.as_bytes(),json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"threshold_ns":mid as i64,"low_mean_ns":lo as i64,"high_mean_ns":hi as i64})){
+                            bit_artifact=Some(a["name"].as_str().unwrap_or("").to_string());artifacts.push(a);
+                        }
+                    }
+                    timing_channels.push(json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"payload_packets":payload_packets,"bits":bits.len(),"low_mean_ms":lo/1_000_000.0,"high_mean_ms":hi/1_000_000.0,"threshold_ms":mid/1_000_000.0,"high_bits":high_count,"hex_preview":hexout.chars().take(300).collect::<String>(),"ascii8_preview":ascii_preview,"ascii8_printable_ratio":printable8 as f64/bytes8.len().max(1) as f64,"instruction_frames":instructions.len(),"bit_artifact":bit_artifact,"instruction_artifact":instruction_artifact}));
+                }
+            }
+        }
+        // A request/response pair often produces timing structure in both directions because
+        // acknowledgements follow data.  Keep only the strongest direction for each connection.
+        let mut best_timing=std::collections::BTreeMap::<String,serde_json::Value>::new();
+        for ch in timing_channels{
+            let a=format!("{}:{}",ch["src"].as_str().unwrap_or(""),ch["sport"].as_i64().unwrap_or(-1));
+            let b=format!("{}:{}",ch["dst"].as_str().unwrap_or(""),ch["dport"].as_i64().unwrap_or(-1));
+            let key=if a<=b{format!("{a}<->{b}")}else{format!("{b}<->{a}")};
+            let score=ch["instruction_frames"].as_i64().unwrap_or(0)*1_000_000+ch["bits"].as_i64().unwrap_or(0);
+            let replace=best_timing.get(&key).map(|old|score>old["instruction_frames"].as_i64().unwrap_or(0)*1_000_000+old["bits"].as_i64().unwrap_or(0)).unwrap_or(true);
+            if replace{best_timing.insert(key,ch);}
+        }
+        let timing_channels=best_timing.into_values().collect::<Vec<_>>();
         let mut ipproto=std::collections::BTreeMap::new();
         let mut stmt2=db.conn.prepare("SELECT protocol,count(*) FROM packets WHERE session_id=?1 AND protocol IN ('ip_proto_4','ip_proto_41','ip_proto_47') GROUP BY protocol").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows2=stmt2.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         for r in rows2{let (p,c)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;ipproto.insert(p,c);}
-        Ok(result("tunnel",json!({"suspicious_dns":suspicious.len(),"reconstructions":reconstructions.len(),"ip_tunnel_packets":ipproto.values().sum::<i64>()}),json!({"suspicious_dns":suspicious.into_iter().take(500).collect::<Vec<_>>() ,"reconstructions":reconstructions,"ip_tunnel_protocols":ipproto,"artifacts":artifacts})))
+
+        // IPv6-in-IPv6 flow-label transport: some CTF chat/file-transfer protocols randomize
+        // every inner IPv6 header field except FlowLabel and carry two compressed bytes per packet.
+        // Values 0x10000/0x10001 frame one message; acknowledgements repeat the same label once.
+        let mut flow_groups=std::collections::BTreeMap::<String,Vec<(i64,u32)>>::new();
+        if let Ok(mut stmt3)=db.conn.prepare("SELECT packet_no,src,dst,payload FROM packets WHERE session_id=?1 AND protocol IN ('ip_proto_4','ip_proto_41') ORDER BY packet_no"){
+            if let Ok(rows3)=stmt3.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Vec<u8>>(3)?))){
+                for r in rows3{
+                    if let Ok((pn,src,dst,payload))=r{
+                        if let Some(fl)=ipv6_flowlabel_from_inner(&payload){
+                            let a=src.unwrap_or_default();let b=dst.unwrap_or_default();
+                            let key=if a<=b{format!("{a}<->{b}")}else{format!("{b}<->{a}")};
+                            flow_groups.entry(key).or_default().push((pn,fl));
+                        }
+                    }
+                }
+            }
+        }
+        let mut flow_messages=Vec::new();let mut flow_text_parts=Vec::<Vec<u8>>::new();let mut flow_packets=0usize;
+        for (key,vals) in flow_groups{
+            flow_packets+=vals.len();
+            let mut dedup=Vec::<(i64,u32)>::new();
+            for v in vals{if dedup.last().map(|x|x.1)!=Some(v.1){dedup.push(v)}}
+            let mut collecting=false;let mut start_pn=0i64;let mut encoded=Vec::<u32>::new();
+            for (pn,fl) in dedup{
+                if fl==0x10000{
+                    collecting=true;start_pn=pn;encoded.clear();
+                }else if fl==0x10001{
+                    if collecting&&!encoded.is_empty(){
+                        let le:Vec<u8>=encoded.iter().flat_map(|v|(*v as u16).to_le_bytes()).collect();
+                        let be:Vec<u8>=encoded.iter().flat_map(|v|(*v as u16).to_be_bytes()).collect();
+                        let decoded=inflate_maybe(&le).or_else(||inflate_maybe(&be));
+                        if let Some(bytes)=decoded{
+                            flow_text_parts.push(bytes.clone());
+                            flow_messages.push(json!({"flow":key,"start_packet":start_pn,"end_packet":pn,"values":encoded.len(),"bytes":bytes.len(),"preview":lossy_preview(&bytes,240)}));
+                        }
+                    }
+                    collecting=false;encoded.clear();
+                }else if collecting&&fl<=0xffff{
+                    encoded.push(fl);
+                }
+            }
+        }
+        let mut flow_file_artifact=None;let mut flow_crc_match=None;let mut flow_file_bytes=0usize;
+        if !flow_text_parts.is_empty(){
+            let transcript=flow_text_parts.iter().flat_map(|m|{let mut x=m.clone();x.push(b'\n');x}).collect::<Vec<u8>>();
+            if let Ok(a)=db.store_file_artifact(session_id,"ipv6_flowlabel_transcript","ipv6_flowlabel_messages.txt",Some("text/plain"),&transcript,json!({"messages":flow_messages.len()})){artifacts.push(a)}
+            use base64::Engine;
+            let text=String::from_utf8_lossy(&transcript);
+            let mut combined=Vec::new();let mut parts=0usize;
+            for line in text.lines(){
+                let clean=line.trim();
+                if clean.len()>=64&&clean.len()%4==0&&clean.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'+'|'/'|'=')){
+                    if let Ok(part)=base64::engine::general_purpose::STANDARD.decode(clean){
+                        if part.len()>=16{combined.extend_from_slice(&part);parts+=1}
+                    }
+                }
+            }
+            if parts>0{
+                flow_file_bytes=combined.len();
+                let (ext,mime)=if combined.starts_with(b"MZ"){("exe","application/vnd.microsoft.portable-executable")}else if combined.starts_with(b"PK\x03\x04"){("zip","application/zip")}else if combined.starts_with(b"\x89PNG"){("png","image/png")}else{("bin","application/octet-stream")};
+                let expected=regex::Regex::new(r"(?i)crc32:\s*0x([0-9a-f]{1,8})").ok().and_then(|re|re.captures(&text).and_then(|c|c.get(1).map(|m|u32::from_str_radix(m.as_str(),16).unwrap_or(0))));
+                if let Some(want)=expected{flow_crc_match=Some(crc32_ieee_simple(&combined)==want)}
+                let name=format!("ipv6_flowlabel_transfer.{ext}");
+                if let Ok(a)=db.store_file_artifact(session_id,"ipv6_flowlabel_file",&name,Some(mime),&combined,json!({"base64_parts":parts,"crc32_match":flow_crc_match,"messages":flow_messages.len()})){
+                    flow_file_artifact=Some(a.clone());artifacts.push(a);
+                }
+            }
+        }
+        let flow_out=json!({"packets":flow_packets,"messages":flow_messages,"transcript_messages":flow_text_parts.len(),"file_bytes":flow_file_bytes,"file_artifact":flow_file_artifact,"crc32_match":flow_crc_match,"note":"识别 IPv6-in-IPv6 FlowLabel 双字节 raw-deflate 传输；0x10000/0x10001 作为消息边界"});
+        Ok(result("tunnel",json!({"suspicious_dns":suspicious.len(),"reconstructions":reconstructions.len(),"ip_tunnel_packets":ipproto.values().sum::<i64>(),"ipv6_flowlabel_messages":flow_text_parts.len(),"ipv6_flowlabel_files":if flow_file_bytes>0{1}else{0},"tcp_timing_channels":timing_channels.len()}),json!({"suspicious_dns":suspicious.into_iter().take(500).collect::<Vec<_>>() ,"reconstructions":reconstructions,"ip_tunnel_protocols":ipproto,"tcp_timing_channels":timing_channels,"ipv6_flowlabel":flow_out,"artifacts":artifacts})))
     }
 }
 
@@ -199,6 +388,8 @@ impl PcapAnalyzer for BluetoothAnalyzer{
         let rows=stmt.query_map(rusqlite::params![session_id,proto],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let mut packets=0u64;let mut kinds=std::collections::BTreeMap::<String,u64>::new();let mut cids=std::collections::BTreeMap::<String,u64>::new();let mut handles=std::collections::BTreeMap::<String,u64>::new();let mut opcodes=std::collections::BTreeMap::<String,u64>::new();
         let mut reports=Vec::new();let mut events=Vec::new();let mut text=String::new();let mut prev_keys=std::collections::BTreeSet::<u8>::new();
+        let mut sbc_raw=Vec::<u8>::new();let mut sbc_pcm=Vec::<i16>::new();let mut sbc_packets=0u64;let mut sbc_frames=0u64;let mut sbc_errors=0u64;let mut sbc_rate=0u32;let mut sbc_channels=0u16;
+        let mut sbc_decoder=bt_classic_sbc::Decoder::new();
         for r in rows{
             let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
@@ -207,6 +398,32 @@ impl PcapAnalyzer for BluetoothAnalyzer{
             if let Some(c)=sum["l2cap_cid"].as_str(){*cids.entry(c.to_string()).or_insert(0)+=1}
             if let Some(h)=sum["att_handle"].as_str(){*handles.entry(h.to_string()).or_insert(0)+=1}
             if let Some(o)=sum["att_opcode_name"].as_str().or_else(||sum["att_opcode"].as_str()){*opcodes.entry(o.to_string()).or_insert(0)+=1}
+            // Classic Bluetooth A2DP media channels carry RTP on dynamic L2CAP CIDs.
+            // For SBC the RTP payload starts with a frame-count byte followed by 0x9c-sync frames.
+            if !self.le&&p.len()>14&&p[0]>>6==2{
+                let cc=(p[0]&0x0f)as usize;let mut hdr=12+cc*4;
+                if p[0]&0x10!=0&&p.len()>=hdr+4{
+                    let ext_words=u16::from_be_bytes([p[hdr+2],p[hdr+3]])as usize;hdr+=4+ext_words*4;
+                }
+                if p.len()>hdr+1&&(p[hdr]>0)&&(p[hdr+1]==bt_classic_sbc::SBC_SYNC_WORD){
+                    sbc_packets+=1;
+                    let media=&p[hdr+1..];sbc_raw.extend_from_slice(media);
+                    let mut pos=0usize;
+                    while pos+4<=media.len()&&media[pos]==bt_classic_sbc::SBC_SYNC_WORD{
+                        let flen=match bt_classic_sbc::Decoder::frame_len(&media[pos..]){Ok(x)=>x,Err(_)=>break};
+                        if flen<4||pos+flen>media.len(){break}
+                        let mut out=[0i16;bt_classic_sbc::MAX_PCM_SAMPLES];
+                        match sbc_decoder.decode(&media[pos..pos+flen],&mut out){
+                            Ok(df)=>{
+                                sbc_frames+=1;sbc_pcm.extend_from_slice(&out[..df.samples]);
+                                sbc_rate=df.config.frequency.hertz();sbc_channels=df.config.channels()as u16;
+                                pos+=df.bytes_consumed.max(flen);
+                            }
+                            Err(_)=>{sbc_errors+=1;pos+=flen}
+                        }
+                    }
+                }
+            }
             if sum["hid_report_candidate"].as_bool()!=Some(true){continue}
             if self.le&&!matches!(sum["att_opcode_name"].as_str(),Some("handle_value_notification")|Some("handle_value_indication")){continue}
             let (modifier,keys_slice)=if p.len()==7{(p[0],&p[1..7])}else if p.len()==8{(p[0],&p[2..8])}else if p.len()>=9&&p.len()<=10{(p[1],&p[3..9])}else{continue};
@@ -226,14 +443,25 @@ impl PcapAnalyzer for BluetoothAnalyzer{
         }
         let mut cleaned=String::new();
         for ch in text.chars(){if ch==char::from(8){cleaned.pop();}else if ch!=char::from(9)&&ch!=char::from(27){cleaned.push(ch)}}
-        let re=regex::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+        let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
         let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
         let mut artifact=None;
         if !cleaned.is_empty(){
             let name=format!("{}_decoded_keys.txt",self.id);
             artifact=db.store_file_artifact(session_id,"bluetooth_keyboard",&name,Some("text/plain"),cleaned.as_bytes(),json!({"packets":packets,"reports":reports.len()})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
         }
-        Ok(result(self.id,json!({"packets":packets,"hid_reports":reports.len(),"key_events":events.len(),"decoded_len":cleaned.len(),"flags":flags.len()}),json!({"packet_kinds":kinds,"l2cap_cids":cids,"att_handles":handles,"att_opcodes":opcodes,"reports":reports.into_iter().take(500).collect::<Vec<_>>() ,"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"flags":flags,"artifact":artifact,"note":"支持 HCI H4/H4_WITH_PHDR/Linux Monitor；ATT notification 与 BTHID DATA 报告按 USB boot keyboard 布局解码"})))
+        let mut sbc_artifacts=Vec::new();let mut sbc_wav_artifact=None;
+        if !sbc_raw.is_empty(){
+            if let Ok(a)=db.store_file_artifact(session_id,"bluetooth_sbc","bluetooth_a2dp.sbc",Some("audio/sbc"),&sbc_raw,json!({"packets":sbc_packets,"frames":sbc_frames,"decode_errors":sbc_errors})){sbc_artifacts.push(a)}
+        }
+        if !sbc_pcm.is_empty(){
+            let pcm_bytes=sbc_pcm.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<u8>>();
+            let wav=crate::build_wav(&pcm_bytes,if sbc_rate>0{sbc_rate}else{44100},if sbc_channels>0{sbc_channels}else{2},16);
+            if let Ok(a)=db.store_file_artifact(session_id,"bluetooth_audio","bluetooth_a2dp.wav",Some("audio/wav"),&wav,json!({"packets":sbc_packets,"frames":sbc_frames,"sample_rate":sbc_rate,"channels":sbc_channels,"pcm_samples":sbc_pcm.len()})){
+                sbc_wav_artifact=a["name"].as_str().map(|s|s.to_string());sbc_artifacts.push(a);
+            }
+        }
+        Ok(result(self.id,json!({"packets":packets,"hid_reports":reports.len(),"key_events":events.len(),"decoded_len":cleaned.len(),"flags":flags.len(),"sbc_packets":sbc_packets,"sbc_frames":sbc_frames}),json!({"packet_kinds":kinds,"l2cap_cids":cids,"att_handles":handles,"att_opcodes":opcodes,"reports":reports.into_iter().take(500).collect::<Vec<_>>() ,"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"flags":flags,"artifact":artifact,"sbc_audio":{"packets":sbc_packets,"frames":sbc_frames,"decode_errors":sbc_errors,"raw_bytes":sbc_raw.len(),"pcm_samples":sbc_pcm.len(),"sample_rate":sbc_rate,"channels":sbc_channels,"wav_artifact":sbc_wav_artifact,"artifacts":sbc_artifacts},"note":"支持 HCI H4/H4_WITH_PHDR/Linux Monitor；ATT notification 与 BTHID DATA 报告按 USB boot keyboard 布局解码；动态 L2CAP CID 上的 A2DP/RTP/SBC 会导出 .sbc 并纯 Rust 解码为 WAV"})))
     }
 }
 
@@ -243,34 +471,52 @@ impl PcapAnalyzer for UsbAnalyzer{
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-        let mut events=Vec::new();let mut text=String::new();let mut prev_keys=std::collections::BTreeSet::<u8>::new();let mut cur_modifier=0u8;
+        let mut events=Vec::new();let mut text=String::new();let mut cur_modifier=0u8;
         let mut mouse_moves=Vec::new();let mut clicks=0u64;
+        let mut key_groups=std::collections::BTreeMap::<(i64,i64,i64),(std::collections::BTreeSet<u8>,String)>::new();
+        let mut keyboard_devices=std::collections::BTreeSet::<(i64,i64)>::new();let mut mouse_devices=std::collections::BTreeSet::<(i64,i64)>::new();
         for r in rows{
             let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
             // USBPcap/usbmon: skip control/descriptor traffic; keep interrupt IN data-stage packets
-            let transfer=sum["usbpcap_transfer"].as_i64().unwrap_or(-1);
-            let endpoint=sum["usbpcap_endpoint"].as_i64().unwrap_or(-1);
+            let transfer=sum["usbpcap_transfer"].as_i64().or_else(||sum["usb_transfer_type"].as_i64()).unwrap_or(-1);
+            let endpoint=sum["usbpcap_endpoint"].as_i64().or_else(||sum["usb_endpoint"].as_i64()).unwrap_or(-1);
+            let bus=sum["usbpcap_bus"].as_i64().or_else(||sum["usb_bus"].as_i64()).unwrap_or(-1);
+            let device=sum["usbpcap_device"].as_i64().or_else(||sum["usb_device"].as_i64()).unwrap_or(-1);
+            if transfer==2{
+                // Configuration descriptors are control transfers. Scan nested interface descriptors
+                // so keyboard/mouse reports can be attributed to the right USB device instead of mixed together.
+                for i in 0..p.len().saturating_sub(8){
+                    if p[i]==9&&p[i+1]==4&&p[i+5]==3{
+                        if p[i+7]==1{keyboard_devices.insert((bus,device));}
+                        if p[i+7]==2{mouse_devices.insert((bus,device));}
+                    }
+                }
+            }
             if transfer>=0{
                 let is_interrupt=transfer==1;
                 let in_dir=endpoint<0||endpoint>=0x80;
                 if !is_interrupt||!in_dir{continue}
                 if p.len()==8&&p[0]==0x80&&(p[1]==6||p[1]==9){continue} // residual setup frames
             }
+            let devkey=(bus,device);
+            if !self.keyboard&&!mouse_devices.is_empty()&&!mouse_devices.contains(&devkey){continue}
             if self.keyboard{
                 if p.len()>=8&&p.len()<=64{
                     let modifier=p[0];let mut keys_now=std::collections::BTreeSet::new();
                     for k in &p[2..8]{if *k!=0&&*k!=1{keys_now.insert(*k);}}
                     let has_keydata=keys_now.iter().any(|k|(4u8..=101).contains(k));
-                    if has_keydata||!prev_keys.is_empty(){
+                    let state=key_groups.entry((bus,device,endpoint)).or_default();
+                    if has_keydata||!state.0.is_empty(){
+                        let typing_modifier=modifier&!0x22==0; // shift is text input; ctrl/alt/gui chords are shortcuts
                         for k in keys_now.iter(){
-                            if !prev_keys.contains(k){
-                                if let Some(ch)=hid_key_char_full(*k,modifier){text.push(ch)}
-                                events.push(json!({"packet_no":pn,"usage":format!("0x{k:02x}"),"modifier":format!("0x{modifier:02x}"),"char":hid_key_char_full(*k,modifier).map(|c|c.to_string())}));
+                            if !state.0.contains(k){
+                                if typing_modifier{if let Some(ch)=hid_key_char_full(*k,modifier){state.1.push(ch)}}
+                                events.push(json!({"packet_no":pn,"bus":bus,"device":device,"endpoint":endpoint,"usage":format!("0x{k:02x}"),"modifier":format!("0x{modifier:02x}"),"char":if typing_modifier{hid_key_char_full(*k,modifier).map(|c|c.to_string())}else{None::<String>}}));
                             }
                         }
-                        prev_keys=keys_now;cur_modifier=modifier;
-                        if !has_keydata{prev_keys.clear()}
+                        state.0=keys_now;cur_modifier=modifier;
+                        if !has_keydata{state.0.clear()}
                     }
                     let _=cur_modifier;
                 }
@@ -287,6 +533,20 @@ impl PcapAnalyzer for UsbAnalyzer{
             let _=sum;
         }
         if self.keyboard{
+            let mut group_texts=Vec::new();let mut best_score=-1i64;
+            for ((bus,device,endpoint),(_,rawtxt)) in key_groups{
+                let mut cand=String::new();
+                for ch in rawtxt.chars(){if ch==char::from(8){cand.pop();}else if ch!=char::from(9){cand.push(ch)}}
+                if cand.is_empty(){continue}
+                let printable=cand.chars().filter(|c|c.is_ascii_graphic()||*c==' '||*c=='\n').count() as i64;
+                let flagish=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{").unwrap().find_iter(&cand).count() as i64;
+                let unique=cand.chars().collect::<std::collections::BTreeSet<_>>().len() as f64;
+                let entropy=crate::shannon_entropy(cand.as_bytes());
+                let descriptor_boost=if keyboard_devices.contains(&(bus,device)){80.0}else{0.0};
+                let score=(entropy*100.0+unique*20.0+(cand.len().min(200)as f64)+descriptor_boost+flagish as f64*100000.0+printable as f64)as i64;
+                group_texts.push(json!({"bus":bus,"device":device,"endpoint":endpoint,"decoded_keys":cand,"score":score}));
+                if score>best_score{best_score=score;text=cand}
+            }
             // post-process: backspace semantics, then detect hex-typed blobs and embedded files/flags
             let mut cleaned=String::new();
             for ch in text.chars(){
@@ -314,10 +574,14 @@ impl PcapAnalyzer for UsbAnalyzer{
                 extra["hex_hint"]=json!("键盘输入内容为 hex 编码文件,可用 hex_blob 字段导出后用 compute_archive_analysis/extract_archive_entry 处理");
             }
             // direct flag scan in decoded text
-            let re=regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[^{}]{4,256}\}").unwrap();
+            let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
             let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
             if !flags.is_empty(){extra["flags"]=json!(flags)}
-            let mut detail=json!({"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"note":"boot protocol 键盘报告，边沿触发重建"});
+            let mut key_artifact=None;
+            if cleaned.len()>=4{
+                key_artifact=db.store_file_artifact(session_id,"usb_keyboard_text","usb_keyboard_decoded.txt",Some("text/plain"),cleaned.as_bytes(),serde_json::json!({"source":"usb_keyboard"})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            }
+            let mut detail=json!({"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"decoded_keys_artifact":key_artifact,"keyboard_groups":group_texts,"keyboard_devices":keyboard_devices.into_iter().map(|(b,d)|json!({"bus":b,"device":d})).collect::<Vec<_>>() ,"note":"boot protocol 键盘报告，边沿触发重建；按 USB bus/device/endpoint 分组并排除鼠标/Ctrl-Alt 快捷键噪声"});
             if let serde_json::Value::Object(m)=&extra{if !m.is_empty(){detail["analysis"]=extra}}
             Ok(result(self.id,json!({"key_events":detail["events"].as_array().map(|x|x.len()).unwrap_or(0),"decoded_len":detail["decoded_keys"].as_str().map(|x|x.len()).unwrap_or(0),"flags":detail["analysis"]["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),detail))
         }else{

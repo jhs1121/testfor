@@ -77,7 +77,7 @@ fn log_overview(db:&SessionDb,session_id:&str)->Result<ModuleResult>{
 fn topn(m:std::collections::BTreeMap<String,u64>,n:usize)->serde_json::Value{let mut v: Vec<(String,u64)>=m.into_iter().collect();v.sort_by_key(|x|std::cmp::Reverse(x.1));json!(v.into_iter().take(n).map(|(k,c)|json!({"value":k,"count":c})).collect::<Vec<_>>())}
 
 fn log_flags(db:&SessionDb,session_id:&str)->Result<ModuleResult>{
-    let re=regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[ -~]{4,256}\}").unwrap();let mut found=Vec::new();let mut seen=std::collections::BTreeSet::new();
+    let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[ -~]{4,256}\}").unwrap();let mut found=Vec::new();let mut seen=std::collections::BTreeSet::new();
     for (idx,msg,_) in rows(db,session_id)? {for m in re.find_iter(&msg){let v=m.as_str().to_string();if seen.insert(v.clone()){found.push(json!({"value":v,"log_index":idx}))}}}
     Ok(result("flags",json!({"flags":found.len()}),json!({"flags":found})))
 }

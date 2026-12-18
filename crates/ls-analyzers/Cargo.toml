@@ -18,3 +18,4 @@ base64.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 flate2.workspace = true
+bt-classic-sbc.workspace = true

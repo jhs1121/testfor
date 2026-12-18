@@ -12,10 +12,16 @@ queries=sys.argv[2].split(",") if len(sys.argv)>2 else ["ctf+pcap+writeup"]
 work=os.path.join(tmp,round_tag+"work")
 os.makedirs(work,exist_ok=True)
 seen=set();repos=[]
+gh_token=os.environ.get("GITHUB_TOKEN")
+if not gh_token:
+    try:gh_token=subprocess.check_output(["gh","auth","token"],text=True,timeout=10).strip()
+    except Exception:gh_token=""
+headers={"User-Agent":"ctf-harvest","Accept":"application/vnd.github+json"}
+if gh_token:headers["Authorization"]="Bearer "+gh_token
 for q in queries:
     try:
-        url="https://api.github.com/search/repositories?q="+urllib.parse.quote(q)+"&sort=stars&per_page=15"
-        req=urllib.request.Request(url,headers={"User-Agent":"ctf-harvest","Accept":"application/vnd.github+json"})
+        url="https://api.github.com/search/repositories?q="+urllib.parse.quote(q)+"&sort=updated&order=desc&per_page=15"
+        req=urllib.request.Request(url,headers=headers)
         d=json.loads(urllib.request.urlopen(req,timeout=25).read())
         for it in d.get("items",[]):
             fn=it["full_name"]
@@ -31,6 +37,29 @@ def rm_rf(path):
             return True
         except Exception:time.sleep(1.2)
     return False
+CAPTURE_EXTS=(".pcap",".pcapng",".cap",".btsnoop",".snoop",".log")
+def is_capture(name,raw):
+    if raw.startswith(b"btsnoop\0") or raw.startswith(b"RTSS") or raw.startswith(b"GMBU") or raw.startswith(b"\x0a\x0d\x0d\x0a") or raw[:4] in (b"\xd4\xc3\xb2\xa1",b"\xa1\xb2\xc3\xd4",b"\x4d\x3c\xb2\xa1",b"\xa1\xb2\x3c\x4d"):
+        return True
+    # GitHub HTML/blob pages, LFS pointer files, and copied plaintext traffic are not captures.
+    head=raw.lstrip()[:128].lower()
+    if head.startswith((b"<!doctype",b"<html",b"version ",b"get ",b"post ",b"http/1.")):
+        return False
+    return name.lower().endswith(CAPTURE_EXTS)
+def capture_candidates(zf,prefix="",depth=0):
+    out=[]
+    for info in zf.infolist():
+        if len(out)>=64:break
+        if info.is_dir() or info.file_size<64 or info.file_size>80*1048576:continue
+        name=prefix+info.filename
+        try:raw=zf.read(info)
+        except Exception:continue
+        if is_capture(name,raw):out.append((name,raw));continue
+        if depth==0 and raw.startswith(b"PK\x03\x04"):
+            try:
+                inner=zipfile.ZipFile(io.BytesIO(raw));out.extend(capture_candidates(inner,name+"!",1))
+            except Exception:pass
+    return out
 tested=0;ok=0;panics_total=0;flags_found=[]
 for fn in repos[:100]:
     data=None
@@ -43,12 +72,10 @@ for fn in repos[:100]:
     if not data or len(data)<1000:continue
     try:zf=zipfile.ZipFile(io.BytesIO(data))
     except Exception:continue
-    pcaps=[n for n in zf.namelist() if n.lower().endswith((".pcap",".pcapng",".cap",".btsnoop",".snoop",".log"))]
+    pcaps=capture_candidates(zf)
     if not pcaps:continue
     print(fn,"pcaps:",len(pcaps),flush=True)
-    for n in pcaps[:8]:
-        try:raw=zf.read(n)
-        except Exception:continue
+    for n,raw in pcaps[:8]:
         if len(raw)>80*1048576 or len(raw)<64:continue
         fp=os.path.join(work,"t.pcap");open(fp,"wb").write(raw)
         db=os.path.join(work,"t.db")

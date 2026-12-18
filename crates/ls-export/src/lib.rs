@@ -22,7 +22,7 @@ pub fn export_html_report(db: &SessionDb, session_id: &str, output: &std::path::
     let streams = db.list_streams(session_id).unwrap_or(json!([]));
     let artifacts = db.query_artifacts(session_id,None).unwrap_or(json!({"artifacts":[]}));
     // collect flags: dedicated flags module + scan all module data
-    let flag_re = regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[^{}]{4,256}\}").unwrap();
+    let flag_re = regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
     let alltxt = serde_json::to_string(&modules).unwrap_or_default();
     let mut flags=std::collections::BTreeSet::new();
     for m in flag_re.find_iter(&alltxt){
@@ -82,7 +82,7 @@ pub fn export_markdown_report(db:&SessionDb,session_id:&str,output:&std::path::P
 pub fn export_iocs_csv(db: &SessionDb, session_id: &str, output: &std::path::Path) -> Result<()> {
     let modules = db.load_module_results(session_id)?.to_string();
     let ip_re = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
-    let flag_re = regex::Regex::new(r"(?i)(?:flag|ctf|key)\{[ -~]{4,256}\}").unwrap();
+    let flag_re = regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[ -~]{4,256}\}").unwrap();
     let mut seen=std::collections::BTreeSet::new();
     let mut rows=String::from("type,value,source\n");
     for m in ip_re.find_iter(&modules){if seen.insert(("ip",m.as_str().to_string())){rows.push_str(&format!("ip,{},module_results\n",m.as_str()))}}

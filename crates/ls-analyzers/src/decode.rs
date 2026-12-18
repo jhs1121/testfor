@@ -193,7 +193,7 @@ fn try_rot(b: &[u8]) -> Option<(u8, Vec<u8>)> {
 }
 
 fn flag_hit(b: &[u8]) -> Option<String> {
-    let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf)\{[^{}]{4,256}\}").unwrap();
+    let re = regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
     re.find(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string())
 }
 

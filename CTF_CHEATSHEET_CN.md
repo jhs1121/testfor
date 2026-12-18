@@ -17,19 +17,19 @@ target\release\lovelyspark-clone-app.exe
 | 题型特征 | 看哪里 |
 |---|---|
 | 任何题先看 | `flags` 模块（自动正则全盘扫描）、HTML 报告 Flags 区 |
-| ping/ICMP 隐写 | `icmp` 模块：echo 字节流重组、hex 嵌套解码、长度隐写通道；`covert_channel` 补充 checksum/时序 |
-| DNS 隧道 | `tunnel` 模块：hex/base32/base64 子域名自动解码落盘 |
+| ping/ICMP 隐写 | `icmp` 模块：echo 字节流重组、hex 嵌套解码、长度隐写通道、周期垃圾字节 decycling；`covert_channel` 补充 checksum/时序 |
+| DNS/IPv6/时序隧道 | `tunnel` 模块：DNS hex/base32/base64 子域名自动解码；IPv6 FlowLabel deflate 文件/聊天重组；TCP 小包时序比特流与 56-bit VM 指令帧提取落盘 |
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
 | RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV 音频 artifact 直接可听；MPEG-TS 视频重组 .ts |
 | ICMP/字段藏图 | `icmp`+`covert_channel`：文件 magic 自动 carve 落盘（PNG/ZIP/EXE） |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
-| 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取 |
+| 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
 | 加密压缩包 | `crack_zip` op：传 db+session_id 自动收割本抓包密码候选（FTP PASS/HTTP表单/文件名），ZipCrypto+WinZipAES |
-| USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确） |
-| 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫 |
+| USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声，decoded keys 落盘 |
+| 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码 |
@@ -72,7 +72,7 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 
 **Linux `tcpdump -i any` 抓包**（linktype 113/276）已支持——遇到解析为零的先怀疑格式。
 
-**蓝牙题目文件**：直接喂 `.pcap/.pcapng`（linktype 187/197/201）或 `.btsnoop/.snoop/.log`（btsnoop H1/H4/Linux Monitor）。**NetMon `.cap`** 也直接喂 `ls-cli`，不需要先转 pcap。
+**蓝牙题目文件**：直接喂 `.pcap/.pcapng`（linktype 187/197/201）或 `.btsnoop/.snoop/.log`（btsnoop H1/H4/Linux Monitor）。键盘 HID 会自动重建文本；A2DP SBC 会同时落盘 `.sbc` 原始流和解码后的 `.wav`（44.1kHz/立体声参数自动识别）。**NetMon `.cap`** 也直接喂 `ls-cli`，不需要先转 pcap。
 
 ## WiFi / WPA 题
 - `crack_wpa` 爆破握手密码（内置弱口令字典，可传 passwords 数组或 wordlist 文件）
