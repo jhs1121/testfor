@@ -824,6 +824,24 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 if css_check(&value){continue}
                 if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
             }
+            // quoted-printable soft-break layer: strip =\r\n and =\n joins then rescan (mail traffic)
+            if payload.windows(2).any(|w|w==b"=\r"||w==b"=\n"){
+                let mut qp=Vec::with_capacity(payload.len());
+                let mut i=0usize;
+                while i<payload.len(){
+                    if payload[i]==b'='&&(payload.get(i+1)==Some(&b'\n')||(payload.get(i+1)==Some(&b'\r')&&payload.get(i+2)==Some(&b'\n'))){
+                        i+=if payload.get(i+1)==Some(&b'\r'){3}else{2};
+                    }else if payload[i]==b'='&&i+2<payload.len()&&payload[i+1].is_ascii_hexdigit()&&payload[i+2].is_ascii_hexdigit(){
+                        let hv=u8::from_str_radix(&String::from_utf8_lossy(&payload[i+1..i+3]),16).unwrap_or(61);
+                        qp.push(hv);i+=3;
+                    }else{qp.push(payload[i]);i+=1}
+                }
+                for m in re.find_iter(&qp){
+                    let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                    if css_check(&value){continue}
+                    if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"quoted-printable"}))}
+                }
+            }
         }
         // encoded-flag layer: base64/hex tokens in payloads decoded then rescanned
         use base64::Engine;
