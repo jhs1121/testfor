@@ -32,7 +32,7 @@ target\release\lovelyspark-clone-app.exe
 | 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文；UDP/2123 网鼎杯白虎 Misc-01 风格 GTP-C/echo AES-ECB 命令通道按 transaction-id 自动解密；真实 `UPF.cap` 命中 `wdflag{3111845611122011}`，真实 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}` |
 | 5G SUPI/SUCI 身份 | `fiveg_identity` 模块：扫描 TCP 重组流/原始包中的 SBI JSON/URI（`supi`、`ueId`、`supiOrSuci`、`gpsi`、`pei`），解析明文 NAS Registration Request 的 5GS mobile identity，输出加密 SUCI 和 null-scheme IMSI；自动生成 `fiveg_identity_candidates.txt` 与 Get_supi 类 `flag{IMSI数字}` 候选 |
 | PHP filter 链 oracle | `php_filter_oracle` 模块：离线重建 `php://filter` dechunk/UCS-4 iconv oracle 探测链，按 HTTP 200/500 状态码逐字节恢复任意文件；真实网鼎杯白虎 Misc-03 `0.pcapng` 从 1172 个 POST observation 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}` |
-| LTE/EPS Diameter 位置 | `diameter_location` 模块：滑窗识别 Diameter message，递归解析 `EPS-Location-Information(1496)` / `MME-Location-Information(1600)`，提取 `E-UTRAN-Cell-Global-Identity(1602)`、TAI/CGI；输出原始 hex、lower/upper hex text MD5、raw bytes MD5，覆盖网鼎杯青龙 misc01 的关键取证值 |
+| LTE/EPS Diameter 位置 | `diameter_location` 模块：滑窗识别 Diameter message，递归解析 `EPS-Location-Information(1496)` / `MME-Location-Information(1600)`，提取 `E-UTRAN-Cell-Global-Identity(1602)`、TAI/CGI；输出原始 hex、lower/upper hex text MD5、raw bytes MD5，覆盖网鼎杯青龙 misc01；公开题解的“MD5 加密”实际是 lowercase hex 字符串的 MD5 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
 | 加密压缩包 | `archive_recovery`/`crack_zip`：收割 FTP PASS/HTTP 表单/文件名/注释/`pass****` 掩码候选，四位数字掩码最多 10k 自动爆破；ZIP 伪加密 bit 自动清除，RAR/7z 密码提取；残留 ZipCrypto 导出 bkcrack known-plaintext 工作流 JSON |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声，decoded keys 落盘 |
