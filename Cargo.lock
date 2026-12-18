@@ -3036,6 +3036,7 @@ dependencies = [
  "flate2",
  "hex",
  "ls-core",
+ "ls-crypto",
  "ls-db",
  "ls-tools",
  "regex",

@@ -539,13 +539,17 @@ pub struct WiFiAnalyzer;
 impl PcapAnalyzer for WiFiAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴和 WPA 四次握手消息识别",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
-        let mut stmt=db.conn.prepare("SELECT packet_no,protocol,src,dst,summary_json FROM packets WHERE session_id=?1 AND protocol IN ('wlan_mgmt','wlan_data','eapol','wlan') ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut stmt=db.conn.prepare("SELECT packet_no,protocol,src,dst,summary_json,payload FROM packets WHERE session_id=?1 AND protocol IN ('wlan_mgmt','wlan_data','eapol','wlan') ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let mut ssids=std::collections::BTreeMap::<String,serde_json::Value>::new();let mut deauth=0u64;let mut disassoc=0u64;let mut mgmt_counts=std::collections::BTreeMap::<String,u64>::new();
         let mut handshakes=std::collections::BTreeMap::<String,serde_json::Value>::new();let mut total=0u64;
+        let mut eapol_payloads=Vec::<(i64,Vec<u8>)>::new();
+        let mut data_payloads=Vec::<(i64,Vec<u8>)>::new();
         for r in rows{
-            let (pn,proto,src,dst,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let (pn,proto,src,dst,sumtxt,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             total+=1;let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            if proto=="eapol"{eapol_payloads.push((pn,payload.clone()))}
+            if proto=="wlan_data"&&data_payloads.len()<4000{data_payloads.push((pn,payload.clone()))}
             if proto=="wlan_mgmt"{
                 let mt=sum["mgmt_type"].as_str().unwrap_or("other");*mgmt_counts.entry(mt.into()).or_insert(0)+=1;
                 if mt=="deauth"{deauth+=1}
@@ -577,7 +581,77 @@ impl PcapAnalyzer for WiFiAnalyzer{
             let crackable=msgs.contains(&1)&&msgs.contains(&2);
             hs_out.push(json!({"pair":pair,"messages":msgs,"crackable_m1_m2":crackable,"frame_count":e["frames"].as_array().map(|x|x.len()).unwrap_or(0)}));
         }
-        Ok(result("wifi",json!({"wlan_packets":total,"ssids":ssids.len(),"handshake_pairs":hs_out.len(),"deauth":deauth}),json!({"ssids":ssids.values().collect::<Vec<_>>() ,"mgmt_counts":mgmt_counts,"deauth":deauth,"disassoc":disassoc,"wpa_handshakes":hs_out,"note":"有 M1+M2 的握手可用 hashcat 22000/2500 格式离线爆破，转换需外部工具"})))
+        // auto WPA decrypt: weak-password crack + frame decryption, decrypted blob stored as artifact for the post-pass flag scan
+        let mut wpa_auto=serde_json::Value::Null;
+        if !eapol_payloads.is_empty()&&!data_payloads.is_empty(){
+            struct Hs{pn:i64,src:String,dst:String,keyinfo:u16,replay:u64,nonce:Vec<u8>,mic:Vec<u8>,eapol:Vec<u8>}
+            let mut m1s=Vec::new();let mut m2s=Vec::new();
+            let macstr=|b:&[u8]|->String{b.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join(":")};
+            for (pn,frame) in &eapol_payloads{
+                if frame.len()<24+8+99{continue}
+                let fc=u16::from_le_bytes([frame[0],frame[1]]);
+                let tods=fc&0x0100!=0;let fromds=fc&0x0200!=0;
+                let subtype=(fc>>4)&15;
+                let hdrlen=if tods&&fromds{30}else{24};let qos=if subtype&0x8!=0{2}else{0};
+                let off=hdrlen+qos;
+                if frame.len()<off+8+99||!(frame[off]==0xaa&&frame[off+1]==0xaa){continue}
+                if u16::from_be_bytes([frame[off+6],frame[off+7]])!=0x888e{continue}
+                let base=off+8;
+                if frame[base+1]!=3{continue}
+                let keyinfo=u16::from_be_bytes([frame[base+5],frame[base+6]]);
+                let replay=u64::from_be_bytes(frame[base+9..base+17].try_into().unwrap_or([0;8]));
+                let nonce=frame[base+17..base+49].to_vec();
+                let mic=frame[base+81..base+97].to_vec();
+                let elen=4+u16::from_be_bytes([frame[base+2],frame[base+3]]) as usize;
+                let end=(base+elen).min(frame.len());
+                let hs=Hs{pn:*pn,src:macstr(&frame[10..16]),dst:macstr(&frame[4..10]),keyinfo,replay,nonce,mic,eapol:frame[base..end].to_vec()};
+                let ack=keyinfo&0x0080!=0;let mic_set=keyinfo&0x0100!=0;
+                let nz=hs.nonce.iter().all(|b|*b==0);
+                if ack&&!mic_set{m1s.push(hs)}else if !ack&&mic_set&&!nz{m2s.push(hs)}
+            }
+            let weak=["Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000"];
+            let mut ssid_by_bssid=std::collections::BTreeMap::<String,String>::new();
+            for e in ssids.values(){
+                if let (Some(ssid),Some(arr))=(e["ssid"].as_str(),e["bssids"].as_array()){
+                    for b in arr{if let Some(bstr)=b.as_str(){ssid_by_bssid.insert(bstr.to_string(),ssid.to_string());}}
+                }
+            }
+            let macb=|s:&str|->Vec<u8>{s.split(':').filter_map(|h|u8::from_str_radix(h,16).ok()).collect()};
+            let flagre=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+            'outer: for m2 in &m2s{
+                let m1=m1s.iter().find(|m1|m1.replay==m2.replay&&(m1.src==m2.dst||m1.dst==m2.dst)).or_else(||m1s.iter().find(|m1|m1.src==m2.dst||m1.dst==m2.dst));
+                let Some(m1)=m1 else{continue};
+                let ap=if m1.keyinfo&0x0080!=0{&m1.src}else{&m2.dst};
+                let client=if ap==&m1.src{&m1.dst}else{&m2.src};
+                let Some(essid)=ssid_by_bssid.get(ap).cloned().or_else(||ssids.keys().next().cloned()) else{continue};
+                let mut eapol=m2.eapol.clone();
+                if eapol.len()>=97{for i in 81..97{eapol[i]=0}}
+                let aa=macb(ap);let sa=macb(client);
+                if aa.len()!=6||sa.len()!=6{continue}
+                for pw in &weak{
+                    if ls_crypto::wpa_try_password(pw,&essid,&aa,&sa,&m1.nonce,&m2.nonce,&eapol,&m2.mic){
+                        let pmk=ls_crypto::wpa_pmk(pw,&essid);
+                        let ptk=ls_crypto::wpa_ptk(&pmk,&aa,&sa,&m1.nonce,&m2.nonce);
+                        let tk=ptk[32..48].to_vec();
+                        let mut decrypted_count=0usize;let mut dec_bytes=Vec::new();let mut hits=Vec::new();
+                        for (_pn,frame) in &data_payloads{
+                            if let Some((dec,_etype))=ls_crypto::wpa_ccmp_decrypt(frame,&tk).or_else(||ls_crypto::wpa_tkip_decrypt(frame,&tk)){
+                                decrypted_count+=1;
+                                if let Some(m)=flagre.find(&dec){hits.push(String::from_utf8_lossy(m.as_bytes()).to_string())}
+                                if dec_bytes.len()<1024*1024{dec_bytes.extend_from_slice(&dec)}
+                            }
+                        }
+                        let mut artifact=None;
+                        if decrypted_count>0&&dec_bytes.len()>=32{
+                            artifact=db.store_file_artifact(session_id,"wpa_decrypted","wpa_decrypted_stream.bin",Some("application/octet-stream"),&dec_bytes,serde_json::json!({"essid":essid,"password":pw})).ok();
+                        }
+                        wpa_auto=json!({"cracked_password":pw,"essid":essid,"decrypted_frames":decrypted_count,"total_data_frames":data_payloads.len(),"flags":hits,"artifact":artifact,"note":"decrypt_wpa op 可导出完整 pcap"});
+                        break 'outer;
+                    }
+                }
+            }
+        }
+                Ok(result("wifi",json!({"wlan_packets":total,"ssids":ssids.len(),"handshake_pairs":hs_out.len(),"deauth":deauth,"wpa_auto_decrypted":wpa_auto["decrypted_frames"].as_u64().unwrap_or(0)}),json!({"ssids":ssids.values().collect::<Vec<_>>() ,"mgmt_counts":mgmt_counts,"deauth":deauth,"disassoc":disassoc,"wpa_handshakes":hs_out,"wpa_auto":wpa_auto,"note":"有 M1+M2 的握手可用 hashcat 22000/2500 格式离线爆破，转换需外部工具"})))
     }
 }
 

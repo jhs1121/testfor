@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 ls-core = { path = "../ls-core" }
 ls-db = { path = "../ls-db" }
+ls-crypto = { path = "../ls-crypto" }
 ls-tools = { path = "../ls-tools" }
 serde.workspace = true
 serde_json.workspace = true
