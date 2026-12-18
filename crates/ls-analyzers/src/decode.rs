@@ -158,6 +158,40 @@ fn try_zlib(b: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+fn try_rot(b: &[u8]) -> Option<(u8, Vec<u8>)> {
+    // caesar/rot13 brute force — only apply when input is mostly alpha+space (encoded english text)
+    if b.len() < 16 || b.len() > 512 * 1024 { return None }
+    let alphaish = b.iter().filter(|x| x.is_ascii_alphabetic() || **x == b' ' || (**x as u32)==10 || x.is_ascii_digit() || **x == b'_' || **x == b'{' || **x == b'}').count();
+
+    if alphaish * 4 < b.len() * 3 { return None }
+    let eng = [(b't', 9.1f64), (b'e', 10.2), (b'a', 8.0), (b'o', 7.5), (b'i', 7.0), (b'n', 6.7), (b' ', 16.0)];
+    let mut best: Option<(u8, f64)> = None;
+    let mut best_out = Vec::new();
+    for rot in 1u8..26 {
+        let dec: Vec<u8> = b.iter().map(|x| {
+            if x.is_ascii_uppercase() { (*x - b'A' + rot) % 26 + b'A' }
+            else if x.is_ascii_lowercase() { (*x - b'a' + rot) % 26 + b'a' }
+            else { *x }
+        }).collect();
+        let mut sc = 0.0;
+        let n = dec.len() as f64;
+        for (ch, freq) in &eng {
+            let cnt = dec.iter().filter(|c| c.to_ascii_lowercase() == *ch || (*ch == b' ' && **c == b' ')).count() as f64;
+            sc -= (cnt / n * 100.0 - freq).abs();
+        }
+        sc += if flag_hit(&dec).is_some() { 30.0 } else { 0.0 };
+        // common word bonus
+        let low: Vec<u8> = dec.iter().map(|c| c.to_ascii_lowercase()).collect();
+        for w in [b"the" as &[u8], b"and", b"flag", b"ctf", b"pass", b"you", b"ing"] {
+            sc += low.windows(w.len()).filter(|win| *win == w).count() as f64 * 0.8;
+        }
+        if best.map(|(_, bs)| sc > bs).unwrap_or(true) { best = Some((rot, sc)); best_out = dec; }
+    }
+    // require positive quality — random rotations score low
+    if let Some((rot, sc)) = best { if sc > 6.0 { return Some((rot, best_out)) } }
+    None
+}
+
 fn flag_hit(b: &[u8]) -> Option<String> {
     let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf)\{[^{}]{4,256}\}").unwrap();
     re.find(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string())
@@ -206,6 +240,10 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
                 let mut c = chain.clone(); c.push(format!("xorrep_{kh}"));
                 stack.push((dec, c, depth + 1));
             }
+        }
+        if let Some((rot, dec)) = try_rot(&cur) {
+            let mut c = chain.clone(); c.push(format!("rot{rot}"));
+            stack.push((dec, c, depth + 1));
         }
         if let Some(dec) = try_zlib(&cur) {
             let mut c = chain.clone(); c.push("zlib".into());
