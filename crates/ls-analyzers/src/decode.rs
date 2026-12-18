@@ -970,7 +970,7 @@ fn try_rot(b: &[u8]) -> Option<(u8, Vec<u8>)> {
 
 fn flag_hit(b: &[u8]) -> Option<String> {
     static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[^{}]{4,256}\}").unwrap());
+    let re = RE.get_or_init(|| regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap());
     re.find(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string())
 }
 

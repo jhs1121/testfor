@@ -657,7 +657,7 @@ impl PcapAnalyzer for WiFiAnalyzer{
                 }
             }
             let macb=|s:&str|->Vec<u8>{s.split(':').filter_map(|h|u8::from_str_radix(h,16).ok()).collect()};
-            let flagre=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+            let flagre=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
             'outer: for m2 in &m2s{
                 let m1=m1s.iter().find(|m1|m1.replay==m2.replay&&(m1.src==m2.dst||m1.dst==m2.dst)).or_else(||m1s.iter().find(|m1|m1.src==m2.dst||m1.dst==m2.dst));
                 let Some(m1)=m1 else{continue};

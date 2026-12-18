@@ -387,7 +387,7 @@ impl PcapAnalyzer for GtpAnalyzer{
         }
         let mut out_flows=Vec::new();
         let mut saved=0usize;
-        let flag_re=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+        let flag_re=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
         for ((isrc,idst,proto,sp,dp),chunks) in &flows{
             let mut data=Vec::new();
             for c in chunks{data.extend_from_slice(c)}

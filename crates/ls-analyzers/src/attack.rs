@@ -3,7 +3,7 @@ use ls_db::SessionDb;
 use serde_json::json;
 use crate::{lossy_preview,result,PcapAnalyzer};
 
-fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>)>>{
+fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>,String,i64,String,i64)>>{
     let streams=db.list_streams(session_id)?;let mut out=Vec::new();
     let req_re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+([^\s]+)\s+HTTP/").unwrap();
     if let Some(arr)=streams.as_array(){for s in arr{
@@ -16,7 +16,12 @@ fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>)
         let req=dirs[req_dir].clone();let resp=dirs[server_dir].clone();let text=lossy_preview(&req,131072);
         let first=text.split("\r\n").next().unwrap_or("");
         let looks_http=req_re.is_match(&text)||first.split_whitespace().last().map(|x|x.starts_with("HTTP/")).unwrap_or(false)||s["port_a"].as_i64()==Some(80)||s["port_b"].as_i64()==Some(80)||s["port_a"].as_i64()==Some(8080)||s["port_b"].as_i64()==Some(8080);
-        if looks_http&&!text.is_empty(){out.push((sid,text,resp))}
+        if looks_http&&!text.is_empty(){
+            let endpoint_a=s["endpoint_a"].as_str().unwrap_or("").to_string();let port_a=s["port_a"].as_i64().unwrap_or(0);
+            let endpoint_b=s["endpoint_b"].as_str().unwrap_or("").to_string();let port_b=s["port_b"].as_i64().unwrap_or(0);
+            let (client,client_port,server,server_port)=if req_dir==0{(endpoint_a,port_a,endpoint_b,port_b)}else{(endpoint_b,port_b,endpoint_a,port_a)};
+            out.push((sid,text,resp,client,client_port,server,server_port))
+        }
     }}
     Ok(out)
 }
@@ -28,7 +33,7 @@ impl PcapAnalyzer for RegexAttackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Attack,description:self.label,default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let re=regex::Regex::new(self.pattern).unwrap();let mut hits=Vec::new();
-        for (sid,text,_) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"match":m.as_str(),"context":context(&text,m.start())}))}}
+        for (sid,text,_,client,client_port,server,server_port) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}}
         Ok(result(self.id,json!({"hits":hits.len()}),json!({"hits":hits})))
     }
 }
@@ -78,7 +83,7 @@ impl PcapAnalyzer for UploadSpoofAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"upload_spoof",name:"上传伪装",group:AnalyzerGroup::Attack,description:"multipart 上传、双扩展名、危险脚本扩展和 Content-Type 异常",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let re=regex::Regex::new(r#"(?i)(multipart/form-data|filename="[^"]*(?:\.php|\.jsp|\.asp|\.aspx|\.exe|\.sh|\.py)[^"]*")"#).unwrap();let mut hits=Vec::new();
-        for (sid,text,_) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"match":m.as_str(),"context":context(&text,m.start())}))}}
+        for (sid,text,_,client,client_port,server,server_port) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}}
         Ok(result("upload_spoof",json!({"hits":hits.len()}),json!({"hits":hits})))
     }
 }
@@ -88,12 +93,12 @@ impl PcapAnalyzer for WebBruteforceAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"web_brute_force",name:"Web 爆破",group:AnalyzerGroup::Attack,description:"登录路径的重复 POST/401/403 行为",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut by_stream=Vec::new();
-        for (sid,text,resp) in http_requests(db,session_id)?{
+        for (sid,text,resp,client,client_port,server,server_port) in http_requests(db,session_id)?{
             let lower=text.to_ascii_lowercase();
             if lower.contains("login")||lower.contains("password")||lower.contains("signin"){
                 let posts=text.matches("POST ").count()+text.matches("post ").count();
                 let denied=String::from_utf8_lossy(&resp).matches(" 401").count()+String::from_utf8_lossy(&resp).matches(" 403").count();
-                if posts>0||denied>0{by_stream.push(json!({"stream_id":sid,"posts":posts,"denied":denied,"preview":text.chars().take(300).collect::<String>()}))}
+                if posts>0||denied>0{by_stream.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"posts":posts,"denied":denied,"preview":text.chars().take(300).collect::<String>()}))}
             }
         }
         Ok(result("web_brute_force",json!({"streams":by_stream.len()}),json!({"streams":by_stream})))
@@ -105,7 +110,7 @@ impl PcapAnalyzer for ScannerAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"scanner",name:"扫描器识别",group:AnalyzerGroup::Attack,description:"Nmap/sqlmap/nikto/acunetix/nuclei/dirsearch 等 UA 或路径特征",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let re=regex::Regex::new(r"(?i)(sqlmap|nmap|nikto|acunetix|nuclei|dirsearch|gobuster|wpscan|masscan|zgrab)").unwrap();let mut hits=Vec::new();
-        for (sid,text,_) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"match":m.as_str(),"context":context(&text,m.start())}))}}
+        for (sid,text,_,client,client_port,server,server_port) in http_requests(db,session_id)?{for m in re.find_iter(&text).take(20){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}}
         Ok(result("scanner",json!({"hits":hits.len()}),json!({"hits":hits})))
     }
 }
@@ -183,8 +188,8 @@ impl PcapAnalyzer for SqliAnalyzer{
         let blind_re=regex::Regex::new(r"(?i)ascii\(substr\((.*),\s*(\d+)\s*,\s*1\s*\)\)\s*>\s*(\d+)").unwrap();
         let len_re=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();let space_re=regex::Regex::new(r"\s+").unwrap();
         let mut hits=Vec::new();let mut observations=Vec::new();
-        for (sid,text,resp) in http_requests(db,session_id)?{
-            for m in re.find_iter(&text).take(10){hits.push(json!({"stream_id":sid,"match":m.as_str(),"context":context(&text,m.start())}))}
+        for (sid,text,resp,client,client_port,server,server_port) in http_requests(db,session_id)?{
+            for m in re.find_iter(&text).take(10){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}
             let first=text.split("\r\n").next().unwrap_or("");let parts=first.split_whitespace().collect::<Vec<_>>();if parts.len()<2{continue}
             let url=url_decode(parts[1]);
             let resp_text=String::from_utf8_lossy(&resp).to_string();
@@ -229,7 +234,7 @@ fn infer_blind_sqli(obs:&[(i64,String,u32,u32,u64)])->serde_json::Value{
         for (threshold,is_true) in tests{if is_true{lower=lower.max(threshold+1)}else{upper=upper.min(threshold)}}
         if lower<=upper{let value=if lower==upper{lower}else{(lower+upper)/2};if (32..=126).contains(&value){let ch=(value as u8) as char;let e=extractions.entry(expr).or_default();e.0.push(json!({"position":pos,"char":ch,"ascii":value,"lower":lower,"upper":upper,"exact":lower==upper}));e.1.push(ch)}}
     }
-    let flag_re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[ -~]{4,256}\}").unwrap();
+    let flag_re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
     let mut flags=Vec::new();let mut extraction_json=Vec::new();
     for (expr,(positions,text)) in extractions{
         let found=flag_re.find_iter(&text).map(|m|m.as_str().to_string()).collect::<Vec<_>>();flags.extend(found.clone());

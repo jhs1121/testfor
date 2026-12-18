@@ -512,7 +512,7 @@ impl PcapAnalyzer for BluetoothAnalyzer{
         }
         let mut cleaned=String::new();
         for ch in text.chars(){if ch==char::from(8){cleaned.pop();}else if ch!=char::from(9)&&ch!=char::from(27){cleaned.push(ch)}}
-        let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+        let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
         let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
         let mut artifact=None;
         if !cleaned.is_empty(){
@@ -643,7 +643,7 @@ impl PcapAnalyzer for UsbAnalyzer{
                 extra["hex_hint"]=json!("键盘输入内容为 hex 编码文件,可用 hex_blob 字段导出后用 compute_archive_analysis/extract_archive_entry 处理");
             }
             // direct flag scan in decoded text
-            let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+            let re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
             let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
             if !flags.is_empty(){extra["flags"]=json!(flags)}
             let mut key_artifact=None;

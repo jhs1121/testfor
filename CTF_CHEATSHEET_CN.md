@@ -25,8 +25,8 @@ target\release\lovelyspark-clone-app.exe
 | 跨流量密码题 | `flags` 跨 artifact/UDP/DNS 关联：manifest hex key + Base64 密文 XOR、三份 Base64 shares XOR、缺失块 XOR parity 重建、Base64 key halves 校验 SHA-256 后 AES-GCM 解密 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
-| RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg` |
-| ICMP/字段藏图 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片 |
+| RTP/VoIP 语音/调制题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg`；RFC2833 telephone-event 自动提取按键序列；Bell103 300 baud FSK 自动解调文本，结合 SIP 电话号码+DTMF access code 自动 XOR 解 flag（真实 KernelCon VoIP 命中 `kernel{bda5f253a372c85d5e537f4998a80417}`） |
+| ICMP/字段藏图/加密传输 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片；UDP 聊天泄露 Base64 AES key/IV + ICMP data AES-CBC 密文（Pentathon Last Transmission 类）自动解密出图片/文本 |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
 | 文件拼接/假加密/内嵌文件 | 数字 artifact `1,2,3` 自动按序拼接；缺失 `PK`/ZIP local usize 修复；串联 ZIP 拆 prefix/后续嵌入包；JPG 尾嵌 PNG/ZIP/EXE/PDF/7z/RAR carving；真实网鼎杯白虎 Misc-04 已从 `1/2/3` 端到端恢复两段图片 flag |
 | 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文；UDP/2123 网鼎杯白虎 Misc-01 风格 GTP-C/echo AES-ECB 命令通道按 transaction-id 自动解密；真实 `UPF.cap` 命中 `wdflag{3111845611122011}`，真实 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}` |
@@ -39,7 +39,7 @@ target\release\lovelyspark-clone-app.exe
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
-| Webshell | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码 |
+| Webshell/攻击 IP | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码；命中现在带 client/server IP 与端口归因，真实网鼎杯青龙 Misc-03 `c.pcap` 可定位 `hacker.php` 上传者 `39.168.5.60` |
 | SMB 加密 | `derive_smb3_keys` + `decrypt_smb2` |
 | Kerberos | `kerberos` 模块：TCP 88 跨分片重组，kerberoast hashcat 格式自动出 |
 | NTLM | `export_ntlm_hashcat`：hashcat 5600 直接喂 |
