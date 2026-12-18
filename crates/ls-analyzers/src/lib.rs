@@ -689,6 +689,8 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
         let mut icmpids=BTreeMap::<String,Vec<u8>>::new();
         let mut icmpseqs=BTreeMap::<String,Vec<u8>>::new();
         let mut times=BTreeMap::<String,Vec<i64>>::new();
+        let mut plfirst=BTreeMap::<String,Vec<u8>>::new();
+        let mut pllast=BTreeMap::<String,Vec<u8>>::new();
         let mut total=0usize;
         for row in rows {
             let (pno,ts,src,dst,proto,tcp_seq,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
@@ -705,7 +707,11 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
                 if let Some(c)=sum["icmp_checksum"].as_u64(){cksums.entry(key.clone()).or_default().push((c&0xff) as u8)}
                 if let Some(i)=sum["icmp_id"].as_u64(){icmpids.entry(key.clone()).or_default().push((i&0xff) as u8)}
                 if let Some(q)=sum["icmp_seq"].as_u64(){icmpseqs.entry(key.clone()).or_default().push((q&0xff) as u8)}
-                if sum["icmp_type"].as_u64()==Some(8){times.entry(key).or_default().push(ts)}
+                if sum["icmp_type"].as_u64()==Some(8){times.entry(key.clone()).or_default().push(ts)}
+            }
+            if (proto=="udp"||proto=="tcp")&&!payload.is_empty(){
+                plfirst.entry(key.clone()).or_default().push(payload[0]);
+                pllast.entry(key.clone()).or_default().push(*payload.last().unwrap());
             }
             let _=pno;let _=payload;
         }
@@ -747,6 +753,8 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
         try_decode(&cksums,"icmp_checksum_low_byte",&mut channels,db,session_id);
         try_decode(&icmpids,"icmp_id_low_byte",&mut channels,db,session_id);
         try_decode(&icmpseqs,"icmp_seq_low_byte",&mut channels,db,session_id);
+        try_decode(&plfirst,"payload_first_byte",&mut channels,db,session_id);
+        try_decode(&pllast,"payload_last_byte",&mut channels,db,session_id);
         // timing channel: icmp flows with two distinct inter-arrival clusters -> bits
         let mut timing=Vec::new();
         for (key,tss) in &times{
