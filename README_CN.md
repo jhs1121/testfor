@@ -22,6 +22,7 @@
 - 工业协议：Modbus TCP 完整 MBAP/功能码/寄存器值/异常解析；S7 ROSCTR/读写任务；IEC104 ASDU 类型/控制命令。
 - 压缩包：RAR/ZIP/TAR/TAR.GZ/GZIP/7z。ZIP 支持加密检测与 WinZip AES 解密；`crack_zip` 内置字典爆破（实测：FTP 流量中 flag.zip 用 FTP 密码一次解出 DASCTF flag）。
 - USB HID：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），鼠标 dx/dy/按键解析；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
+- Bluetooth HCI：HCI H4/H4-with-PHDR/Linux Monitor 与 btsnoop(H1/H4/Linux Monitor) 解析；L2CAP CID/ATT handle 统计，BTHID DATA 与 BLE ATT notification 键盘报告（含紧凑 7 字节报告）自动按键重建并落盘 decoded keys。
 - operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
@@ -168,7 +169,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
 9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
 10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；游戏/医疗/部分无线协议多数仍是识别级。
-11. 已验证 linktype：Ethernet(1)、raw IP(101/228/229)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、usbmon(189/220)、USBPcap(249)。ICMP 隐写支持 echo 字节流重组+hex 嵌套解码+长度隐写通道+loopback 成对去重（真实样本自动恢复 flag{5217a99f...}、zip 内 flag{053395a7...}、icmp5 长度通道 flag{a3eb9176...}）。
+11. 已验证 linktype：Ethernet(1)、raw IP(101/228/229)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、Bluetooth HCI H4(187)/Linux Monitor(197)/H4-with-PHDR(201)、BLE LL(251/256)、usbmon(189/220)、USBPcap(249)。另支持 btsnoop(H1/H4/Linux Monitor) 和 Microsoft Network Monitor 1.x/2.x `.cap`。ICMP 隐写支持 echo 字节流重组+hex 嵌套解码+长度隐写通道+loopback 成对去重（真实样本自动恢复 flag{5217a99f...}、zip 内 flag{053395a7...}、icmp5 长度通道 flag{a3eb9176...}）。
 12. 侧信道隐写检测（covert_channel 模块）：IP id/TTL/TCP seq/ICMP checksum/ICMP id+seq 低字节通道与 ICMP echo 时序二进制通道，带自然噪声过滤（递增计数器/常量字段/长重复串）。命中为提示性质，需人工确认。
 13. DNS 隧道重组支持 hex/base32/base64 编码子域名，自动解码并落盘 artifact。
 14. HTTP 提取含 User-Agent/Content-Type/Referer/请求体，gzip 压缩请求体自动解压；协议关键词识别不受标准端口限制（如 12345 端口的 RDP mstshash）。

@@ -14,9 +14,140 @@ pub fn parse_capture(path: &std::path::Path) -> Result<CaptureData> {
     }
     if data.starts_with(&[0x0a, 0x0d, 0x0d, 0x0a]) {
         parse_pcapng(&data)
+    } else if data.starts_with(b"btsnoop\0") {
+        parse_btsnoop(&data)
+    } else if data.starts_with(b"RTSS") || data.starts_with(b"GMBU") {
+        parse_netmon(&data)
     } else {
         parse_pcap(&data)
     }
+}
+
+fn unix_time_ns(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16, msec: u16) -> i64 {
+    let y = year as i64;
+    let m = month as i64;
+    let d = day as i64;
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86_400_000_000_000 + (hour as i64) * 3_600_000_000_000 + (minute as i64) * 60_000_000_000 + (second as i64) * 1_000_000_000 + (msec as i64) * 1_000_000
+}
+
+fn netmon_linktype(network: u16) -> Option<u32> {
+    if (network & 0xf000) == 0xe000 { return Some((network & 0x0fff) as u32); }
+    match network {
+        0 | 1 => Some(1),
+        6 => Some(105),
+        7 | 8 | 9 => Some(101),
+        _ => None,
+    }
+}
+
+fn parse_btsnoop(data: &[u8]) -> Result<CaptureData> {
+    if data.len() < 16 { return Err(CoreError::Parse("truncated btsnoop header".into())); }
+    let version = u32::from_be_bytes(data[8..12].try_into().unwrap());
+    let datalink = u32::from_be_bytes(data[12..16].try_into().unwrap());
+    if version != 1 { return Err(CoreError::Parse(format!("unsupported btsnoop version {version}"))); }
+    if !matches!(datalink,1001|1002|2001) { return Err(CoreError::Parse(format!("unsupported btsnoop datalink {datalink}"))); }
+    let mut off=16usize;let mut packets=Vec::new();
+    while off+24<=data.len(){
+        let orig_len=u32::from_be_bytes(data[off..off+4].try_into().unwrap());
+        let incl_len=u32::from_be_bytes(data[off+4..off+8].try_into().unwrap());
+        let flags=u32::from_be_bytes(data[off+8..off+12].try_into().unwrap());
+        let ts_sym=i64::from_be_bytes(data[off+16..off+24].try_into().unwrap());
+        off+=24;
+        let end=off.saturating_add(incl_len as usize);
+        if end>data.len(){break}
+        let body=&data[off..end];off=end;
+        let direction=Some((flags&1)^1); // normalize to the phdr convention: 1=host->controller, 0=controller->host
+        let mut p=match datalink{
+            1001=>{
+                let typ=if flags&2!=0{if direction==Some(1){1}else{4}}else{2};
+                parse_hci_packet(typ,body,direction,None)
+            }
+            1002=>if body.is_empty(){PacketRecord{protocol:"bluetooth".into(),payload:Vec::new(),summary:json!({"error":"empty hci h4"}),..Default::default()}}else{parse_hci_packet(body[0],&body[1..],direction,None)}
+            2001=>{
+                let adapter=(flags>>16) as u16;let opcode=(flags&0xffff) as u16;
+                let (typ,dir)=match opcode{2=>(1,Some(1)),3=>(4,Some(0)),4=>(2,Some(1)),5=>(2,Some(0)),6=>(3,Some(1)),7=>(3,Some(0)),_=>(0,None)};
+                if typ==0{PacketRecord{protocol:"bluetooth_monitor".into(),payload:body.to_vec(),summary:json!({"adapter":adapter,"monitor_opcode":opcode}),..Default::default()}}else{parse_hci_packet(typ,body,dir,Some(adapter))}
+            }
+            _=>unreachable!(),
+        };
+        p.packet_no=packets.len() as u64+1;
+        p.ts_ns=ts_sym.saturating_sub(0x00dcddb30f2f8000i64).saturating_mul(1000);
+        p.captured_len=incl_len;
+        p.original_len=orig_len;
+        p.linktype=match datalink{1001=>187,1002=>201,2001=>197,_=>0};
+        p.raw_frame=body.to_vec();
+        p.summary["btsnoop"]=json!({"datalink":datalink,"flags":flags});
+        packets.push(p);
+    }
+    if packets.is_empty(){return Err(CoreError::Parse("no btsnoop packets decoded".into()))}
+    Ok(CaptureData{linktype:match datalink{1001=>187,1002=>201,2001=>197,_=>0},packets,metadata:json!({"format":"btsnoop","datalink":datalink})})
+}
+
+fn parse_netmon(data: &[u8]) -> Result<CaptureData> {
+    if data.len() < 128 { return Err(CoreError::Parse("truncated NetMon header".into())); }
+    let u16le = |off: usize| u16::from_le_bytes([data[off], data[off + 1]]);
+    let u32le = |off: usize| u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+    let u64le = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+    let major = data[5];
+    let minor = data[4];
+    if major != 1 && major != 2 { return Err(CoreError::Parse(format!("unsupported NetMon major version {major}"))); }
+    let header_network = u16le(6);
+    let start_ns = unix_time_ns(u16le(8), u16le(10), u16le(14), u16le(16), u16le(18), u16le(20), u16le(22));
+    let table_off = u32le(24) as usize;
+    let table_len = u32le(28) as usize;
+    if table_len == 0 || table_len % 4 != 0 || table_off.checked_add(table_len).map(|x| x > data.len()).unwrap_or(true) {
+        return Err(CoreError::Parse("invalid NetMon frame table".into()));
+    }
+    let mut packets = Vec::new();
+    let trailer_len = if major == 2 && minor >= 1 { if minor == 1 { 2 } else if minor == 2 { 6 } else { 15 } } else { 0 };
+    for i in 0..table_len / 4 {
+        let rec_off = u32::from_le_bytes(data[table_off + i * 4..table_off + i * 4 + 4].try_into().unwrap()) as usize;
+        let (ts_delta, orig_len, incl_len, hdr_len) = if major == 1 {
+            if rec_off + 8 > data.len() { continue; }
+            (u32::from_le_bytes(data[rec_off..rec_off + 4].try_into().unwrap()) as u64 * 1_000_000,
+             u16::from_le_bytes([data[rec_off + 4], data[rec_off + 5]]) as u32,
+             u16::from_le_bytes([data[rec_off + 6], data[rec_off + 7]]) as u32, 8usize)
+        } else {
+            if rec_off + 16 > data.len() { continue; }
+            (u64le(&data[rec_off..rec_off + 8]).saturating_mul(1_000),
+             u32::from_le_bytes(data[rec_off + 8..rec_off + 12].try_into().unwrap()),
+             u32::from_le_bytes(data[rec_off + 12..rec_off + 16].try_into().unwrap()), 16usize)
+        };
+        let frame_end = rec_off.checked_add(hdr_len).and_then(|x| x.checked_add(incl_len as usize)).unwrap_or(usize::MAX);
+        if frame_end > data.len() { continue; }
+        let frame = &data[rec_off + hdr_len..frame_end];
+        let mut network = header_network;
+        let mut ts_ns = start_ns.saturating_add(ts_delta as i64);
+        if trailer_len > 0 && frame_end + trailer_len <= data.len() {
+            network = u16::from_le_bytes([data[frame_end], data[frame_end + 1]]);
+            if trailer_len >= 15 {
+                let filetime = u64le(&data[frame_end + 6..frame_end + 14]);
+                if filetime >= 116_444_736_000_000_000 { ts_ns = (filetime - 116_444_736_000_000_000).saturating_mul(100) as i64; }
+            }
+        }
+        let Some(linktype) = netmon_linktype(network) else {
+            let mut p = PacketRecord { protocol: "netmon_meta".into(), payload: frame.to_vec(), summary: json!({"netmon_network": network}), ..Default::default() };
+            p.packet_no = packets.len() as u64 + 1; p.ts_ns = ts_ns; p.captured_len = incl_len; p.original_len = orig_len; p.linktype = 0; p.raw_frame = frame.to_vec(); packets.push(p); continue;
+        };
+        let mut p = parse_frame(frame, linktype).unwrap_or_default();
+        p.packet_no = packets.len() as u64 + 1;
+        p.ts_ns = ts_ns;
+        p.captured_len = incl_len;
+        p.original_len = orig_len;
+        p.linktype = linktype;
+        p.raw_frame = frame.to_vec();
+        p.summary["netmon"] = json!({"version": format!("{major}.{minor}"), "network": network, "frame_offset": rec_off});
+        packets.push(p);
+    }
+    if packets.is_empty() { return Err(CoreError::Parse("no NetMon packets decoded".into())); }
+    Ok(CaptureData { linktype: netmon_linktype(header_network).unwrap_or(0), packets, metadata: json!({"format": "netmon", "version": format!("{major}.{minor}")}) })
 }
 
 fn parse_pcap(data: &[u8]) -> Result<CaptureData> {
@@ -163,6 +294,95 @@ fn parse_frame_ethpayload(body:&[u8],proto:u16)->Result<PacketRecord>{
     }
 }
 
+fn parse_hci_packet(typ:u8, body:&[u8], direction:Option<u32>, adapter:Option<u16>)->PacketRecord{
+    let mut summary=json!({"hci_type":typ,"direction":direction});
+    if let Some(a)=adapter{summary["adapter"]=json!(a)}
+    let mut protocol="bluetooth".to_string();
+    let mut payload=body.to_vec();
+    match typ{
+        1=>{
+            summary["hci_kind"]=json!("command");
+            if body.len()>=3{
+                let op=u16::from_le_bytes([body[0],body[1]]);
+                let plen=body[2] as usize;
+                summary["command_opcode"]=json!(format!("0x{op:04x}"));
+                summary["command_param_len"]=json!(plen);
+                payload=body[3..(3+plen).min(body.len())].to_vec();
+            }
+        }
+        4=>{
+            summary["hci_kind"]=json!("event");
+            if body.len()>=2{
+                let event=body[0];let plen=body[1] as usize;
+                summary["event_code"]=json!(format!("0x{event:02x}"));
+                summary["event_param_len"]=json!(plen);
+                payload=body[2..(2+plen).min(body.len())].to_vec();
+            }
+        }
+        2=>{
+            summary["hci_kind"]=json!("acl");
+            if body.len()>=4{
+                let handle_flags=u16::from_le_bytes([body[0],body[1]]);
+                let acl_len=u16::from_le_bytes([body[2],body[3]]) as usize;
+                let acl=&body[4..(4+acl_len).min(body.len())];
+                summary["connection_handle"]=json!(handle_flags&0x0fff);
+                summary["pb_flag"]=json!((handle_flags>>12)&3);
+                summary["bc_flag"]=json!((handle_flags>>14)&3);
+                summary["acl_data_len"]=json!(acl_len);
+                payload=acl.to_vec();
+                if acl.len()>=4{
+                    let l2len=u16::from_le_bytes([acl[0],acl[1]]) as usize;
+                    let cid=u16::from_le_bytes([acl[2],acl[3]]);
+                    let l2=&acl[4..(4+l2len).min(acl.len())];
+                    summary["l2cap_len"]=json!(l2len);
+                    summary["l2cap_cid"]=json!(format!("0x{cid:04x}"));
+                    payload=l2.to_vec();
+                    if cid==0x0004&&!l2.is_empty(){
+                        protocol="bluetooth_le".into();
+                        let opcode=l2[0];
+                        let opname=match opcode{0x01=>"error_response",0x02=>"mtu_request",0x03=>"mtu_response",0x04=>"find_info_request",0x05=>"find_info_response",0x08=>"read_by_type_request",0x09=>"read_by_type_response",0x0a=>"read_request",0x0b=>"read_response",0x12=>"write_request",0x13=>"write_response",0x1b=>"handle_value_notification",0x1d=>"handle_value_indication",0x52=>"write_command",_=>"other"};
+                        summary["att_opcode"]=json!(format!("0x{opcode:02x}"));
+                        summary["att_opcode_name"]=json!(opname);
+                        payload=l2.to_vec();
+                        if matches!(opcode,0x1b|0x1d)&&l2.len()>=3{
+                            let handle=u16::from_le_bytes([l2[1],l2[2]]);
+                            let value=&l2[3..];
+                            summary["att_handle"]=json!(format!("0x{handle:04x}"));
+                            summary["att_value_len"]=json!(value.len());
+                            payload=value.to_vec();
+                            if (7..=10).contains(&value.len()){summary["hid_report_candidate"]=json!(true)}
+                        }else if opcode==0x0b&&l2.len()>=7{
+                            let value=&l2[1..];
+                            summary["att_value_len"]=json!(value.len());
+                            payload=value.to_vec();
+                            if (7..=10).contains(&value.len()){summary["hid_report_candidate"]=json!(true)}
+                        }else if matches!(opcode,0x12|0x52)&&l2.len()>=5{
+                            let handle=u16::from_le_bytes([l2[1],l2[2]]);
+                            let value=&l2[3..];
+                            summary["att_handle"]=json!(format!("0x{handle:04x}"));
+                            summary["att_value_len"]=json!(value.len());
+                            payload=value.to_vec();
+                            if (7..=10).contains(&value.len()){summary["hid_report_candidate"]=json!(true)}
+                        }
+                    }else if matches!(cid,0x0011|0x0013)&&!l2.is_empty(){
+                        summary["bthid_channel"]=json!(if cid==0x0011{"control"}else{"interrupt"});
+                        if l2[0]&0xf0==0xa0{
+                            let report=&l2[1..];
+                            summary["bthid_report_type"]=json!(l2[0]&0x0f);
+                            summary["hid_report_candidate"]=json!((7..=10).contains(&report.len()));
+                            payload=report.to_vec();
+                        }
+                    }
+                }
+            }else{summary["error"]=json!("short acl")}
+        }
+        3=>summary["hci_kind"]=json!("sco"),
+        5=>summary["hci_kind"]=json!("iso"),
+        _=>summary["hci_kind"]=json!("unknown"),
+    }
+    PacketRecord{protocol,payload,summary,..Default::default()}
+}
+
 pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
     if linktype==276{
         // LINKTYPE_LINUX_SLL2: 20-byte header, proto(2) res(2) ifindex(4) hatype(2) pkttype(1) halen(1) addr(8)
@@ -177,6 +397,32 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
         let proto=u16::from_be_bytes([frame[14],frame[15]]);
         let body=&frame[16..];
         return parse_frame_ethpayload(body,proto)
+    }
+    if linktype==201{
+        // LINKTYPE_BLUETOOTH_HCI_H4_WITH_PHDR: BE direction word + HCI packet indicator + HCI packet
+        if frame.len()<5{return Ok(PacketRecord{protocol:"bluetooth".into(),payload:frame.to_vec(),summary:json!({"error":"short bt hci h4 phdr"}),..Default::default()})}
+        return Ok(parse_hci_packet(frame[4], &frame[5..], Some(frame[0..4].iter().fold(0u32,|a,b|(a<<8)|(*b as u32))&1), None));
+    }
+    if linktype==187{
+        if frame.is_empty(){return Ok(PacketRecord{protocol:"bluetooth".into(),payload:Vec::new(),summary:json!({"error":"empty bt hci h4"}),..Default::default()})}
+        return Ok(parse_hci_packet(frame[0], &frame[1..], None, None));
+    }
+    if linktype==197{
+        if frame.len()<4{return Ok(PacketRecord{protocol:"bluetooth".into(),payload:frame.to_vec(),summary:json!({"error":"short bt linux monitor"}),..Default::default()})}
+        let adapter=u16::from_be_bytes([frame[0],frame[1]]);let opcode=u16::from_be_bytes([frame[2],frame[3]]);
+        let (typ,dir)=match opcode{2=>(1,Some(1)),3=>(4,Some(0)),4=>(2,Some(1)),5=>(2,Some(0)),6=>(3,Some(1)),7=>(3,Some(0)),_=>(0,None)};
+        if typ==0{return Ok(PacketRecord{protocol:"bluetooth_monitor".into(),payload:frame[4..].to_vec(),summary:json!({"adapter":adapter,"monitor_opcode":opcode}),..Default::default()})}
+        return Ok(parse_hci_packet(typ,&frame[4..],dir,Some(adapter)));
+    }
+    if linktype==251||linktype==256{
+        // BLE link-layer packet: access address + PDU + CRC. The PHDR variant carries metadata before the same body.
+        let off=if linktype==256&&frame.len()>10{10}else{0};
+        if frame.len()<off+9{return Ok(PacketRecord{protocol:"bluetooth_le".into(),payload:frame.to_vec(),summary:json!({"error":"short ble link layer"}),..Default::default()})}
+        let aa=u32::from_le_bytes([frame[off],frame[off+1],frame[off+2],frame[off+3]]);
+        let hdr=u16::from_le_bytes([frame[off+4],frame[off+5]]);
+        let plen=(hdr&0x3f) as usize;
+        let end=(off+6+plen).min(frame.len().saturating_sub(3));
+        return Ok(PacketRecord{protocol:"bluetooth_le".into(),payload:frame[off+6..end].to_vec(),raw_frame:frame.to_vec(),summary:json!({"access_address":format!("0x{aa:08x}"),"pdu_header":format!("0x{hdr:04x}"),"pdu_type":hdr&0xf,"llid":(hdr>>6)&3,"pdu_len":plen}),..Default::default()})
     }
     if linktype==249{
         if frame.len()>=27{
@@ -389,3 +635,50 @@ pub fn parse_80211(f:&[u8],rt:serde_json::Value)->Result<PacketRecord>{
 }
 
 pub fn hex_encode_bytes(b:&[u8])->String{b.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join("")}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    fn ble_hci(report:&[u8])->Vec<u8>{
+        let mut att=vec![0x1b,0x2c,0x00];att.extend_from_slice(report);
+        let mut l2=Vec::new();l2.extend_from_slice(&(att.len() as u16).to_le_bytes());l2.extend_from_slice(&4u16.to_le_bytes());l2.extend_from_slice(&att);
+        let mut acl=Vec::new();acl.extend_from_slice(&0x2029u16.to_le_bytes());acl.extend_from_slice(&(l2.len() as u16).to_le_bytes());acl.extend_from_slice(&l2);
+        let mut out=0u32.to_be_bytes().to_vec();out.push(2);out.extend_from_slice(&acl);out
+    }
+
+    #[test]
+    fn parses_ble_hid_notification(){
+        let report=[0,0,9,0,0,0,0,0];
+        let p=parse_frame(&ble_hci(&report),201).unwrap();
+        assert_eq!(p.protocol,"bluetooth_le");
+        assert_eq!(p.summary["att_opcode_name"],"handle_value_notification");
+        assert_eq!(p.summary["hid_report_candidate"],true);
+        assert_eq!(p.payload,report);
+    }
+
+    #[test]
+    fn parses_btsnoop_h4(){
+        let body=ble_hci(&[0,0,9,0,0,0,0,0])[4..].to_vec();
+        let mut file=b"btsnoop\0".to_vec();file.extend_from_slice(&1u32.to_be_bytes());file.extend_from_slice(&1002u32.to_be_bytes());
+        file.extend_from_slice(&(body.len() as u32).to_be_bytes());file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        file.extend_from_slice(&1u32.to_be_bytes());file.extend_from_slice(&0u32.to_be_bytes());file.extend_from_slice(&0x00dcddb30f2f8000i64.to_be_bytes());file.extend_from_slice(&body);
+        let cap=parse_btsnoop(&file).unwrap();
+        assert_eq!(cap.packets.len(),1);assert_eq!(cap.packets[0].protocol,"bluetooth_le");assert_eq!(cap.packets[0].payload.len(),8);
+    }
+
+    #[test]
+    fn parses_netmon_v21(){
+        let payload=b"flag{netmon_test}";
+        let udp_len=(8+payload.len()) as u16;let ip_len=20+udp_len;
+        let mut frame=vec![0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x11,0x22,0x33,0x44,0x55,0x66,0x08,0x00];
+        frame.extend_from_slice(&[0x45,0]);frame.extend_from_slice(&ip_len.to_be_bytes());frame.extend_from_slice(&[0x12,0x34,0x40,0,0x40,17,0,0,10,0,0,1,10,0,0,2]);
+        frame.extend_from_slice(&1234u16.to_be_bytes());frame.extend_from_slice(&53u16.to_be_bytes());frame.extend_from_slice(&udp_len.to_be_bytes());frame.extend_from_slice(&0u16.to_be_bytes());frame.extend_from_slice(payload);
+        let mut f=Vec::new();f.extend_from_slice(b"GMBU");f.extend_from_slice(&[1,2]);f.extend_from_slice(&1u16.to_le_bytes());f.extend_from_slice(&2026u16.to_le_bytes());f.extend_from_slice(&12u16.to_le_bytes());f.extend_from_slice(&5u16.to_le_bytes());f.extend_from_slice(&18u16.to_le_bytes());f.extend_from_slice(&12u16.to_le_bytes());f.extend_from_slice(&0u16.to_le_bytes());f.extend_from_slice(&0u16.to_le_bytes());f.extend_from_slice(&0u16.to_le_bytes());
+        let rec_len=16+frame.len()+2;let table_off=128+rec_len;
+        f.extend_from_slice(&(table_off as u32).to_le_bytes());f.extend_from_slice(&4u32.to_le_bytes());f.extend_from_slice(&[0;40]);f.resize(128,0);
+        f.extend_from_slice(&0u64.to_le_bytes());f.extend_from_slice(&(frame.len() as u32).to_le_bytes());f.extend_from_slice(&(frame.len() as u32).to_le_bytes());f.extend_from_slice(&frame);f.extend_from_slice(&1u16.to_le_bytes());f.extend_from_slice(&128u32.to_le_bytes());
+        let cap=parse_netmon(&f).unwrap();
+        assert_eq!(cap.packets.len(),1);assert_eq!(cap.packets[0].protocol,"udp");assert_eq!(cap.packets[0].payload,payload);
+    }
+}

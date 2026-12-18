@@ -1,13 +1,17 @@
-import subprocess,os,sys,sqlite3,json,urllib.request,time,zipfile,io,shutil
+import subprocess,os,sys,sqlite3,json,urllib.request,time,zipfile,io,shutil,tempfile,pathlib
 sys.stdout.reconfigure(encoding="utf8")
-tmp=os.environ["TEMP"]
-exe="C:/Users/Administrator/repos/lovelyspark-clone/target/release/ls-cli.exe"
+root=pathlib.Path(__file__).resolve().parents[1]
+tmp=os.environ.get("TEMP") or os.environ.get("TMPDIR") or tempfile.gettempdir()
+exe=os.environ.get("LS_CLI")
+if not exe:
+    for cand in [root/"target/release/ls-cli.exe",root/"target/release/ls-cli",root/"target/debug/ls-cli.exe",root/"target/debug/ls-cli"]:
+        if cand.exists(): exe=str(cand);break
+if not exe: raise SystemExit("ls-cli not found; build first or set LS_CLI")
 round_tag=sys.argv[1] if len(sys.argv)>1 else "ghx"
 queries=sys.argv[2].split(",") if len(sys.argv)>2 else ["ctf+pcap+writeup"]
 work=os.path.join(tmp,round_tag+"work")
 os.makedirs(work,exist_ok=True)
-seen=set()
-repos=[]
+seen=set();repos=[]
 for q in queries:
     try:
         url="https://api.github.com/search/repositories?q="+urllib.parse.quote(q)+"&sort=stars&per_page=15"
@@ -39,7 +43,7 @@ for fn in repos[:100]:
     if not data or len(data)<1000:continue
     try:zf=zipfile.ZipFile(io.BytesIO(data))
     except Exception:continue
-    pcaps=[n for n in zf.namelist() if n.lower().endswith((".pcap",".pcapng",".cap"))]
+    pcaps=[n for n in zf.namelist() if n.lower().endswith((".pcap",".pcapng",".cap",".btsnoop",".snoop",".log"))]
     if not pcaps:continue
     print(fn,"pcaps:",len(pcaps),flush=True)
     for n in pcaps[:8]:
@@ -61,8 +65,7 @@ for fn in repos[:100]:
                 try:
                     fr=con.execute("select result_json from module_results where module_id='flags'").fetchone()
                     if fr:
-                        fd=json.loads(fr[0])
-                        fl=[f.get("value","")[:70] for f in (fd.get("flags") or [])][:3]
+                        fd=json.loads(fr[0]);fl=[f.get("value","")[:70] for f in (fd.get("flags") or [])][:3]
                 except Exception:pass
                 con.close()
                 if npkts>0 and panics==0:ok+=1
@@ -71,7 +74,6 @@ for fn in repos[:100]:
             except Exception:print(" %s DBERR"%os.path.basename(n)[:40],flush=True)
         except subprocess.TimeoutExpired:
             print(" %s TIMEOUT"%os.path.basename(n)[:40],flush=True)
-            subprocess.run(["taskkill","/F","/IM","ls-cli.exe"],capture_output=True)
         except Exception:pass
         for s in ["","-journal","-wal","-shm"]:rm_rf(db+s)
         rm_rf(os.path.join(work,"t.artifacts"))

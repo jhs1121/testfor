@@ -190,6 +190,53 @@ impl PcapAnalyzer for CrsAnalyzer{
     }
 }
 
+pub struct BluetoothAnalyzer{pub id:&'static str,pub name:&'static str,pub le:bool}
+impl PcapAnalyzer for BluetoothAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::IcsIot,description:"Bluetooth HCI/L2CAP/ATT 解析，BTHID 与 BLE HID 键盘报告按键重建",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let proto=if self.le{"bluetooth_le"}else{"bluetooth"};
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol=?2 ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id,proto],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut packets=0u64;let mut kinds=std::collections::BTreeMap::<String,u64>::new();let mut cids=std::collections::BTreeMap::<String,u64>::new();let mut handles=std::collections::BTreeMap::<String,u64>::new();let mut opcodes=std::collections::BTreeMap::<String,u64>::new();
+        let mut reports=Vec::new();let mut events=Vec::new();let mut text=String::new();let mut prev_keys=std::collections::BTreeSet::<u8>::new();
+        for r in rows{
+            let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            packets+=1;
+            if let Some(k)=sum["hci_kind"].as_str(){*kinds.entry(k.to_string()).or_insert(0)+=1}
+            if let Some(c)=sum["l2cap_cid"].as_str(){*cids.entry(c.to_string()).or_insert(0)+=1}
+            if let Some(h)=sum["att_handle"].as_str(){*handles.entry(h.to_string()).or_insert(0)+=1}
+            if let Some(o)=sum["att_opcode_name"].as_str().or_else(||sum["att_opcode"].as_str()){*opcodes.entry(o.to_string()).or_insert(0)+=1}
+            if sum["hid_report_candidate"].as_bool()!=Some(true){continue}
+            if self.le&&!matches!(sum["att_opcode_name"].as_str(),Some("handle_value_notification")|Some("handle_value_indication")){continue}
+            let (modifier,keys_slice)=if p.len()==7{(p[0],&p[1..7])}else if p.len()==8{(p[0],&p[2..8])}else if p.len()>=9&&p.len()<=10{(p[1],&p[3..9])}else{continue};
+            reports.push(json!({"packet_no":pn,"handle":sum["att_handle"],"report_hex":hex::encode(&p)}));
+            let mut keys_now=std::collections::BTreeSet::new();
+            for k in keys_slice{if *k!=0&&*k!=1{keys_now.insert(*k);}}
+            let has_keydata=keys_now.iter().any(|k|(4u8..=101).contains(k));
+            if has_keydata||!prev_keys.is_empty(){
+                for k in keys_now.iter(){
+                    if !prev_keys.contains(k){
+                        if let Some(ch)=hid_key_char_full(*k,modifier){text.push(ch)}
+                        events.push(json!({"packet_no":pn,"usage":format!("0x{k:02x}"),"modifier":format!("0x{modifier:02x}"),"char":hid_key_char_full(*k,modifier).map(|c|c.to_string())}));
+                    }
+                }
+                prev_keys=if has_keydata{keys_now}else{std::collections::BTreeSet::new()};
+            }
+        }
+        let mut cleaned=String::new();
+        for ch in text.chars(){if ch==char::from(8){cleaned.pop();}else if ch!=char::from(9)&&ch!=char::from(27){cleaned.push(ch)}}
+        let re=regex::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf|wd)\{[^{}]{4,256}\}").unwrap();
+        let flags:Vec<String>=re.find_iter(&cleaned).map(|m|m.as_str().to_string()).collect();
+        let mut artifact=None;
+        if !cleaned.is_empty(){
+            let name=format!("{}_decoded_keys.txt",self.id);
+            artifact=db.store_file_artifact(session_id,"bluetooth_keyboard",&name,Some("text/plain"),cleaned.as_bytes(),json!({"packets":packets,"reports":reports.len()})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+        }
+        Ok(result(self.id,json!({"packets":packets,"hid_reports":reports.len(),"key_events":events.len(),"decoded_len":cleaned.len(),"flags":flags.len()}),json!({"packet_kinds":kinds,"l2cap_cids":cids,"att_handles":handles,"att_opcodes":opcodes,"reports":reports.into_iter().take(500).collect::<Vec<_>>() ,"events":events.into_iter().take(500).collect::<Vec<_>>() ,"decoded_keys":cleaned,"flags":flags,"artifact":artifact,"note":"支持 HCI H4/H4_WITH_PHDR/Linux Monitor；ATT notification 与 BTHID DATA 报告按 USB boot keyboard 布局解码"})))
+    }
+}
+
 pub struct UsbAnalyzer{pub id:&'static str,pub name:&'static str,pub keyboard:bool}
 impl PcapAnalyzer for UsbAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:"USB HID 键盘按键重建（边沿检测/修饰键）和鼠标移动解析",default_enabled:true,heavy:false}}
@@ -356,6 +403,7 @@ impl PcapAnalyzer for SuricataAdapterAnalyzer{
 pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
         Box::new(WiresharkAdapterAnalyzer),Box::new(HttpObjectsAnalyzer),Box::new(PortInventoryAnalyzer{id:"network_services",name:"网络服务",desc:"端口到服务映射和流量统计",include_control:false}),Box::new(PortInventoryAnalyzer{id:"network_facts",name:"网络设备取证",desc:"网络服务/设备角色线索统计",include_control:true}),Box::new(CrsAnalyzer),Box::new(ThreatIntelAnalyzer),Box::new(SuricataAdapterAnalyzer),
+        Box::new(BluetoothAnalyzer{id:"bluetooth",name:"Bluetooth",le:false}),Box::new(BluetoothAnalyzer{id:"bluetooth_le",name:"Bluetooth LE",le:true}),
         Box::new(UsbAnalyzer{id:"usb_keyboard",name:"USB 键盘",keyboard:true}),Box::new(UsbAnalyzer{id:"usb_mouse",name:"USB 鼠标",keyboard:false}),Box::new(UsbAnalyzer{id:"usb_hid_reports",name:"USB HID 通用",keyboard:false}),Box::new(UsbAnalyzer{id:"gamepad",name:"游戏手柄",keyboard:false}),
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),

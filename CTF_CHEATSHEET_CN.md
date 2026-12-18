@@ -29,6 +29,7 @@ target\release\lovelyspark-clone-app.exe
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
 | 加密压缩包 | `crack_zip` op：传 db+session_id 自动收割本抓包密码候选（FTP PASS/HTTP表单/文件名），ZipCrypto+WinZipAES |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确） |
+| 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫 |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码 |
@@ -70,6 +71,8 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 **多层编码通用心法**：流量里的外泄数据常见编码链 base64→xor单字节、hex→base64、base64→zlib。`deep_decode` 自动尝试这些链并给出转换链标注（如 `["base64","xor_55"]`），artifact 落盘解码结果；解不出来的多层自定义编码属于题目人工环节——拿 artifact 去 CyberChef 接力。
 
 **Linux `tcpdump -i any` 抓包**（linktype 113/276）已支持——遇到解析为零的先怀疑格式。
+
+**蓝牙题目文件**：直接喂 `.pcap/.pcapng`（linktype 187/197/201）或 `.btsnoop/.snoop/.log`（btsnoop H1/H4/Linux Monitor）。**NetMon `.cap`** 也直接喂 `ls-cli`，不需要先转 pcap。
 
 ## WiFi / WPA 题
 - `crack_wpa` 爆破握手密码（内置弱口令字典，可传 passwords 数组或 wordlist 文件）
