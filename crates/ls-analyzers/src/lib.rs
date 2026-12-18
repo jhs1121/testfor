@@ -58,6 +58,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
     let mut out = Vec::new();
     for analyzer in core_analyzers() {
         let id = analyzer.meta().id;
+        if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("starting {id}");}
         let manual = catalog.iter().find(|e| e.id == id).map(|e| !e.default_enabled).unwrap_or(false);
         if manual && !include_manual { continue; }
         let start=std::time::Instant::now();
@@ -314,6 +315,10 @@ impl PcapAnalyzer for HttpAnalyzer {
         let mut exchanges = Vec::new();
         let req_re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+([^\s]+)\s+HTTP/(1\.[01]|2)").unwrap();
         let host_re=regex::Regex::new(r"(?im)^host:\s*([^\r\n]+)").unwrap();
+        let ua_re=regex::Regex::new(r"(?im)^User-Agent:\s*([^\r\n]+)").unwrap();
+        let ctype_re=regex::Regex::new(r"(?im)^Content-Type:\s*([^\r\n]+)").unwrap();
+        let referer_re=regex::Regex::new(r"(?im)^Referer:\s*([^\r\n]+)").unwrap();
+        let status_re=regex::Regex::new(r"HTTP/1\.[01]\s+(\d{3})").unwrap();
         if let Some(arr) = streams.as_array() {
             for s in arr {
                 let sid = s["stream_id"].as_i64().unwrap_or(0);
@@ -324,17 +329,8 @@ impl PcapAnalyzer for HttpAnalyzer {
                 let server_dir=if [80,8080,8000,8081,8888].contains(&(s["port_a"].as_i64().unwrap_or(0) as u16)){0}else if [80,8080,8000,8081,8888].contains(&(s["port_b"].as_i64().unwrap_or(0) as u16)){1}else if req_re.is_match(&text0)&&!req_re.is_match(&text1){1}else{0};
                 let req_dir=1-server_dir;let c2s=&dirs[req_dir];let s2c=&dirs[server_dir];
                 let text=lossy_preview(c2s,131072);let rtext=lossy_preview(s2c,8192);
-                let statuses=regex::Regex::new(r"HTTP/1\.[01]\s+(\d{3})").unwrap().captures_iter(&rtext).map(|c|c[1].parse::<u16>().unwrap_or(0)).collect::<Vec<_>>();
+                let statuses=status_re.captures_iter(&rtext).map(|c|c[1].parse::<u16>().unwrap_or(0)).collect::<Vec<_>>();
                 let matches=req_re.captures_iter(&text).collect::<Vec<_>>();
-                let ua_re=regex::Regex::new(r"(?im)^User-Agent:\s*([^
-
-]+)").unwrap();
-                let ctype_re=regex::Regex::new(r"(?im)^Content-Type:\s*([^
-
-]+)").unwrap();
-                let referer_re=regex::Regex::new(r"(?im)^Referer:\s*([^
-
-]+)").unwrap();
                 for (idx,cap) in matches.iter().enumerate(){
                     let tail=safe_tail(&text,cap.get(0).unwrap().end(),4096);
                     let host=host_re.captures(tail).map(|x|x[1].trim().to_string());

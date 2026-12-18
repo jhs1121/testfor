@@ -226,7 +226,7 @@ CREATE TABLE IF NOT EXISTS settings(
             let mut cur_dir=255u8;let mut next_seq:Option<u64>=None;
             for (dir,seq,payload) in raw{
                 if dir!=cur_dir{cur_dir=dir;next_seq=None}
-                let start=seq as u64;let len=payload.len() as u64;if len==0{continue}
+                let start=(seq as u32) as u64;let len=payload.len() as u64;if len==0{continue}
                 match next_seq{
                     None=>{out.push((dir,payload.clone()));next_seq=Some(start+len)}
                     Some(expect)=>{
@@ -234,7 +234,7 @@ CREATE TABLE IF NOT EXISTS settings(
                             let overlap=(expect-start).min(len) as usize;
                             if overlap<payload.len(){out.push((dir,payload[overlap..].to_vec()))}
                         }else{
-                            let gap=(start-expect).min(1024*1024) as usize;
+                            let gap=(start-expect).min(4096) as usize;
                             if gap>0{out.push((dir,vec![0u8;gap]))}
                             out.push((dir,payload.clone()));
                         }
