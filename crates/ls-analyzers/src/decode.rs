@@ -26,8 +26,17 @@ fn try_xor_single(b: &[u8]) -> Option<(u8, Vec<u8>, f64)> {
     for k in 1u16..256 {
         let dec: Vec<u8> = b.iter().map(|v| v ^ (k as u8)).collect();
         let pr = printable_ratio(&dec);
-        if pr > 0.75 && best.as_ref().map(|(_, _, p)| pr > *p).unwrap_or(true) {
-            best = Some((k as u8, dec, pr));
+        // flag/common-token bonus: punctuation-heavy intermediates otherwise mislead key selection
+        let mut score = pr;
+        if flag_hit(&dec).is_some() { score += 2.0 }
+        else {
+            let low: Vec<u8> = dec.iter().take(300).map(|c| c.to_ascii_lowercase()).collect();
+            for tok in [b"select" as &[u8], b"http", b"the ", b"pass", b"user", b"powershell", b"cmd", b"#!/", b"<?", b"function"] {
+                if low.windows(tok.len()).any(|w| w == tok) { score += 0.5; break }
+            }
+        }
+        if pr > 0.6 && best.as_ref().map(|(_, _, p)| score > *p).unwrap_or(true) {
+            best = Some((k as u8, dec, score));
         }
     }
     best

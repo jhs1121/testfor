@@ -352,6 +352,18 @@ CREATE TABLE IF NOT EXISTS settings(
         Ok(json!({"artifact_id":artifact_id,"kind":kind,"name":name,"mime":mime,"size":bytes.len(),"sha256":sha,"storage_path":path.to_string_lossy()}))
     }
 
+    pub fn list_artifacts_for_flags(&self, session_id: &str) -> Result<Vec<(String,Vec<u8>)>> {
+        let mut stmt=self.conn.prepare("SELECT name,storage_path,size FROM artifacts WHERE session_id=?1").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(params![session_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut out=Vec::new();
+        for row in rows{
+            let (name,sp,size)=row.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            if size>512*1024{continue}
+            if let Ok(data)=std::fs::read(&sp){out.push((name,data))}
+        }
+        Ok(out)
+    }
+
     pub fn save_module_result(&self, session_id: &str, result: &ls_core::ModuleResult) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO module_results(session_id,module_id,status,finished_at,summary_json,result_json,error) VALUES(?1,?2,'ok',?3,?4,?5,NULL)",
             params![session_id,result.module_id,chrono_now(),result.summary.to_string(),result.data.to_string()])

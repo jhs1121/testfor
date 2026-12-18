@@ -74,6 +74,48 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
         db.save_module_result(session_id, &result)?;
         out.push(result);
     }
+    // artifact deep-decode post-pass: rescan extracted files through recursive decode chains after ALL modules stored artifacts
+    {
+        let re_flag=regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf)\{[^{}]{4,256}\}").unwrap();
+        if let Ok(rows)=db.list_artifacts_for_flags(session_id){
+            if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("postpass artifact rows: {}",rows.len())}
+            if let Some(flags_pos)=out.iter().position(|r|r.module_id=="flags"){
+                let mut updated=false;
+                {
+                    let flags=&mut out[flags_pos];
+                    let mut seen=flags.data["flags"].as_array().map(|a|a.iter().filter_map(|x|x["value"].as_str().map(|s|s.to_string())).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+                    let mut arr=flags.data["flags"].as_array().cloned().unwrap_or_default();
+                    for (name,data) in &rows{
+                        if data.len()>512*1024{continue}
+                        // direct scan of artifact bytes too (carved files often contain plaintext flags)
+                        for m in re_flag.find_iter(data){
+                            let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                            if seen.insert(value.clone()){arr.push(json!({"value":value,"encoding":"artifact_plain","artifact":name}));updated=true}
+                        }
+                        if let Some(dd)=crate::decode::decode_chain(data,2){
+                            if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
+                                let value=fv.to_string();
+                                if seen.insert(value.clone()){
+                                    let chain=dd.get("chain").and_then(|c|c.as_array()).map(|a|a.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(">")).unwrap_or_default();
+                                    arr.push(json!({"value":value,"encoding":format!("chain:{chain}"),"artifact":name}));
+                                    updated=true;
+                                }
+                            }
+                        }
+                    }
+                    if updated{
+                        flags.data=json!({"flags":arr.clone()});
+                        flags.summary=json!({"flags":arr.len()});
+                    }
+                }
+                if updated{
+                    let flags=out[flags_pos].clone();
+                    let _=db.save_module_result(session_id,&flags);
+                }
+            }
+        }
+    }
+
     if let Some(recovered)=out.iter().find(|r|r.module_id=="sqli").and_then(|r|r.data["blind_injection"]["flags"].as_array()).filter(|x|!x.is_empty()){
         let recovered=recovered.iter().filter_map(|x|x.as_str().map(|s|s.to_string())).collect::<Vec<_>>();
         if let Some(flags)=out.iter_mut().find(|r|r.module_id=="flags"){
