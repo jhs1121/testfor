@@ -1118,5 +1118,13 @@
   "description": "侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序/IPv4 evil-bit 碎片重组",
   "default_enabled": true,
   "heavy": false
+ },
+ {
+  "id": "speech_asr",
+  "name": "离线语音识别",
+  "group": "Media",
+  "description": "本地 Whisper 模型离线转写 RTP/音频 artifact，解析口述字符/NATO/括号/大小写提示还原 flag；模型需预置，分析过程不联网",
+  "default_enabled": true,
+  "heavy": true
  }
 ]

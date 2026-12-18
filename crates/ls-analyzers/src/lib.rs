@@ -2,6 +2,7 @@ use ls_core::{AnalyzerGroup, AnalyzerMeta, ModuleResult, Result};
 use ls_db::SessionDb;
 use serde_json::json;
 
+mod asr;
 mod attack;
 mod coverage;
 pub mod decode;
@@ -27,7 +28,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "fiveg_identity", "diameter_location", "php_filter_oracle", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_mass_storage", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "fiveg_identity", "diameter_location", "php_filter_oracle", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_mass_storage", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad", "speech_asr"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -50,7 +51,7 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(FlagsAnalyzer),
         Box::new(CovertChannelAnalyzer),
     ];
-    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).chain([Box::new(phporacle::PhpFilterOracleAnalyzer) as Box<dyn PcapAnalyzer>]).collect()
+    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).chain([Box::new(phporacle::PhpFilterOracleAnalyzer) as Box<dyn PcapAnalyzer>,Box::new(asr::SpeechAsrAnalyzer)]).collect()
 }
 
 pub fn run_analyzers(db: &SessionDb, session_id: &str) -> Result<Vec<ModuleResult>> {
@@ -290,6 +291,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                         }
                     }
                     if updated{
+                        suppress_rot_derived_flags(&mut arr);
                         flags.data=json!({"flags":arr.clone()});
                         flags.summary=json!({"flags":arr.len()});
                     }
@@ -314,6 +316,32 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
         }
     }
     Ok(out)
+}
+
+fn rot_alpha_text(s:&str,shift:u8)->String{
+    s.chars().map(|c|{
+        if c.is_ascii_uppercase(){(((c as u8-b'A')+shift)%26+b'A') as char}
+        else if c.is_ascii_lowercase(){(((c as u8-b'a')+shift)%26+b'a') as char}
+        else{c}
+    }).collect()
+}
+
+fn suppress_rot_derived_flags(arr:&mut Vec<serde_json::Value>){
+    let originals=arr.iter()
+        .filter(|x|!x["encoding"].as_str().unwrap_or("").contains("rot"))
+        .filter_map(|x|x["value"].as_str().map(str::to_string))
+        .collect::<std::collections::BTreeSet<_>>();
+    if originals.is_empty(){return}
+    arr.retain(|x|{
+        let enc=x["encoding"].as_str().unwrap_or("");
+        let Some(value)=x["value"].as_str()else{return true};
+        let Some(pos)=enc.find("rot")else{return true};
+        let digits=enc[pos+3..].chars().take_while(|c|c.is_ascii_digit()).collect::<String>();
+        let Ok(shift)=digits.parse::<u8>()else{return true};
+        if shift==0||shift>=26{return true}
+        let inverse=rot_alpha_text(value,26-shift);
+        !originals.contains(&inverse)
+    });
 }
 
 fn decode_b64_lenient_token(token:&str)->Option<Vec<u8>>{

@@ -7,7 +7,7 @@
 - Rust workspace：核心分析、PCAP/PCAPNG 解析、SQLite 缓存、日志/EVTX、解密、导出、MCP、回放、外部工具。
 - Tauri v2 桌面壳：最小可用界面，不追求复刻原 UI。
 - `ls-cli`：命令行和 MCP stdio 入口。
-- analyzer catalog：138 个 PCAP 分析模块全部注册（默认运行 136 个；overview/streams 为基础模块）。
+- analyzer catalog：150 个登记模块；连同 overview/streams/archive_recovery 共 153 个实现，默认运行 149 个（4 个重模块手动）。
 - 已实现深化协议：HTTP（含 chunked/gzip/multipart 上传提取、跨连接 `206 Content-Range` 分片对象重组）、FTP/EPSV、DNS、ICMP、SMTP、SMB2/NTLM、MQTT、WebSocket、MySQL、PostgreSQL、Redis、MongoDB、ARP、Kerberos（realm/principal/etype）、USB HID。
 - CTF 深解码/跨流量关联：递归 ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16、PNG 文本元数据、JSON Base64/排序反转链；PNG/JPEG/BMP RGB LSB 与 bitplane 导出、图片左右/上下/180°变体、PNG 宽高爆破修复、WAV 频率 nibble/LSB/DTMF/Morse/频谱图、Bell103/FFSK Manchester+Hamming(20,15) modem 解码、PNG/JPEG/BMP QR 自动识别；跨 artifact/UDP/DNS 的 XOR key、三份额 XOR、缺失块 parity、AES-GCM 分片 key 自动关联解密。
 - PCAPNG 增强：解析 packet comment 与 Decryption Secrets Block（TLS keylog），支持 classic PCAP 正确 linktype。
@@ -26,7 +26,8 @@
 - USB HID/存储：键盘按键完整重建（boot protocol、边沿检测、shift/符号修饰键），按 bus/device/endpoint 分组并过滤鼠标与 Ctrl/Alt 快捷键噪声；鼠标 dx/dy/按键解析；USB Mass Storage 支持 BOT CBW/CSW 与 UAS tag/sense，按 SCSI READ/WRITE 6/10/12/16 的 LBA 稀疏重组磁盘镜像，解析 FAT12/16/32 目录并雕刻嵌入文件；支持 usbmon(189/220) 和 USBPcap(249) 链路层。
 - Bluetooth HCI：HCI H4/H4-with-PHDR/Linux Monitor 与 btsnoop(H1/H4/Linux Monitor) 解析；L2CAP CID/ATT handle 统计，BTHID DATA 与 BLE ATT notification 键盘报告（含紧凑 7 字节报告）自动按键重建并落盘 decoded keys；A2DP RTP/SBC 音频自动重组并解码为 WAV artifact。
 - RTP/VoIP：SSLKEYLOGFILE（pcapng DSB 或 FTP/HTTP 诊断包内 tar/gzip）驱动的 TLS 1.3 AES-GCM/ChaCha20 与 TLS 1.2 AES-GCM/ChaCha20/AES-CBC（含 encrypt-then-MAC）记录解密，明文 SIP/SDP 再进入 SDES `AES_CM_128/256_HMAC_SHA1_80/32` SRTP 自动解密（不输出密钥材料）；统一接入 G.711/G.722 WAV、音频内 DTMF、RFC2833、H264/Opus 和 Bell103 FSK 提取链，多路 SDES key 按 SSRC 认证自动匹配。
-- operation registry：原 160 个 traffic/CLI/MCP operation 名称全部注册并可分派。
+- 离线语音识别：`speech_asr` 使用本地 Whisper base.en 量化模型（Candle 纯 Rust 推理，无 Python/外部服务）转写 RTP/PCMU/PCMA/G.722/SRTP 解密后生成的 WAV；自动解析口述字母、NATO phonetic、数字、open/close brace（含 ASR 常见的 race 误识别）、underscore/dash 和大小写提示，生成 transcript artifact 并把候选 flag 送入全局 flags 重扫。模型只在用户显式点击/命令时下载并固定 SHA256，分析过程绝不联网。
+- operation registry：165 个 traffic/CLI/MCP operation 名称注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
 - `render_usb_mouse`：USB 鼠标轨迹重建 → SVG（直接读原始 usb 包，连续绘制模型，点击/跳变自动分段）
@@ -41,7 +42,7 @@
 - Packets 页：Wireshark 风格显示过滤表达式（`icmp.type == 8`、`tcp.port == 80`、`ip.addr contains` 等），点击行查看 hex dump
 - Flags 页自动汇总；Artifacts 页列表 + 点击查看内容（文本/hex 自动识别，图片直接预览、WAV 可播放）
 - 报告导出：HTML（writeup 级，flags 高亮）/ JSON / Markdown / IOC CSV
-- Operation 下拉 + JSON 参数执行器（161 个 operations）
+- Operation 下拉 + JSON 参数执行器（165 个 operations）
 
 ## 构建
 
@@ -52,6 +53,18 @@ Windows 下需要先进入 MSVC 环境：
 cd /d C:\Users\Administrator\repos\lovelyspark-clone
 cargo build -p ls-cli -p lovelyspark-clone-app
 ```
+
+## 离线语音模型（一次性可选）
+
+说话类 VoIP/音频题需要本地 Whisper 模型。模型不会随源码提交，也不会在分析时联网；必须显式预置一次。桌面端可点左侧“语音模型”按钮，CLI 可运行：
+
+```bash
+ls-cli download-asr-model
+# 或指定目录
+ls-cli download-asr-model /path/to/whisper-base-en-q5
+```
+
+下载器只获取 `config.json`、`tokenizer.json` 和量化 `model.gguf`，逐项校验固定 SHA256 后写入 `~/.local/share/lovelyspark-clone/whisper-base-en-q5`。也可以手工放置兼容的 Candle/llama.cpp 命名 GGUF 并用 `LS_WHISPER_MODEL_DIR=/path` 指定；`LS_ASR=0` 可完全禁用语音识别。默认预算：最多 8 个 WAV、单文件 180 秒、总计 420 秒，可用 `LS_ASR_MAX_FILES` / `LS_ASR_MAX_FILE_SECONDS` / `LS_ASR_MAX_TOTAL_SECONDS` 调整。
 
 ## CLI 分析 PCAP
 
@@ -180,7 +193,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 13. DNS 隧道重组支持 hex/base32/base64 编码子域名，自动解码并落盘 artifact。
 14. HTTP 提取含 User-Agent/Content-Type/Referer/请求体，gzip 压缩请求体自动解压；数字文件名 `/1 /2 /3` 保留原文件名供碎片拼接；DNS 隧道除 hex/base32/base64 拼接外支持显式序号乱序块重排；协议关键词识别不受标准端口限制。
 15. ls-cli 支持 --evtx 子命令（真实 Windows Security.evtx 26867 条记录验证：进程创建/登录失败/账户变更事件提取）。
-真实网鼎杯白虎原题端到端验证：Misc-02 `UPF.cap` 命中 `wdflag{3111845611122011}`，Misc-01 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}`，Misc-03 `0.pcapng` 从 1172 个 oracle POST 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}`。16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。真实网鼎杯白虎 Misc-04 已验证：`1/2/3` 拼接→补缺失 `PK` 与 local usize→拆串联 ZIP→伪加密修复→`!@#QQQ0010flag****` 四位数字掩码命中 `!@#QQQ0010flag8456`→提取 JPG 尾嵌 PNG→CRC/宽高修复 `620x92` 与水平翻转图，两段图像拼出 `wdflag{5fgh576eee739dh7u904bea4860s4eg5}`；真实 HacktivityCon Chess Cheater WAV 自动 Morse 解出 `ARCANGELORICCIARDI`，Spy vs Spy PNG 自动导出 red0 bitplane 图且肉眼可读 `flag{two_MAD_spies}`；RUB-SysSec 真实 5G registration-oneplus/quectel 抓包均提取网络侧 SUPI `001010000044882` 并生成 `flag{001010000044882}`，同时解析空口加密 SUCI（protection scheme/key id/output）与 null-scheme NAS IMSI 合成样本。新增真实 KernelCon Cyberdyne VoIP 样本端到端验证：RTP/G.711 WAV、RFC2833 DTMF `9275`、Bell103 FSK 文本、SIP 号码 `14025905866` 与 XOR key 自动串联，命中 `kernel{bda5f253a372c85d5e537f4998a80417}`；真实 SECCON VoIP 样本自动双向提取 PCMU WAV；AperiCTF Pick up the phone 2 的 G.722 RTP 自动解码语音 DTMF 十进制 ASCII 并还原流量内 token `APRK{PHr34k1n6}`（公开 writeup 末尾写作 `APRK{PHr34k1n6!}`，但音频十进制序列不含 `33/!`），3DSCTF HALP PCMA RTP 自动还原拨号序列 `4952061545946271`，BSides Denominate G.722/RFC2833 自动还原 `19713#`。真实网鼎杯青龙 Misc-03 `c.pcap` 验证 webshell 归因，定位 `hacker.php` 上传者 `39.168.5.60`；Pentathon Last Transmission 类 UDP Base64 AES key/IV + ICMP AES-CBC PNG 题型已用高保真合成样本端到端恢复原始 PNG；SINCON 类明文 SIP/SDP + SDES-SRTP 语音题已双重验证：公开 Linphone SDES/SRTP 样本自动匹配 6 个 crypto 候选并认证解密 1145 个 SRTP 包、双向 PCMU 音频和两条视频流全部标为 SRTP；高保真合成 pcap 975 个 SRTP 包全部认证解密，语音内连续三位十进制 DTMF 自动命中 `flag{srtp_ok}`。新增 DEADFACE 风格高保真链验证：诊断 tar.gz 中 SSLKEYLOGFILE → TLS 1.3 SIP-TLS 解密 → SDES/SRTP 975 包认证解密 → DTMF 命中 `flag{srtp_ok}`；真实 ACTF 2022 FFSK modem.wav 经 FTP 传输样本端到端完成 Bell103→Manchester→Hamming(20,15)→Base64 PNG→QR，命中 `ACTF{wow_h0w_IEEE_U_r}`；真实 Huntress 2025 Bussing Around Modbus 样本按寄存器拆通道、reg0 bitstream 组 ZIP、流量密码自动爆破并命中 `flag{4d2a66c5ed8bb8cd4e4e1ab32c71f7a3}`；真实 picoCTF WPA-ing Out 样本自动破解 `mickeymouse` 并解密 172 个 WPA 数据帧。真实 UIUCTF 2020 RFCland 样本自动只选 evil-bit 包、按连续 Base64 流重组 5 个 JPEG 分片并落盘完整 200x200 flag 图片（图内可见 `uiuctf{time_to_take_april_fools_seriously_next_time}`）。新增真实 OpenSSL TLS1.2 互操作验证：ECDHE-RSA-AES128-GCM-SHA256 与 ECDHE-RSA-AES128-SHA256(encrypt-then-MAC) 均用 CLIENT_RANDOM keylog 自动解密并命中 `flag{tls12_ok}`；高保真 BOT/UAS USB Mass Storage 样本均重建一致磁盘镜像、提取 FAT 文件 `flag{usb_mass_storage_ok}` 并 carve 出完整 PNG；HackTM StrangePCAP 式组合链（USB 磁盘加密 ZIP + 键盘输入密码）已端到端自动解出 ZIP 条目并提升混合前缀 `HackTM{...}` flag。
+真实网鼎杯白虎原题端到端验证：Misc-02 `UPF.cap` 命中 `wdflag{3111845611122011}`，Misc-01 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}`，Misc-03 `0.pcapng` 从 1172 个 oracle POST 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}`。16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。真实网鼎杯白虎 Misc-04 已验证：`1/2/3` 拼接→补缺失 `PK` 与 local usize→拆串联 ZIP→伪加密修复→`!@#QQQ0010flag****` 四位数字掩码命中 `!@#QQQ0010flag8456`→提取 JPG 尾嵌 PNG→CRC/宽高修复 `620x92` 与水平翻转图，两段图像拼出 `wdflag{5fgh576eee739dh7u904bea4860s4eg5}`；真实 HacktivityCon Chess Cheater WAV 自动 Morse 解出 `ARCANGELORICCIARDI`，Spy vs Spy PNG 自动导出 red0 bitplane 图且肉眼可读 `flag{two_MAD_spies}`；RUB-SysSec 真实 5G registration-oneplus/quectel 抓包均提取网络侧 SUPI `001010000044882` 并生成 `flag{001010000044882}`，同时解析空口加密 SUCI（protection scheme/key id/output）与 null-scheme NAS IMSI 合成样本。新增真实 KernelCon Cyberdyne VoIP 样本端到端验证：RTP/G.711 WAV、RFC2833 DTMF `9275`、Bell103 FSK 文本、SIP 号码 `14025905866` 与 XOR key 自动串联，命中 `kernel{bda5f253a372c85d5e537f4998a80417}`；真实 SECCON VoIP 样本自动双向提取 PCMU WAV，离线 Whisper 转写并按语音拼写规则还原 `SECCON{9001IVR}`；AperiCTF Pick up the phone 2 的 G.722 RTP 自动解码语音 DTMF 十进制 ASCII 并还原流量内 token `APRK{PHr34k1n6}`（公开 writeup 末尾写作 `APRK{PHr34k1n6!}`，但音频十进制序列不含 `33/!`），3DSCTF HALP PCMA RTP 自动还原拨号序列 `4952061545946271`，BSides Denominate G.722/RFC2833 自动还原 `19713#`。真实网鼎杯青龙 Misc-03 `c.pcap` 验证 webshell 归因，定位 `hacker.php` 上传者 `39.168.5.60`；Pentathon Last Transmission 类 UDP Base64 AES key/IV + ICMP AES-CBC PNG 题型已用高保真合成样本端到端恢复原始 PNG；SINCON 类明文 SIP/SDP + SDES-SRTP 语音题已双重验证：公开 Linphone SDES/SRTP 样本自动匹配 6 个 crypto 候选并认证解密 1145 个 SRTP 包、双向 PCMU 音频和两条视频流全部标为 SRTP；高保真合成 pcap 975 个 SRTP 包全部认证解密，语音内连续三位十进制 DTMF 自动命中 `flag{srtp_ok}`。新增 DEADFACE 风格高保真链验证：诊断 tar.gz 中 SSLKEYLOGFILE → TLS 1.3 SIP-TLS 解密 → SDES/SRTP 975 包认证解密 → DTMF 命中 `flag{srtp_ok}`；真实 ACTF 2022 FFSK modem.wav 经 FTP 传输样本端到端完成 Bell103→Manchester→Hamming(20,15)→Base64 PNG→QR，命中 `ACTF{wow_h0w_IEEE_U_r}`；真实 Huntress 2025 Bussing Around Modbus 样本按寄存器拆通道、reg0 bitstream 组 ZIP、流量密码自动爆破并命中 `flag{4d2a66c5ed8bb8cd4e4e1ab32c71f7a3}`；真实 picoCTF WPA-ing Out 样本自动破解 `mickeymouse` 并解密 172 个 WPA 数据帧。真实 UIUCTF 2020 RFCland 样本自动只选 evil-bit 包、按连续 Base64 流重组 5 个 JPEG 分片并落盘完整 200x200 flag 图片（图内可见 `uiuctf{time_to_take_april_fools_seriously_next_time}`）。新增真实 OpenSSL TLS1.2 互操作验证：ECDHE-RSA-AES128-GCM-SHA256 与 ECDHE-RSA-AES128-SHA256(encrypt-then-MAC) 均用 CLIENT_RANDOM keylog 自动解密并命中 `flag{tls12_ok}`；高保真 BOT/UAS USB Mass Storage 样本均重建一致磁盘镜像、提取 FAT 文件 `flag{usb_mass_storage_ok}` 并 carve 出完整 PNG；HackTM StrangePCAP 式组合链（USB 磁盘加密 ZIP + 键盘输入密码）已端到端自动解出 ZIP 条目并提升混合前缀 `HackTM{...}` flag。
 11. 前端已改为面向新手的一键分析/智能结论工作流，但仍不是对 LovelySpark 原页面的逐像素复刻。
 
 ## 安全边界

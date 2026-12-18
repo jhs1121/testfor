@@ -23,7 +23,7 @@
       </div>
       <input id="pcapPath" placeholder="也可以粘贴完整路径，回车分析" onkeydown="if(event.key==='Enter')analyzePcap()">
       <div class="pathbox" id="selectedPath">尚未选择文件</div><div class="filechips" id="recentFiles"></div>
-      <div class="row" style="margin-top:9px"><button class="primary" onclick="analyzePcap()">开始完整分析</button></div>
+      <div class="row" style="margin-top:9px"><button class="primary" onclick="analyzePcap()">开始完整分析</button><button onclick="downloadAsrModel()" title="一次性下载约 64MB；之后分析完全离线">语音模型</button></div>
       <details class="advanced"><summary>日志 / EVTX 分析</summary><input id="logPath" placeholder="日志或 EVTX 路径"><button onclick="analyzeLog()">分析日志</button></details>
     </div>
     <div class="side-sec">
@@ -120,7 +120,7 @@ async function executeOperation(){try{let args={};try{args=JSON.parse(document.g
 function render(){if(!state.result){emptyState();return}
   const fn={overview:renderOverview,modules:renderModules,streams:renderStreams,packets:renderPackets,flags:renderFlags,artifacts:renderArtifacts,raw:()=>setOut(`<pre>${pretty(state.result)}</pre>`)}[state.tab];
   (fn||renderOverview)()}
-function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
+function collectFlags(){const out=new Set();for(const m of state.result?.modules||[]){if(m.module_id==='flags'){for(const f of m.data?.flags||[]){if(f.value)out.add(f.value)}}}const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
 function scalarText(v){if(v==null)return'';if(Array.isArray(v))return v.slice(0,6).map(scalarText).filter(Boolean).join(', ');if(typeof v==='object')return'';const s=String(v);return s.length>180?s.slice(0,180)+'…':s}
 function collectFindings(){const out=[];const seen=new Set();const keyRe=/password|passwd|pwd|credential|supi|imsi|msisdn|dtmf|morse|qr|ssid|wpa|cracked|attacker|uploader|zip_password|modem|transcript|token|user(name)?/i;
   function add(type,label,value,module){value=scalarText(value);if(!value||value.length<2)return;const k=type+'|'+label+'|'+value;if(seen.has(k)||out.length>=80)return;seen.add(k);out.push({type,label,value,module})}
@@ -168,6 +168,7 @@ async function downloadArtifact(key,name){try{const r=await invokeOp('artifact_b
 async function followStream(sid){try{const r=await invokeOp('follow_stream_segments',{stream_id:sid});if(r.segments&&r.segments.length){const html=r.segments.slice(0,400).map(sg=>{const bytes=Uint8Array.from(atob(sg.bytes_b64),c=>c.charCodeAt(0));const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const color=sg.direction===0?'#ff7b72':'#79c0ff';return `<pre style="color:${color};margin:2px 0;border-left:3px solid ${color};padding-left:8px">${esc(txt.slice(0,6000))}</pre>`}).join('');setOut(`<h2>Stream ${sid} <span class="small">红=方向0 蓝=方向1，共 ${r.count} 段</span></h2>${html}`)}else{const r2=await invokeOp('follow_stream',{stream_id:sid});setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(r2.text||'').slice(0,30000))}</pre>`)}}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function saveArtifact(key,name){const out=prompt('保存到路径',name);if(!out)return;try{const r=await invokeOp('save_artifact',{...artifactLookup(key),output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
 async function copyText(t){try{await navigator.clipboard.writeText(t)}catch(e){}}
+async function downloadAsrModel(){if(!confirm('语音模型只需下载一次，约 64MB；下载后所有语音分析完全离线。现在下载？'))return;try{alert('开始下载语音模型，网络慢时可能需要几分钟；请不要关闭窗口。');const r=await invokeOp('download_asr_model',{});alert('语音模型已就绪：'+(r.model_dir||'本地目录')+'。后续分析会自动启用离线语音转写。')}catch(e){alert('语音模型下载失败：'+e)}}
 init();
 </script>
 </body>

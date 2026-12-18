@@ -35,6 +35,7 @@
 "decrypt_smb3_with_credentials",
 "decrypt_webshell_payload",
 "detect_encoding",
+"download_asr_model",
 "evaluate_condition",
 "export_analysis_json",
 "export_analysis_value",

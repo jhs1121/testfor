@@ -1211,6 +1211,10 @@ pub(crate) fn plausible_flag_candidate(value:&str)->bool{
     let prefix_lower=prefix.to_ascii_lowercase();
     let trusted_short_prefix=prefix_lower.contains("ctf")||prefix_lower.contains("flag")||prefix_lower.contains("key")||prefix.bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'_');
     if inner.len()<8&&!trusted_short_prefix{return false}
+    // A lone lowercase character glued to an all-caps event prefix is usually a
+    // base64/transport byte adjacent to the real flag rather than a deliberate
+    // mixed-case prefix (eg nMALOY{...}).
+    if prefix.len()>=3&&prefix.as_bytes()[0].is_ascii_lowercase()&&prefix[1..].bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'_'){return false}
     if inner.bytes().any(|c|matches!(c,b'\\'|b'['|b']'|b'"'|b'\''|b'`'|b';'|b'<'|b'>')){return false}
     let len=inner.len();
     let alnum=inner.bytes().filter(|c|c.is_ascii_alphanumeric()).count();
@@ -1422,7 +1426,7 @@ mod tests{
         for good in ["APRK{PHr34k1n6}","MALOY{893d0c85065c6cf39d2f3f66}","kernel{bda5f253a372c85d5e537f4998a80417}","flag{two_MAD_spies}","HTB{13713#}","HackTM{88f1005c6b308c2713993af1218d8ad2ffaf3eb927a3f73dad3654dc1d00d4ae}","3DS{4952061545946271}"]{
             assert!(plausible_flag_candidate(good),"{good}");
         }
-        for bad in ["FDM{z[XwhguE@APjgs\\\\}","KFKDHN{JLkIDckBkMMKkeXIITNmhIDyF^MMKJHbEHZfnMo@fHd}","cxEAvXbeGafZKEY{@WzEuzy`XEDhF@w`yWzuzTvzxddU`vtVbUPfzQUtDdDzZVfbAYW@YWetBvDzYVvHaaEWWbzTpEF}","HX_SX{rswqrstY}","cc{.x.7i}","bV{-###}","C8o{x2|J%k8.}"]{
+        for bad in ["FDM{z[XwhguE@APjgs\\\\}","KFKDHN{JLkIDckBkMMKkeXIITNmhIDyF^MMKJHbEHZfnMo@fHd}","cxEAvXbeGafZKEY{@WzEuzy`XEDhF@w`yWzuzTvzxddU`vtVbUPfzQUtDdDzZVfbAYW@YWetBvDzYVvHaaEWWbzTpEF}","HX_SX{rswqrstY}","cc{.x.7i}","bV{-###}","C8o{x2|J%k8.}","nMALOY{845b503a7fb9d7150a846135}"]{
             assert!(!plausible_flag_candidate(bad),"{bad}");
         }
     }

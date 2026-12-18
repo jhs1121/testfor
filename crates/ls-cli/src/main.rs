@@ -12,6 +12,15 @@ async fn main() {
 async fn real_main() -> ls_core::Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(|| ls_core::CoreError::InvalidInput("usage: ls-cli <capture>|--catalog|--log <file>|--export-json <db> <session> <out>|--export-html <db> <session> <out>".into()))?;
+    if command == "download-asr-model" || command == "--download-asr-model" {
+        let dir=args.next().map(std::path::PathBuf::from).unwrap_or_else(||{
+            let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(||std::path::PathBuf::from("."));
+            home.join(".local/share/lovelyspark-clone/whisper-base-en-q5")
+        });
+        let result=ls_ops::invoke_operation("download_asr_model",json!({"dir":dir}))?;
+        println!("{}",serde_json::to_string_pretty(&result).unwrap());
+        return Ok(());
+    }
     if command == "--catalog" {
         let implemented = ls_analyzers::implemented_analyzer_ids();
         let catalog = ls_analyzers::analyzer_catalog().into_iter().map(|e| json!({
