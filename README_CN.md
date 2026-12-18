@@ -89,13 +89,16 @@ target\debug\ls-cli.exe --log C:\path\to\security.evtx
 target\debug\lovelyspark-clone-app.exe
 ```
 
-当前界面支持：
+当前界面按新手一键流程设计：
 
-1. 输入 PCAP 路径并运行完整分析；
-2. 输入日志/EVTX 路径并运行日志模块；
-3. 分页查询 packet；
-4. 导出 JSON/HTML 报告；
-5. 手工执行任意 operation，自动带上当前 `db_path/session_id`。
+1. 拖入流量文件，或点击“选择文件”使用系统文件选择器；选择后会自动开始分析；
+2. 粘贴路径时可回车或点击“开始完整分析”，全程无需先手写过滤表达式；
+3. “智能结论”优先展示 flag、提取文件、凭据/密码、5G 身份、媒体线索和攻击归因；
+4. 提取文件页支持名称/类型搜索、图片缩略图与音频预览、在线查看和存盘；
+5. 数据包页可用协议下拉框、IP、端口点选筛选，Wireshark 风格表达式仅作为高级选项；
+6. 报告导出会打开系统保存对话框；高级 operation 仍保留在折叠面板中。
+
+界面内嵌中文 subset 字体以避免 Linux/精简环境缺字；字体基于 Noto Sans SC，许可证见 `apps/desktop/dist/assets/LovelySparkSansSC-OFL.txt`。
 
 ## MCP stdio
 
@@ -156,7 +159,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 
 ## 显示过滤器
 
-`filter_packets` / `export_filtered_pcap` 等支持简化 Wireshark 风格表达式：`tcp`、`http`、`dns`、`ip.addr==1.2.3.4`、`tcp.port==80`、`frame.len>100`、`contains`、`matches`，以及 `&&`/`||`/`!` 组合。
+桌面端默认用协议下拉框、IP 和端口生成过滤条件，不要求新手手写表达式；`filter_packets` / `export_filtered_pcap` 仍支持简化 Wireshark 风格表达式：`tcp`、`http`、`dns`、`modbus`、`sip`、`ip.addr==1.2.3.4`、`tcp.port==80`、`frame.len>100`、`contains`、`matches`，以及 `&&`/`||`/`!` 组合。
 
 ## 重要限制
 
@@ -178,7 +181,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 14. HTTP 提取含 User-Agent/Content-Type/Referer/请求体，gzip 压缩请求体自动解压；数字文件名 `/1 /2 /3` 保留原文件名供碎片拼接；DNS 隧道除 hex/base32/base64 拼接外支持显式序号乱序块重排；协议关键词识别不受标准端口限制。
 15. ls-cli 支持 --evtx 子命令（真实 Windows Security.evtx 26867 条记录验证：进程创建/登录失败/账户变更事件提取）。
 真实网鼎杯白虎原题端到端验证：Misc-02 `UPF.cap` 命中 `wdflag{3111845611122011}`，Misc-01 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}`，Misc-03 `0.pcapng` 从 1172 个 oracle POST 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}`。16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。真实网鼎杯白虎 Misc-04 已验证：`1/2/3` 拼接→补缺失 `PK` 与 local usize→拆串联 ZIP→伪加密修复→`!@#QQQ0010flag****` 四位数字掩码命中 `!@#QQQ0010flag8456`→提取 JPG 尾嵌 PNG→CRC/宽高修复 `620x92` 与水平翻转图，两段图像拼出 `wdflag{5fgh576eee739dh7u904bea4860s4eg5}`；真实 HacktivityCon Chess Cheater WAV 自动 Morse 解出 `ARCANGELORICCIARDI`，Spy vs Spy PNG 自动导出 red0 bitplane 图且肉眼可读 `flag{two_MAD_spies}`；RUB-SysSec 真实 5G registration-oneplus/quectel 抓包均提取网络侧 SUPI `001010000044882` 并生成 `flag{001010000044882}`，同时解析空口加密 SUCI（protection scheme/key id/output）与 null-scheme NAS IMSI 合成样本。新增真实 KernelCon Cyberdyne VoIP 样本端到端验证：RTP/G.711 WAV、RFC2833 DTMF `9275`、Bell103 FSK 文本、SIP 号码 `14025905866` 与 XOR key 自动串联，命中 `kernel{bda5f253a372c85d5e537f4998a80417}`；真实 SECCON VoIP 样本自动双向提取 PCMU WAV；AperiCTF Pick up the phone 2 的 G.722 RTP 自动解码语音 DTMF 十进制 ASCII 并还原流量内 token `APRK{PHr34k1n6}`（公开 writeup 末尾写作 `APRK{PHr34k1n6!}`，但音频十进制序列不含 `33/!`），3DSCTF HALP PCMA RTP 自动还原拨号序列 `4952061545946271`，BSides Denominate G.722/RFC2833 自动还原 `19713#`。真实网鼎杯青龙 Misc-03 `c.pcap` 验证 webshell 归因，定位 `hacker.php` 上传者 `39.168.5.60`；Pentathon Last Transmission 类 UDP Base64 AES key/IV + ICMP AES-CBC PNG 题型已用高保真合成样本端到端恢复原始 PNG；SINCON 类明文 SIP/SDP + SDES-SRTP 语音题已双重验证：公开 Linphone SDES/SRTP 样本自动匹配 6 个 crypto 候选并认证解密 1145 个 SRTP 包、双向 PCMU 音频和两条视频流全部标为 SRTP；高保真合成 pcap 975 个 SRTP 包全部认证解密，语音内连续三位十进制 DTMF 自动命中 `flag{srtp_ok}`。新增 DEADFACE 风格高保真链验证：诊断 tar.gz 中 SSLKEYLOGFILE → TLS 1.3 SIP-TLS 解密 → SDES/SRTP 975 包认证解密 → DTMF 命中 `flag{srtp_ok}`；真实 ACTF 2022 FFSK modem.wav 经 FTP 传输样本端到端完成 Bell103→Manchester→Hamming(20,15)→Base64 PNG→QR，命中 `ACTF{wow_h0w_IEEE_U_r}`；真实 Huntress 2025 Bussing Around Modbus 样本按寄存器拆通道、reg0 bitstream 组 ZIP、流量密码自动爆破并命中 `flag{4d2a66c5ed8bb8cd4e4e1ab32c71f7a3}`；真实 picoCTF WPA-ing Out 样本自动破解 `mickeymouse` 并解密 172 个 WPA 数据帧。真实 UIUCTF 2020 RFCland 样本自动只选 evil-bit 包、按连续 Base64 流重组 5 个 JPEG 分片并落盘完整 200x200 flag 图片（图内可见 `uiuctf{time_to_take_april_fools_seriously_next_time}`）。
-11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
+11. 前端已改为面向新手的一键分析/智能结论工作流，但仍不是对 LovelySpark 原页面的逐像素复刻。
 
 ## 安全边界
 

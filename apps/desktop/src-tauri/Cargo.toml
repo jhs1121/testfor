@@ -19,4 +19,5 @@ ls-export = { path = "../../../crates/ls-export" }
 ls-ops = { path = "../../../crates/ls-ops" }
 serde.workspace = true
 serde_json.workspace = true
+rfd = "0.15"
 uuid.workspace = true

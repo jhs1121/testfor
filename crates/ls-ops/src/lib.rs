@@ -1208,6 +1208,13 @@ fn eval_filter_ast(ast:&FilterAst,p:&serde_json::Value)->bool{
                 "dns"=>(col=="udp"&&(p["sport"].as_i64()==Some(53)||p["dport"].as_i64()==Some(53))),
                 "http"=>col=="tcp"&&([80,8080,8000,8081,8888].contains(&p["sport"].as_i64().unwrap_or(0))||[80,8080,8000,8081,8888].contains(&p["dport"].as_i64().unwrap_or(0))),
                 "tls"|"ssl"=>col=="tcp"&&([443,8443,9443].contains(&p["sport"].as_i64().unwrap_or(0))||[443,8443,9443].contains(&p["dport"].as_i64().unwrap_or(0))),
+                "modbus"=>col=="tcp"&&(p["sport"].as_i64()==Some(502)||p["dport"].as_i64()==Some(502)),
+                "sip"|"rtsp"=>{
+                    let ports: &[i64]=if proto=="sip"{&[5060,5061]}else{&[554,8554]};
+                    (col=="tcp"||col=="udp")&&(ports.contains(&p["sport"].as_i64().unwrap_or(0))||ports.contains(&p["dport"].as_i64().unwrap_or(0)))
+                },
+                "s7"|"s7comm"=>col=="tcp"&&(p["sport"].as_i64()==Some(102)||p["dport"].as_i64()==Some(102)),
+                "iec104"=>col=="tcp"&&(p["sport"].as_i64()==Some(2404)||p["dport"].as_i64()==Some(2404)),
                 "mysql"|"postgresql"|"postgres"|"mongodb"|"redis"|"ftp"|"ssh"|"smtp"|"telnet"|"mqtt"|"smb"|"rdp"=>{
                     let ports: &[i64]=match proto.as_str(){"mysql"=>&[3306],"postgresql"|"postgres"=>&[5432],"mongodb"=>&[27017],"redis"=>&[6379],"ftp"=>&[20,21],"ssh"=>&[22],"smtp"=>&[25,465,587],"telnet"=>&[23],"mqtt"=>&[1883,8883],"smb"=>&[445],"rdp"=>&[3389],_=>&[]};
                     col=="tcp"&&(ports.contains(&p["sport"].as_i64().unwrap_or(0))||ports.contains(&p["dport"].as_i64().unwrap_or(0)))

@@ -5,155 +5,169 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LovelySpark Clone</title>
   <style>
-    :root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922}
-    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}header{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid var(--border);background:#0a0d12}h1{font-size:18px;margin:0}.badge{color:var(--muted);font-size:12px}.wrap{display:grid;grid-template-columns:300px 1fr;gap:14px;padding:14px;height:calc(100vh - 58px)}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;overflow:auto}input,button{height:32px;border-radius:8px;border:1px solid var(--border);background:#0d1117;color:var(--text);padding:0 10px}input{width:100%;margin:4px 0}button{background:#21262d;cursor:pointer}button.primary{background:var(--accent);border-color:var(--accent);color:#06111f;font-weight:700}button:hover{filter:brightness(1.15)}label{font-size:12px;color:var(--muted)}.row{display:flex;gap:8px}.row button{flex:1}.tabs{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap;position:sticky;top:-14px;background:var(--panel);z-index:10;padding:8px 0;border-bottom:1px solid var(--border)}.tabs button{height:28px;font-size:12px;padding:0 10px}.tabs button.active{border-color:var(--accent);color:var(--accent)}pre{background:#0a0d12;border:1px solid var(--border);padding:10px;border-radius:8px;white-space:pre-wrap;font-size:12px;overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--border);padding:5px 8px;text-align:left}th{color:var(--muted);font-weight:500}tr.clickable{cursor:pointer}tr.clickable:hover{background:#1c2129}.module{border:1px solid var(--border);border-radius:10px;margin:8px 0;padding:10px}.module h3{font-size:14px;margin:0 0 6px;cursor:pointer}.kv{display:grid;grid-template-columns:110px 1fr;gap:4px;font-size:12px}.kv span:nth-child(odd){color:var(--muted)}.err{color:#ff7b72}.ok{color:var(--ok)}.warn{color:var(--warn)}.flagbox{font-family:monospace;font-size:15px;color:var(--ok);border:1px solid #2ea04355;border-radius:8px;padding:8px 12px;margin:6px 0;background:#3fb95011}.bar{height:10px;background:#21262d;border-radius:5px;overflow:hidden}.bar>div{height:100%;background:var(--accent)}.proto-row{display:grid;grid-template-columns:110px 1fr 70px;gap:8px;align-items:center;font-size:12px;margin:4px 0}.hexdump{font-family:Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre}.hex-ascii{color:#7ee787}.side-sec{border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:12px}details.module pre{max-height:420px}summary{cursor:pointer;font-weight:600;font-size:13px}.small{font-size:11px;color:var(--muted)}button.mini{height:22px;font-size:11px;padding:0 8px}
+    @font-face{font-family:LovelySparkSC;src:url('assets/LovelySparkSansSC-subset.woff2') format('woff2');font-display:swap}
+    :root{color-scheme:dark;--bg:#0b1020;--panel:#121a2b;--panel2:#0e1524;--border:#263349;--text:#edf3ff;--muted:#91a0b8;--accent:#58a6ff;--accent2:#7c5cff;--ok:#3fb950;--warn:#d29922;--danger:#ff7b72;--cyan:#39c5cf}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 20% -10%,#1b2a4a 0,#0b1020 42%);color:var(--text);font:14px/1.5 LovelySparkSC,system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}header{display:flex;align-items:center;justify-content:space-between;padding:13px 20px;border-bottom:1px solid var(--border);background:rgba(8,13,24,.92)}h1{font-size:18px;margin:0}.subtitle{font-size:12px;color:var(--muted);margin-top:2px}.badge{color:var(--muted);font-size:12px}.wrap{display:grid;grid-template-columns:326px 1fr;gap:14px;padding:14px;height:calc(100vh - 64px)}.panel{background:rgba(18,26,43,.96);border:1px solid var(--border);border-radius:14px;padding:14px;overflow:auto;box-shadow:0 12px 40px #0006}input,button,select,textarea{font:inherit;border-radius:9px;border:1px solid var(--border);background:#0b1220;color:var(--text);padding:0 10px}input,button,select{height:34px}input,select{width:100%;margin:4px 0}button{background:#1c2638;cursor:pointer}button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:0;color:white;font-weight:700;height:42px;font-size:15px}button.success{background:#173c2a;border-color:#2ea043;color:#7ee787}button.ghost{background:transparent}button:hover{filter:brightness(1.16)}label{font-size:12px;color:var(--muted);font-weight:600}.row{display:flex;gap:8px}.row>*{flex:1}.side-sec{border-bottom:1px solid var(--border);padding-bottom:13px;margin-bottom:13px}.side-sec:last-child{border-bottom:0;margin-bottom:0}.step{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#24405f;color:#9ecbff;font-size:11px;margin-right:6px}.dropzone{border:1.5px dashed #42618b;border-radius:12px;background:#0c1628;padding:14px;text-align:center;margin:6px 0 10px;transition:.15s}.dropzone.over{border-color:var(--ok);background:#0e251b}.drop-title{font-weight:700}.drop-sub{font-size:11px;color:var(--muted);margin:4px 0 10px}.pathbox{font-size:11px;color:var(--muted);word-break:break-all;background:#0a0f1b;border-radius:8px;padding:6px;margin-top:6px;min-height:26px}.tabs{display:flex;gap:5px;margin-bottom:12px;flex-wrap:wrap;position:sticky;top:-14px;background:rgba(18,26,43,.98);z-index:10;padding:9px 0;border-bottom:1px solid var(--border)}.tabs button{height:29px;font-size:12px;padding:0 12px;border-radius:999px}.tabs button.active{border-color:var(--accent);color:#9ecbff;background:#163252}pre{background:#0a0f1b;border:1px solid var(--border);padding:10px;border-radius:9px;white-space:pre-wrap;font-size:12px;overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--border);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}tr.clickable{cursor:pointer}tr.clickable:hover{background:#18233a}.module{border:1px solid var(--border);border-radius:11px;margin:8px 0;padding:10px;background:#0e1524}.module h3{font-size:14px;margin:0 0 6px;cursor:pointer}.kv{display:grid;grid-template-columns:110px 1fr;gap:4px;font-size:12px}.kv span:nth-child(odd){color:var(--muted)}.err{color:var(--danger)}.ok{color:var(--ok)}.warn{color:var(--warn)}.flagbox{display:flex;align-items:center;justify-content:space-between;gap:10px;font-family:Consolas,monospace;font-size:15px;color:#7ee787;border:1px solid #2ea04366;border-radius:10px;padding:9px 12px;margin:7px 0;background:linear-gradient(90deg,#3fb95018,#3fb95008)}.bar{height:9px;background:#202a3e;border-radius:5px;overflow:hidden}.bar>div{height:100%;background:linear-gradient(90deg,var(--accent),var(--cyan))}.proto-row{display:grid;grid-template-columns:110px 1fr 70px;gap:8px;align-items:center;font-size:12px;margin:5px 0}.hexdump{font-family:Consolas,monospace;font-size:12px;line-height:1.6;white-space:pre}.hex-ascii{color:#7ee787}details.module pre{max-height:420px}summary{cursor:pointer;font-weight:600;font-size:13px}.small{font-size:11px;color:var(--muted)}button.mini{height:23px;font-size:11px;padding:0 8px}.hero{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}.hero .card,.stat,.finding,.artifact-card{background:linear-gradient(180deg,#142036,#0e1728);border:1px solid var(--border);border-radius:12px;padding:13px}.card h3,.stat b{font-size:15px;margin:0}.card p{color:var(--muted);font-size:12px;margin:8px 0 0}.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:10px 0 14px}.stat{text-align:center}.stat b{display:block;font-size:22px;color:#9ecbff}.stat span{font-size:11px;color:var(--muted)}.finding{display:grid;grid-template-columns:110px 1fr;gap:8px;margin:7px 0;padding:9px 11px}.finding .type{color:#9ecbff;font-size:11px}.finding .value{font-family:Consolas,monospace;word-break:break-all}.artifact-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-top:8px}.artifact-card{padding:9px;min-height:82px}.artifact-name{font-size:12px;word-break:break-all}.artifact-kind{font-size:10px;color:var(--cyan)}.thumb{width:100%;height:88px;object-fit:contain;background:white;border-radius:7px;margin-top:6px}.navgrid{display:grid;grid-template-columns:1fr 1fr;gap:7px}.navgrid button{height:30px;font-size:12px}.chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:7px}.chips button{height:24px;font-size:11px;border-radius:999px;padding:0 9px}.advanced{margin-top:9px;border-top:1px solid var(--border);padding-top:8px}.advanced summary{color:var(--muted);font-size:12px}.empty-help{margin-top:18px;color:var(--muted);font-size:12px}.section-title{display:flex;align-items:center;justify-content:space-between;margin-top:15px}.statusline{padding:10px 12px;border-radius:10px;background:#10231a;border:1px solid #2ea04355;color:#7ee787}.filechips{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}.filechips button{height:24px;font-size:11px}.audio-preview{width:100%;margin-top:8px}.progress-note{margin-top:10px;color:#9ecbff;font-size:12px}
   </style>
 </head>
 <body>
-<header><h1>LovelySpark Clone</h1><div class="badge" id="catalogBadge">catalog loading...</div></header>
+<header><div><h1>LovelySpark Clone</h1><div class="subtitle">离线 CTF 流量分析工作台 · 拖入文件，一键出结果</div></div><div class="badge" id="catalogBadge">catalog loading...</div></header>
 <div class="wrap">
   <aside class="panel">
     <div class="side-sec">
-      <label>PCAP / PCAPNG 路径</label><input id="pcapPath" placeholder="C:\samples\challenge.pcapng">
-      <button class="primary" onclick="analyzePcap()">分析流量</button>
-      <label style="margin-top:8px;display:block">日志 / EVTX 路径</label><input id="logPath" placeholder="C:\samples\access.log">
-      <button onclick="analyzeLog()">分析日志</button>
+      <label><span class="step">1</span>选择文件</label>
+      <div class="dropzone" id="dropZone">
+        <div class="drop-title">拖放流量文件到这里</div>
+        <div class="drop-sub">支持 pcap / pcapng / cap / btsnoop；选择后立即离线分析</div>
+        <button onclick="pickInputFile()">选择文件</button>
+      </div>
+      <input id="pcapPath" placeholder="也可以粘贴完整路径，回车分析" onkeydown="if(event.key==='Enter')analyzePcap()">
+      <div class="pathbox" id="selectedPath">尚未选择文件</div><div class="filechips" id="recentFiles"></div>
+      <div class="row" style="margin-top:9px"><button class="primary" onclick="analyzePcap()">开始完整分析</button></div>
+      <details class="advanced"><summary>日志 / EVTX 分析</summary><input id="logPath" placeholder="日志或 EVTX 路径"><button onclick="analyzeLog()">分析日志</button></details>
     </div>
     <div class="side-sec">
-      <label>显示过滤表达式</label><input id="filterExpr" placeholder='tcp.port == 80 && ip.src contains "192.168"'>
-      <button onclick="runDisplayFilter()">应用过滤器</button>
-      <div class="row" style="margin-top:6px"><button onclick="loadPackets()">查询数据包</button></div>
-      <div class="row" style="margin-top:4px"><input id="protocol" placeholder="协议" style="margin:0"><input id="ipFilter" placeholder="IP 包含" style="margin:0"></div>
+      <label><span class="step">2</span>查看结果</label>
+      <div class="navgrid">
+        <button onclick="jumpTab('overview')">智能结论</button>
+        <button onclick="jumpTab('flags')">Flags</button>
+        <button onclick="jumpTab('artifacts')">提取文件</button>
+        <button onclick="jumpTab('streams')">会话</button>
+        <button onclick="jumpTab('packets')">数据包</button>
+        <button onclick="jumpTab('modules')">模块细节</button>
+      </div>
     </div>
     <div class="side-sec">
-      <label>报告导出路径</label><input id="exportPath" placeholder="C:\reports\report.html">
+      <label>数据包快速筛选</label>
+      <select id="quickProto"><option value="">全部协议</option><option>http</option><option>dns</option><option>tls</option><option>tcp</option><option>udp</option><option>icmp</option><option>ftp</option><option>modbus</option><option>sip</option><option>rtsp</option><option>s7</option><option>iec104</option><option>smb</option><option>mysql</option><option>redis</option><option>mqtt</option><option>arp</option></select>
+      <div class="row"><input id="quickIp" placeholder="IP 包含，可选" style="margin:4px 0"><input id="quickPort" placeholder="端口，可选" style="margin:4px 0"></div>
+      <button onclick="quickPacketQuery()">查询数据包</button>
+      <div class="chips"><button onclick="presetFilter('http')">HTTP</button><button onclick="presetFilter('dns')">DNS</button><button onclick="presetFilter('icmp')">ICMP</button><button onclick="presetFilter('tls')">TLS</button><button onclick="presetFilter('ftp')">FTP</button></div>
+      <details class="advanced"><summary>高级：Wireshark 风格表达式</summary><input id="filterExpr" placeholder='tcp.port == 80 && ip.src contains "192.168"'><button onclick="runDisplayFilter()">应用表达式</button></details>
+      <input type="hidden" id="protocol"><input type="hidden" id="ipFilter">
+    </div>
+    <div class="side-sec">
+      <label>导出报告</label>
       <div class="row"><button onclick="exportReport('html')">HTML</button><button onclick="exportReport('json')">JSON</button><button onclick="exportReport('markdown')">MD</button></div>
-    </div>
-    <div class="side-sec">
-      <label>Operation</label><select id="opSelect" style="width:100%;height:30px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;margin:4px 0" onchange="document.getElementById('opName').value=this.value"></select>
-      <input id="opName" placeholder="decode_text">
-      <textarea id="opArgs" style="width:100%;height:80px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:12px">{"input":"","encoding":"base64"}</textarea>
-      <button onclick="executeOperation()">执行 Operation</button>
+      <button class="ghost" onclick="pickReportPath()">选择保存位置</button>
+      <input id="exportPath" placeholder="默认：lovelyspark-report.html">
+      <details class="advanced"><summary>高级 Operation 执行器</summary><select id="opSelect" onchange="document.getElementById('opName').value=this.value"></select><input id="opName" placeholder="decode_text"><textarea id="opArgs" style="width:100%;height:78px;padding:8px;font-size:12px;margin:4px 0">{"input":"","encoding":"base64"}</textarea><button onclick="executeOperation()">执行 Operation</button></details>
     </div>
   </aside>
   <main class="panel" id="mainPanel">
     <div class="tabs" id="tabbar">
-      <button class="active" data-tab="overview" onclick="showTab('overview')">概览</button>
-      <button data-tab="modules" onclick="showTab('modules')">模块</button>
-      <button data-tab="streams" onclick="showTab('streams')">Streams</button>
-      <button data-tab="packets" onclick="showTab('packets')">Packets</button>
+      <button class="active" data-tab="overview" onclick="showTab('overview')">智能结论</button>
       <button data-tab="flags" onclick="showTab('flags')">Flags</button>
-      <button data-tab="artifacts" onclick="showTab('artifacts')">Artifacts</button>
+      <button data-tab="artifacts" onclick="showTab('artifacts')">提取文件</button>
+      <button data-tab="streams" onclick="showTab('streams')">会话</button>
+      <button data-tab="packets" onclick="showTab('packets')">数据包</button>
+      <button data-tab="modules" onclick="showTab('modules')">模块细节</button>
       <button data-tab="raw" onclick="showTab('raw')">原始 JSON</button>
     </div>
-    <div id="output"><div class="badge">等待分析。不含 license、遥测和强制更新。</div></div>
+    <div id="output"></div>
   </main>
 </div>
 <script>
 const invoke = window.__TAURI__?.core?.invoke;
-let state = { result:null, tab:'overview', packets:null, packetHex:null, modulesOpen:{} };
+let state = { result:null, tab:'overview', packets:null, packetHex:null, modulesOpen:{}, catalog:{} };
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function jsq(s){return encodeURIComponent(String(s??''))}
 function pretty(x){return esc(JSON.stringify(x,null,2))}
 function setOut(html){document.getElementById('output').innerHTML=html}
 function kv(obj){return '<div class="kv">'+Object.entries(obj||{}).map(([k,v])=>`<span>${esc(k)}</span><span>${esc(typeof v==='object'?JSON.stringify(v):v)}</span>`).join('')+'</div>'}
 function showTab(t){state.tab=t;document.querySelectorAll('#tabbar button').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));render()}
+function jumpTab(t){if(!state.result)return showTab(t);showTab(t)}
 async function call(name,args){if(!invoke)throw new Error('Tauri bridge unavailable');return await invoke(name,args)}
 async function invokeOp(name,args){if(state.result?.db_path&&!args.db_path){args.db_path=state.result.db_path;args.session_id=state.result.session_id}return await call('invoke_operation',{name,args})}
+function emptyState(){setOut(`<div class="hero"><div class="card"><h3>1. 拖入或选择流量</h3><p>不需要先写过滤表达式。支持常见 PCAP、PCAPNG、NetMon cap 和蓝牙 btsnoop。</p></div><div class="card"><h3>2. 点击开始完整分析</h3><p>自动运行全部协议、隐写、压缩包、媒体、无线、VoIP 和 CTF 深解码模块。</p></div><div class="card"><h3>3. 直接看智能结论</h3><p>Flag、提取文件、密码线索、协议摘要和安全事件会优先排在前面；底层数据仍可点开查看。</p></div></div><div class="empty-help">提示：分析完成后，左侧可用协议/IP/端口做点选筛选。高级表达式只是可选项，不是必需步骤。</div>`)}
 async function init(){
+  emptyState();
   try{
     const c=await call('get_analyzer_catalog');
-    document.getElementById('catalogBadge').textContent=`${c.analyzers.filter(a=>a.implemented).length}/${c.analyzers.length} modules implemented`;
+    state.catalog=Object.fromEntries((c.analyzers||[]).map(a=>[a.id,a]));
+    document.getElementById('catalogBadge').textContent=`${c.analyzers.filter(a=>a.implemented).length}/${c.analyzers.length} 个分析模块可用 · 本地离线`;
     const ops=await call('invoke_operation',{name:'list_operations',args:{}}).catch(()=>null);
     if(ops&&ops.operations){document.getElementById('opSelect').innerHTML='<option value="">常用 operations...</option>'+ops.operations.map(o=>`<option>${esc(typeof o==='string'?o:(o.name||o.id||JSON.stringify(o)))}</option>`).join('')}
   }catch(e){document.getElementById('catalogBadge').textContent='catalog error'}
+  renderRecentFiles();
+  const dz=document.getElementById('dropZone');
+  ['dragenter','dragover'].forEach(n=>dz.addEventListener(n,e=>{e.preventDefault();dz.classList.add('over')}));
+  ['dragleave','drop'].forEach(n=>dz.addEventListener(n,e=>{e.preventDefault();dz.classList.remove('over')}));
+  if(window.__TAURI__?.event?.listen){
+    window.__TAURI__.event.listen('tauri://drag-drop',ev=>{
+      const p=ev.payload?.paths?.[0];if(!p)return;
+      if(isLogPath(p)){document.getElementById('logPath').value=p;analyzeLog()}else{document.getElementById('pcapPath').value=p;updateSelectedPath();analyzePcap()}
+    }).catch(()=>{});
+  }
 }
-async function analyzePcap(){try{setOut('<div class="warn">正在解析 PCAP 并运行全部分析器...</div>');const r=await call('analyze_pcap',{path:document.getElementById('pcapPath').value});state={result:r,tab:'overview',packets:null,packetHex:null,modulesOpen:{}};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function analyzeLog(){try{setOut('<div class="warn">正在导入日志并运行日志模块...</div>');const r=await call('analyze_log',{path:document.getElementById('logPath').value});state={result:r,tab:'modules',packets:null,packetHex:null,modulesOpen:{}};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+function recentFiles(){try{return JSON.parse(localStorage.getItem('recentFiles')||'[]')}catch(e){return[]}}
+function rememberFile(p){if(!p)return;const rows=[p,...recentFiles().filter(x=>x!==p)].slice(0,6);localStorage.setItem('recentFiles',JSON.stringify(rows));renderRecentFiles()}
+function renderRecentFiles(){const el=document.getElementById('recentFiles');if(!el)return;const rows=recentFiles();el.innerHTML=rows.length?'<span class="small">最近文件</span>'+rows.map(p=>`<button title="${esc(p)}" onclick="useRecentFile(decodeURIComponent('${jsq(p)}'))">${esc(p.split('\\').pop().split('/').pop())}</button>`).join(''):''}
+function useRecentFile(p){if(isLogPath(p)){document.getElementById('logPath').value=p}else{document.getElementById('pcapPath').value=p;updateSelectedPath()}}
+function updateSelectedPath(){const p=document.getElementById('pcapPath').value.trim();document.getElementById('selectedPath').textContent=p||'尚未选择文件'}
+function isLogPath(p){return /\.(log|evtx)$/i.test(p||'')}
+async function pickInputFile(){try{const p=await call('pick_input_file',{});if(p){if(isLogPath(p)){document.getElementById('logPath').value=p;analyzeLog()}else{document.getElementById('pcapPath').value=p;updateSelectedPath();analyzePcap()}}}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function pickReportPath(){try{const p=await call('pick_report_path',{format:'html'});if(p)document.getElementById('exportPath').value=p}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function analyzePcap(){try{updateSelectedPath();setOut('<div class="warn">正在解析流量并运行全部分析器，请稍候...</div><div class="progress-note">大文件会先建立本地 SQLite 缓存，后续打开会更快。</div>');const r=await call('analyze_pcap',{path:document.getElementById('pcapPath').value.trim()});rememberFile(document.getElementById('pcapPath').value.trim());state={result:r,tab:'overview',packets:null,packetHex:null,modulesOpen:{},catalog:state.catalog};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function analyzeLog(){try{setOut('<div class="warn">正在导入日志并运行日志模块...</div>');const r=await call('analyze_log',{path:document.getElementById('logPath').value.trim()});rememberFile(document.getElementById('logPath').value.trim());state={result:r,tab:'modules',packets:null,packetHex:null,modulesOpen:{},catalog:state.catalog};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+function buildQuickExpression(){const parts=[];const proto=document.getElementById('quickProto').value.trim();const ip=document.getElementById('quickIp').value.trim();const port=document.getElementById('quickPort').value.trim();if(proto)parts.push(proto);if(ip)parts.push(`ip.addr contains "${ip.replaceAll('"','')}"`);if(port&&/^\d+$/.test(port))parts.push(`(tcp.port == ${port} || udp.port == ${port})`);return parts.join(' && ')}
+async function quickPacketQuery(){const expr=buildQuickExpression();document.getElementById('filterExpr').value=expr;if(expr)return runDisplayFilter();return loadPackets()}
+function presetFilter(proto){document.getElementById('quickProto').value=proto;quickPacketQuery()}
 async function loadPackets(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');state.packetHex=null;state.packets=await call('query_packets',{dbPath:state.result.db_path,sessionId:state.result.session_id,page:1,pageSize:200,protocol:document.getElementById('protocol').value||null,ip:document.getElementById('ipFilter').value||null});state.tab='packets';showTab('packets')}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function runDisplayFilter(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');const expr=document.getElementById('filterExpr').value;const r=await invokeOp('query_pcap_display_filter',{expression:expr,protocol:document.getElementById('protocol').value||undefined,ip:document.getElementById('ipFilter').value||undefined,page_size:300});state.packetHex=null;state.packets=r.result||r;state.tab='packets';showTab('packets')}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function exportReport(format){try{if(!state.result)return setOut('<pre class="err">先完成一次分析</pre>');const r=await call('export_report',{dbPath:state.result.db_path,sessionId:state.result.session_id,outputPath:document.getElementById('exportPath').value,format});setOut(`<pre class="ok">${pretty(r)}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function runDisplayFilter(){try{if(!state.result)return setOut('<pre class="err">先完成一次 PCAP 分析</pre>');const expr=document.getElementById('filterExpr').value;const r=await invokeOp('query_pcap_display_filter',{expression:expr,page_size:300});state.packetHex=null;state.packets=r.result||r;state.tab='packets';showTab('packets')}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function exportReport(format){try{if(!state.result)return setOut('<pre class="err">先完成一次分析</pre>');let out=document.getElementById('exportPath').value.trim();if(!out){out=await call('pick_report_path',{format});if(!out)return setOut('<div class="badge">已取消导出</div>');document.getElementById('exportPath').value=out}const r=await call('export_report',{dbPath:state.result.db_path,sessionId:state.result.session_id,outputPath:out,format});setOut(`<div class="statusline">报告已导出：${esc(r.exported||out)}</div>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function executeOperation(){try{let args={};try{args=JSON.parse(document.getElementById('opArgs').value||'{}')}catch(e){return setOut(`<pre class="err">参数 JSON 无效: ${esc(e)}</pre>`)}setOut('<div class="warn">正在执行 operation...</div>');const r=await invokeOp(document.getElementById('opName').value,args);setOut(`<pre class="ok">${pretty(r)}</pre>`)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-function render(){if(!state.result){setOut('<div class="badge">等待分析</div>');return}
+function render(){if(!state.result){emptyState();return}
   const fn={overview:renderOverview,modules:renderModules,streams:renderStreams,packets:renderPackets,flags:renderFlags,artifacts:renderArtifacts,raw:()=>setOut(`<pre>${pretty(state.result)}</pre>`)}[state.tab];
   (fn||renderOverview)()}
+function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
+function scalarText(v){if(v==null)return'';if(Array.isArray(v))return v.slice(0,6).map(scalarText).filter(Boolean).join(', ');if(typeof v==='object')return'';const s=String(v);return s.length>180?s.slice(0,180)+'…':s}
+function collectFindings(){const out=[];const seen=new Set();const keyRe=/password|passwd|pwd|credential|supi|imsi|msisdn|dtmf|morse|qr|ssid|wpa|cracked|attacker|uploader|zip_password|modem|transcript|token|user(name)?/i;
+  function add(type,label,value,module){value=scalarText(value);if(!value||value.length<2)return;const k=type+'|'+label+'|'+value;if(seen.has(k)||out.length>=80)return;seen.add(k);out.push({type,label,value,module})}
+  function walk(x,path,module,depth){if(depth>5||x==null)return;if(Array.isArray(x)){x.slice(0,30).forEach((v,i)=>walk(v,path,module,depth+1));return}if(typeof x==='object'){for(const [k,v] of Object.entries(x).slice(0,160)){if(keyRe.test(k)&&!/candidates_preview/i.test(k)&&(typeof v!=='object'||Array.isArray(v))){const type=/candidates_preview/i.test(k)?'候选密码（噪声较多）':(/pass|pwd|credential/i.test(k)?'凭据/密码':(/dtmf|morse|modem|qr/i.test(k)?'媒体线索':(/supi|imsi|msisdn/i.test(k)?'5G 身份':(/attacker|uploader/i.test(k)?'攻击归因':'关键线索'))));add(type,k,v,module)}walk(v,path?path+'.'+k:k,module,depth+1)}}}
+  (state.result?.modules||[]).forEach(m=>walk(m.data,'',m.module_id,0));const rank=x=>/candidates_preview/i.test(x.label)?3:(/password|zip_password|wpa|cracked|supi|imsi|dtmf|qr|transcript|token/i.test(x.label)?0:1);return out.sort((a,b)=>rank(a)-rank(b)).slice(0,14)}
 function renderOverview(){
-  const r=state.result;const ov=r.overview||{};
-  let protoPairs=[];
-  if(Array.isArray(ov.protocols)){protoPairs=ov.protocols.map(x=>[x.protocol||x.name||x[0],x.count??x.packets??x[1]??0])}
-  else if(ov.protocols&&typeof ov.protocols==='object'){protoPairs=Object.entries(ov.protocols)}
-  const total=protoPairs.reduce((a,b)=>a+(+b[1]||0),0)||1;
-  const rows=protoPairs.sort((a,b)=>(+b[1])-(+a[1])).map(([k,v])=>`<div class="proto-row"><span>${esc(k)}</span><div class="bar"><div style="width:${Math.round(100*(+v)/total)}%"></div></div><span>${v}</span></div>`).join('');
-  const fs=collectFlags();
-  const ss=r.streams||[];const talkers={};ss.forEach(st=>{const ep=(st.endpoint_a||'')+':'+(st.port_a??'');talkers[ep]=(talkers[ep]||0)+(st.bytes_a_to_b||0)+(st.bytes_b_to_a||0)});
-  const top=Object.entries(talkers).sort((a,b)=>b[1]-a[1]).slice(0,8);
-  setOut(`<h2>分析完成</h2>${kv({session_id:r.session_id,db_path:r.db_path,packets:r.packets,cached:r.cached,streams:ss.length,artifacts:(r.artifacts||[]).length,flags_detected:fs.length})}
-  ${top.length?`<h3>活跃端点 Top${top.length}</h3><table>${top.map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v} bytes</td></tr>`).join('')}</table>`:''}
-  ${fs.length?`<h3>Flags</h3>`+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''):''}
-  <h3>协议分布</h3>${rows||'<div class="badge">无</div>'}`)
+  const r=state.result;const ov=r.overview||{};const fs=collectFlags();const arts=r.artifacts||[];const findings=collectFindings();
+  let protoPairs=[];if(Array.isArray(ov.protocols)){protoPairs=ov.protocols.map(x=>[x.protocol||x.name||x[0],x.count??x.packets??x[1]??0])}else if(ov.protocols&&typeof ov.protocols==='object'){protoPairs=Object.entries(ov.protocols)}
+  const total=protoPairs.reduce((a,b)=>a+(+b[1]||0),0)||1;const rows=protoPairs.sort((a,b)=>(+b[1])-(+a[1])).slice(0,12).map(([k,v])=>`<div class="proto-row"><span>${esc(k)}</span><div class="bar"><div style="width:${Math.round(100*(+v)/total)}%"></div></div><span>${v}</span></div>`).join('');
+  const ss=r.streams||[];const topArts=arts.slice(0,8);
+  setOut(`<div class="statusline">分析完成。优先查看下面的 Flag、关键线索和提取文件；不需要先写过滤表达式。</div>
+  <div class="stats"><div class="stat"><b>${r.packets??0}</b><span>数据包</span></div><div class="stat"><b>${ss.length}</b><span>会话</span></div><div class="stat"><b>${fs.length}</b><span>Flag</span></div><div class="stat"><b>${arts.length}</b><span>提取文件</span></div><div class="stat"><b>${(r.modules||[]).length}</b><span>模块结果</span></div></div>
+  ${fs.length?`<h2>Flag 结果</h2>`+fs.map(f=>`<div class="flagbox"><span>${esc(f)}</span><button class="mini" onclick="copyText(decodeURIComponent('${jsq(f)}'))">复制</button></div>`).join(''):'<h2>Flag 结果</h2><div class="badge">未发现明文格式 flag；请查看提取文件和关键线索，图片/音频型答案通常在“提取文件”。</div>'}
+  ${findings.length?`<div class="section-title"><h2>关键线索</h2><span class="small">自动从模块结果中提取，最多显示 14 条</span></div>`+findings.map(x=>`<div class="finding"><span class="type">${esc(x.type)}<br>${esc(x.module)}</span><span><b>${esc(x.label)}</b><div class="value">${esc(x.value)}</div></span></div>`).join(''):''}
+  ${topArts.length?`<div class="section-title"><h2>优先提取文件</h2><button class="mini" onclick="showTab('artifacts')">查看全部</button></div><div class="artifact-grid">${topArts.map(a=>`<div class="artifact-card" style="cursor:pointer" onclick="showTab('artifacts')"><div class="artifact-kind">${esc(a.kind)}</div><div class="artifact-name">${esc(a.name)}</div><div class="small">${a.size} bytes</div></div>`).join('')}</div>`:''}
+  <div class="section-title"><h2>协议分布</h2><button class="mini" onclick="showTab('modules')">模块细节</button></div>${rows||'<div class="badge">无</div>'}`)
 }
-function renderModules(){const ms=state.result.modules||[];setOut(`<div class="small">${ms.length} 个模块结果，点击展开</div>`+ms.map(m=>{
-  const hasErr=m.summary&&m.summary.error;
-  return `<details class="module"><summary>${esc(m.module_id)}${hasErr?' <span class="err">[error]</span>':''} <span class="small">${esc(summarizeOne(m.summary))}</span></summary><h4>summary</h4><pre>${pretty(m.summary)}</pre><h4>data</h4><pre>${pretty(m.data)}</pre></details>`}).join(''))}
+function renderModules(){const ms=state.result.modules||[];setOut(`<div class="small">${ms.length} 个模块结果。先看摘要，只有需要证据时再展开原始 JSON。</div>`+ms.map(m=>{
+  const hasErr=m.summary&&m.summary.error;const cat=state.catalog[m.module_id]||{};
+  return `<details class="module"><summary>${esc(cat.name||m.module_id)}${hasErr?' <span class="err">[error]</span>':''} <span class="small">${esc(summarizeOne(m.summary))}</span></summary><div class="small" style="margin:6px 0">${esc(cat.description||m.module_id)}</div><h4>summary</h4><pre>${pretty(m.summary)}</pre><h4>data</h4><pre>${pretty(m.data)}</pre></details>`}).join(''))}
 function summarizeOne(s){if(!s||typeof s!=='object')return'';const e=Object.entries(s).slice(0,3).map(([k,v])=>`${k}:${typeof v==='object'?JSON.stringify(v).slice(0,30):v}`).join(' ');return e.slice(0,90)}
-function renderStreams(){const ss=state.result.streams||[];setOut(`<table><thead><tr><th>id</th><th>proto</th><th>endpoint A</th><th>endpoint B</th><th>bytes</th></tr></thead><tbody>${ss.map(s=>`<tr class="clickable" onclick="followStream(${s.stream_id})"><td>${s.stream_id}</td><td>${esc(s.transport||s.protocol)}</td><td>${esc(s.endpoint_a||s.src)}:${esc(s.port_a??s.sport??'')}</td><td>${esc(s.endpoint_b||s.dst)}:${esc(s.port_b??s.dport??'')}</td><td>${(s.bytes_a_to_b||0)+(s.bytes_b_to_a||0)}</td></tr>`).join('')}</tbody></table><div class="small">点击行查看 stream 内容</div>`)}
-function renderPackets(){if(!state.packets)return setOut('<div class="badge">点击左侧"查询数据包"或应用过滤器</div>');const ps=state.packets.packets||[];let hex='';if(state.packetHex){hex=`<h3>Packet #${state.packetHex.packet_no} hex dump</h3><pre class="hexdump" style="max-height:300px;overflow:auto;border:2px solid var(--accent)">${hexdumpHtml(state.packetHex)}</pre>`}
+function renderStreams(){const ss=state.result.streams||[];setOut(`<div class="small">点击一行即可查看会话内容；红色和蓝色区分两个方向。</div><table><thead><tr><th>id</th><th>proto</th><th>endpoint A</th><th>endpoint B</th><th>bytes</th></tr></thead><tbody>${ss.map(s=>`<tr class="clickable" onclick="followStream(${s.stream_id})"><td>${s.stream_id}</td><td>${esc(s.transport||s.protocol)}</td><td>${esc(s.endpoint_a||s.src)}:${esc(s.port_a??s.sport??'')}</td><td>${esc(s.endpoint_b||s.dst)}:${esc(s.port_b??s.dport??'')}</td><td>${(s.bytes_a_to_b||0)+(s.bytes_b_to_a||0)}</td></tr>`).join('')}</tbody></table>`)}
+function renderPackets(){if(!state.packets)return setOut('<div class="badge">使用左侧“协议 / IP / 端口”点选筛选，或直接点击“查询数据包”。不需要手写表达式。</div><button onclick="loadPackets()">查询前 200 个数据包</button>');const ps=state.packets.packets||[];let hex='';if(state.packetHex){hex=`<h3>Packet #${state.packetHex.packet_no} hex dump</h3><pre class="hexdump" style="max-height:300px;overflow:auto;border:2px solid var(--accent)">${hexdumpHtml(state.packetHex)}</pre>`}
   setOut(`${hex}<div class="badge">total: ${state.packets.total??ps.length}</div><table><thead><tr><th>#</th><th>proto</th><th>src</th><th>dst</th><th>len</th></tr></thead><tbody>${ps.map(p=>`<tr class="clickable" onclick="loadHex(${p.packet_no})"><td>${p.packet_no}</td><td>${esc(p.protocol)}</td><td>${esc(p.src)}:${esc(p.sport??'')}</td><td>${esc(p.dst)}:${esc(p.dport??'')}</td><td>${p.payload_len??p.len??''}</td></tr>`).join('')}</tbody></table><div class="small">点击行查看 hex dump</div>`)}
 function hexdumpHtml(h){
   if(typeof h.hex_dump==='string'){return esc(h.hex_dump)}
-  const bytes=h.bytes||h.payload||[];
-  if(typeof bytes==='string'){return esc(bytes)}
-  if(!Array.isArray(bytes)){return esc(JSON.stringify(h).slice(0,2000))}
-  let out='';
-  for(let i=0;i<bytes.length;i+=16){
-    const chunk=bytes.slice(i,i+16);
-    const hexs=chunk.map(b=>b.toString(16).padStart(2,'0')).join(' ');
-    const asc=chunk.map(b=>b>=32&&b<127?String.fromCharCode(b):'.').join('');
-    out+=i.toString(16).padStart(4,'0')+'  '+hexs.padEnd(48,' ')+'  <span class="hex-ascii">'+esc(asc)+'</span>\n';
-  }
-  return out;
+  const bytes=h.bytes||h.payload||[];if(typeof bytes==='string'){return esc(bytes)}if(!Array.isArray(bytes)){return esc(JSON.stringify(h).slice(0,2000))}
+  let out='';for(let i=0;i<bytes.length;i+=16){const chunk=bytes.slice(i,i+16);const hexs=chunk.map(b=>b.toString(16).padStart(2,'0')).join(' ');const asc=chunk.map(b=>b>=32&&b<127?String.fromCharCode(b):'.').join('');out+=i.toString(16).padStart(4,'0')+'  '+hexs.padEnd(48,' ')+'  <span class="hex-ascii">'+esc(asc)+'</span>\n'}return out;
 }
 async function loadHex(no){try{const r=await call('get_packet_hex_dump',{dbPath:state.result.db_path,sessionId:state.result.session_id,packetNo:no});state.packetHex=r;render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
-function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''))}
+function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串。图片、二维码、音频说话类答案请查看“提取文件”和“关键线索”。</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="flagbox"><span>${esc(f)}</span><button class="mini" onclick="copyText(decodeURIComponent('${jsq(f)}'))">复制</button></div>`).join(''))}
 function artifactKey(a){return a.artifact_id||a.id||a.sha256||''}
 function artifactLookup(key){return /^[0-9a-f]{64}$/i.test(key)?{sha256:key}:{artifact_id:key}}
-function mediaMime(bytes,name){
-  const n=(name||'').toLowerCase();
-  if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff)return 'image/jpeg';
-  if(bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47)return 'image/png';
-  if(bytes[0]===0x47&&bytes[1]===0x49&&bytes[2]===0x46)return 'image/gif';
-  if(bytes[0]===0x42&&bytes[1]===0x4d)return 'image/bmp';
-  if(bytes[0]===0x52&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x46&&bytes[8]===0x57&&bytes[9]===0x41)return 'audio/wav';
-  if(n.endsWith('.png'))return 'image/png';if(n.endsWith('.jpg')||n.endsWith('.jpeg'))return 'image/jpeg';if(n.endsWith('.gif'))return 'image/gif';if(n.endsWith('.bmp'))return 'image/bmp';if(n.endsWith('.wav'))return 'audio/wav';
-  return '';
-}
-function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>{const key=artifactKey(a);return `<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(key)}','${esc(a.name||'artifact')}')">查看</button> <button class="mini" onclick="saveArtifact('${esc(key)}','${esc(a.name||'artifact')}')">存盘</button></td></tr>`}).join('')}</tbody></table><div id="artView"></div>`)}
-async function downloadArtifact(key,name){try{const r=await invokeOp('artifact_bytes',artifactLookup(key));const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
-  const mime=mediaMime(bytes,name);let preview='';
-  if(mime.startsWith('image/')){
-    const url=URL.createObjectURL(new Blob([bytes],{type:mime}));
-    preview=`<h3>${esc(name)} 图片预览</h3><div style="background:#fff;display:inline-block;padding:12px;border-radius:8px"><img src="${url}" style="max-width:760px;max-height:520px;image-rendering:auto;display:block"></div><div class="small">${r.size} bytes · ${mime}</div>`;
-  }else if(mime.startsWith('audio/')){
-    const url=URL.createObjectURL(new Blob([bytes],{type:mime}));
-    preview=`<h3>${esc(name)} 音频播放</h3><audio controls src="${url}" style="width:720px"></audio><div class="small">${r.size} bytes · ${mime}</div>`;
-  }else if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
+function mediaMime(bytes,name){const n=(name||'').toLowerCase();if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff)return 'image/jpeg';if(bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47)return 'image/png';if(bytes[0]===0x47&&bytes[1]===0x49&&bytes[2]===0x46)return 'image/gif';if(bytes[0]===0x42&&bytes[1]===0x4d)return 'image/bmp';if(bytes[0]===0x52&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x46&&bytes[8]===0x57&&bytes[9]===0x41)return 'audio/wav';if(n.endsWith('.png'))return 'image/png';if(n.endsWith('.jpg')||n.endsWith('.jpeg'))return 'image/jpeg';if(n.endsWith('.gif'))return 'image/gif';if(n.endsWith('.bmp'))return 'image/bmp';if(n.endsWith('.wav'))return 'audio/wav';return ''}
+function isProbablyImage(a){return /\.(png|jpe?g|gif|bmp)$/i.test(a.name||'')}
+function renderArtifacts(){const all=state.result.artifacts||[];if(!all.length)return setOut('<div class="badge">未提取到文件。可尝试高级 Operation：carve_files / export_http_objects / export_smb_files / compute_file_carving。</div>');const q=(state.artifactQuery||'').toLowerCase();const arts=q?all.filter(a=>(a.name||'').toLowerCase().includes(q)||(a.kind||'').toLowerCase().includes(q)):all;setOut(`<div class="row" style="align-items:center;margin-bottom:8px"><input id="artifactQuery" placeholder="按文件名或类型搜索，例如 png / wav / zip" value="${esc(state.artifactQuery||'')}" style="margin:0"><button style="max-width:90px" onclick="state.artifactQuery=document.getElementById('artifactQuery').value;renderArtifacts()">搜索</button><button class="ghost" style="max-width:90px" onclick="state.artifactQuery='';renderArtifacts()">清空</button></div><div class="small">图片会尽量自动生成缩略图；点击“查看”看完整内容，点“存盘”导出。${q?`当前 ${arts.length}/${all.length} 个`:''}</div><table><thead><tr><th>预览</th><th>kind</th><th>name</th><th>size</th><th></th></tr></thead><tbody>${arts.map(a=>{const key=artifactKey(a);return `<tr><td style="width:118px"><div id="thumb_${esc(key)}" class="small">${isProbablyImage(a)?'加载中…':''}</div></td><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td><button class="mini" onclick="downloadArtifact(decodeURIComponent('${jsq(key)}'),decodeURIComponent('${jsq(a.name||'artifact')}'))">查看</button> <button class="mini" onclick="saveArtifact(decodeURIComponent('${jsq(key)}'),decodeURIComponent('${jsq(a.name||'artifact')}'))">存盘</button></td></tr>`}).join('')}</tbody></table><div id="artView"></div>`);hydrateArtifactThumbs(arts)}
+async function hydrateArtifactThumbs(arts){for(const a of arts.filter(x=>isProbablyImage(x)&&(x.size||0)<5*1024*1024).slice(0,12)){try{const key=artifactKey(a);const el=document.getElementById('thumb_'+key);if(!el)continue;const r=await invokeOp('artifact_bytes',artifactLookup(key));const bytes=Uint8Array.from(atob(r.bytes_b64),c=>c.charCodeAt(0));const mime=mediaMime(bytes,a.name);if(mime.startsWith('image/')){const url=URL.createObjectURL(new Blob([bytes],{type:mime}));el.innerHTML=`<img class="thumb" style="cursor:zoom-in" title="点击查看完整内容" onclick="downloadArtifact(decodeURIComponent('${jsq(key)}'),decodeURIComponent('${jsq(a.name||'artifact')}'))" src="${url}">`}else el.textContent=''}catch(e){}}}
+async function downloadArtifact(key,name){try{const r=await invokeOp('artifact_bytes',artifactLookup(key));const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));const mime=mediaMime(bytes,name);let preview='';
+  if(mime.startsWith('image/')){const url=URL.createObjectURL(new Blob([bytes],{type:mime}));preview=`<h3>${esc(name)} 图片预览</h3><div style="background:#fff;display:inline-block;padding:12px;border-radius:8px"><img src="${url}" style="max-width:760px;max-height:520px;display:block"></div><div class="small">${r.size} bytes · ${mime}</div>`}
+  else if(mime.startsWith('audio/')){const url=URL.createObjectURL(new Blob([bytes],{type:mime}));preview=`<h3>${esc(name)} 音频播放</h3><audio class="audio-preview" controls src="${url}"></audio><div class="small">${r.size} bytes · ${mime}</div>`}
+  else if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
   else preview=`<div class="badge">${r.size} bytes，仅显示头部 hex</div><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,512)]})}</pre>`;
   document.getElementById('artView').innerHTML=preview;
   }catch(e){document.getElementById('artView').innerHTML=`<pre class="err">${esc(e)}</pre>`}}
-async function followStream(sid){try{const r=await invokeOp('follow_stream_segments',{stream_id:sid});
-  if(r.segments&&r.segments.length){
-    const html=r.segments.slice(0,400).map(sg=>{
-      const bytes=Uint8Array.from(atob(sg.bytes_b64),c=>c.charCodeAt(0));
-      const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);
-      const color=sg.direction===0?'#ff7b72':'#79c0ff';
-      return `<pre style="color:${color};margin:2px 0;border-left:3px solid ${color};padding-left:8px">${esc(txt.slice(0,6000))}</pre>`}).join('');
-    setOut(`<h2>Stream ${sid} <span class="small">红=方向0 蓝=方向1，共 ${r.count} 段</span></h2>${html}`);
-  }else{
-    const r2=await invokeOp('follow_stream',{stream_id:sid});
-    setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(r2.text||'').slice(0,30000))}</pre>`);
-  }
-}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function saveArtifact(key,name){const out=prompt('保存到路径','C:/Users/Administrator/Downloads/'+name);if(!out)return;try{const r=await invokeOp('save_artifact',{...artifactLookup(key),output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
+async function followStream(sid){try{const r=await invokeOp('follow_stream_segments',{stream_id:sid});if(r.segments&&r.segments.length){const html=r.segments.slice(0,400).map(sg=>{const bytes=Uint8Array.from(atob(sg.bytes_b64),c=>c.charCodeAt(0));const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const color=sg.direction===0?'#ff7b72':'#79c0ff';return `<pre style="color:${color};margin:2px 0;border-left:3px solid ${color};padding-left:8px">${esc(txt.slice(0,6000))}</pre>`}).join('');setOut(`<h2>Stream ${sid} <span class="small">红=方向0 蓝=方向1，共 ${r.count} 段</span></h2>${html}`)}else{const r2=await invokeOp('follow_stream',{stream_id:sid});setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(r2.text||'').slice(0,30000))}</pre>`)}}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function saveArtifact(key,name){const out=prompt('保存到路径',name);if(!out)return;try{const r=await invokeOp('save_artifact',{...artifactLookup(key),output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
+async function copyText(t){try{await navigator.clipboard.writeText(t)}catch(e){}}
 init();
 </script>
 </body>

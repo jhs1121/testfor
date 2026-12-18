@@ -66,6 +66,61 @@ fn export_report_inner(db_path: String, session_id: String, output_path: String,
     Ok(json!({"exported":output_path}))
 }
 
+
+
+fn fallback_file_dialog(save: bool, file_name: &str) -> Option<String> {
+    if !cfg!(target_os = "linux") { return None; }
+    let home=std::env::var("HOME").unwrap_or_else(|_|"/home".into());
+    let commands: Vec<(&str, Vec<String>)> = if save {
+        vec![
+            ("kdialog", vec!["--getsavefilename".into(), format!("{home}/{file_name}")]),
+            ("zenity", vec!["--file-selection".into(), "--save".into(), "--confirm-overwrite".into(), format!("--filename={file_name}")]),
+        ]
+    } else {
+        vec![
+            ("kdialog", vec!["--getopenfilename".into(), home.clone()]),
+            ("zenity", vec!["--file-selection".into()]),
+        ]
+    };
+    for (program, args) in commands {
+        let available=std::process::Command::new("which").arg(program).output().map(|o|o.status.success()).unwrap_or(false);
+        if !available { continue; }
+        if let Ok(out) = std::process::Command::new(program).args(&args).output() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !path.is_empty() { return Some(path); }
+        }
+        return None;
+    }
+    None
+}
+
+fn linux_dialog_available() -> bool {
+    cfg!(target_os = "linux") && ["kdialog","zenity"].iter().any(|program|{
+        std::process::Command::new("which").arg(program).output().map(|o|o.status.success()).unwrap_or(false)
+    })
+}
+
+#[tauri::command]
+fn pick_input_file() -> Option<String> {
+    if linux_dialog_available() { return fallback_file_dialog(false,""); }
+    rfd::FileDialog::new()
+        .add_filter("流量 / 日志", &["pcap","pcapng","cap","btsnoop","snoop","log","evtx"])
+        .add_filter("所有文件", &["*"])
+        .pick_file()
+        .map(|p|p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_report_path(format: String) -> Option<String> {
+    let ext=match format.as_str(){"html"=>"html","markdown"|"md"=>"md",_=>"json"};
+    if linux_dialog_available() { return fallback_file_dialog(true,&format!("lovelyspark-report.{ext}")); }
+    rfd::FileDialog::new()
+        .set_file_name(&format!("lovelyspark-report.{ext}"))
+        .add_filter("报告", &[ext])
+        .save_file()
+        .map(|p|p.to_string_lossy().to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -75,7 +130,9 @@ fn main() {
             invoke_operation,
             query_packets,
             get_packet_hex_dump,
-            export_report
+            export_report,
+            pick_input_file,
+            pick_report_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running LovelySpark Clone");
