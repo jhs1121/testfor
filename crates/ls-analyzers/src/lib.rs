@@ -103,6 +103,36 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             }
                         }
                     }
+                    // stream-level deep scan: xor/hex-encoded flags sitting directly in tcp/udp streams
+                    if let Ok(streams)=db.list_streams(session_id){
+                        if let Some(arrv)=streams.as_array(){
+                            for s in arrv.iter().take(200){
+                                let sid=s["stream_id"].as_i64().unwrap_or(0);
+                                if let Ok(chunks)=db.stream_payloads(session_id,sid){
+                                    let mut blob=Vec::new();
+                                    for (_d,p) in chunks.iter(){
+                                        if blob.len()>=256*1024{break}
+                                        blob.extend_from_slice(p);
+                                    }
+                                    if blob.len()<24{continue}
+                                    blob.truncate(64*1024);
+                                    let pr=blob.iter().take(400).filter(|c|c.is_ascii_graphic()||**c==b' ').count() as f64/blob.len().min(400) as f64;
+                                    let ddopt=crate::decode::decode_chain(&blob,2);
+                                    if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("stream {sid} blob {} pr {:.2} dd {}",blob.len(),pr,ddopt.as_ref().map(|d|d.to_string().chars().take(100).collect::<String>()).unwrap_or_else(||"None".into()))}
+                                    if let Some(dd)=ddopt{
+                                        if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
+                                            let value=fv.to_string();
+                                            if seen.insert(value.clone()){
+                                                let chain=dd.get("chain").and_then(|c|c.as_array()).map(|a|a.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(">")).unwrap_or_default();
+                                                arr.push(json!({"value":value,"encoding":format!("stream_chain:{chain}"),"stream_id":sid}));
+                                                updated=true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if updated{
                         flags.data=json!({"flags":arr.clone()});
                         flags.summary=json!({"flags":arr.len()});
