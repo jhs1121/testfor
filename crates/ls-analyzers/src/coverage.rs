@@ -486,34 +486,74 @@ pub fn extract_kerberoast(payload:&[u8])->Option<serde_json::Value>{
 }
 
 pub struct KerberosAnalyzer;
+
+fn krb_tcp_messages(data:&[u8])->Vec<&[u8]>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+4<=data.len(){
+        let len=u32::from_be_bytes(data[pos..pos+4].try_into().unwrap()) as usize;
+        if (8..=16*1024*1024).contains(&len)&&pos+4+len<=data.len(){
+            out.push(&data[pos+4..pos+4+len]);pos+=4+len;
+        }else{pos+=1}
+    }
+    out
+}
+
+fn kerberos_strings(payload:&[u8])->Vec<String>{
+    let mut strings=Vec::new();let mut cur=Vec::new();
+    for b in payload{if b.is_ascii_graphic()&&(*b!=b'|'&&*b!=b'{'&&*b!=b'}'){cur.push(*b)}else{if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}cur.clear()}}
+    if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}
+    strings
+}
+
 impl PcapAnalyzer for KerberosAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"kerberos",name:"Kerberos",group:AnalyzerGroup::Threat,description:"Kerberos AS/TGS 消息类型、realm、principal 和加密类型线索",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"kerberos",name:"Kerberos",group:AnalyzerGroup::Threat,description:"Kerberos AS/TGS 消息类型、realm、principal、TCP 分片重组和加密类型线索",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND (sport=88 OR dport=88) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let msgtypes=[(0x6au8,"AS-REQ"),(0x6b,"AS-REP"),(0x6c,"TGS-REQ"),(0x6d,"TGS-REP"),(0x6e,"AP-REQ"),(0x6f,"AP-REP"),(0x7e,"KRB-ERROR"),(0x7b,"KRB-SAFE"),(0x7d,"KRB-PRIV")];
         let etypes=[(1u8,"des-cbc-crc"),(3,"des-cbc-md5"),(17,"aes128-cts-hmac-sha1-96"),(18,"aes256-cts-hmac-sha1-96"),(23,"rc4-hmac"),(24,"rc4-hmac-exp"),(25,"camellia128"),(26,"camellia256")];
-        let mut msg_counts=std::collections::BTreeMap::<String,u64>::new();let mut realms=std::collections::BTreeSet::new();let mut principals=std::collections::BTreeSet::new();let mut etype_set=std::collections::BTreeSet::new();let mut packets=Vec::new();
+        let mut observations=Vec::<(i64,String,Vec<u8>)>::new();
         for r in rows{
             let (pn,raw)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-            let payload=if raw.len()>8&&raw[0]==0&&(u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize+4)==raw.len(){&raw[4..]}else{&raw[..]};
-            if payload.len()<8{continue}
+            let framed=krb_tcp_messages(&raw);
+            if !framed.is_empty(){for m in framed{observations.push((pn,"packet".into(),m.to_vec()))}}else if raw.len()>8&&raw[0]==0&&(u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize+4)==raw.len(){observations.push((pn,"packet".into(),raw[4..].to_vec()))}else{observations.push((pn,"packet".into(),raw))}
+        }
+        let mut stream_hits=0u64;
+        if let Ok(streams)=db.list_streams(session_id){
+            if let Some(arr)=streams.as_array(){
+                for st in arr{
+                    if st["transport"].as_str()!=Some("tcp"){continue}
+                    if st["port_a"].as_i64()!=Some(88)&&st["port_b"].as_i64()!=Some(88){continue}
+                    let sid=st["stream_id"].as_i64().unwrap_or(0);
+                    if let Ok(chunks)=db.stream_payloads(session_id,sid){
+                        let mut directions=std::collections::BTreeMap::<u8,Vec<u8>>::new();
+                        for (dir,data) in chunks.iter(){directions.entry(*dir).or_default().extend_from_slice(data)}
+                        for (dir,data) in directions{
+                            for msg in krb_tcp_messages(&data){
+                                stream_hits+=1;observations.push((0,format!("tcp_stream_{sid}_dir{dir}"),msg.to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut msg_counts=std::collections::BTreeMap::<String,u64>::new();let mut realms=std::collections::BTreeSet::new();let mut principals=std::collections::BTreeSet::new();let mut etype_set=std::collections::BTreeSet::new();let mut packets=Vec::new();let mut seen=std::collections::BTreeSet::<Vec<u8>>::new();
+        for (pn,origin,payload) in observations{
+            if payload.len()<8||!seen.insert(payload.clone()){continue}
             let mut found_type=None;
             for (tag,name) in msgtypes{if payload.iter().take(12).any(|b|*b==tag){found_type=Some(name);*msg_counts.entry(name.into()).or_insert(0)+=1;break}}
             let mut et=Vec::new();
             for w in payload.windows(3){
                 if w[0]==0x02&&w[1]==0x01{if let Some((_,name))=etypes.iter().find(|(v,_)|*v==w[2]){etype_set.insert(*name);et.push(*name)}}
             }
-            let mut strings=Vec::new();let mut cur=Vec::new();
-            for b in payload{if b.is_ascii_graphic()&&(*b!=b'|'&&*b!=b'{'&&*b!=b'}'){cur.push(*b)}else{if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}cur.clear()}}
-            if cur.len()>=4{strings.push(String::from_utf8_lossy(&cur).to_string())}
+            let strings=kerberos_strings(&payload);
             for st in strings.iter().filter(|x|x.len()<=64&&x.chars().all(|c|c.is_ascii_alphanumeric()||c=='.'||c=='-'||c=='_'||c=='@'||c=='/'||c=='$')){
                 let clean=st.trim_matches(|c:char|c=='.');
                 if clean.chars().all(|c|c.is_uppercase()||c.is_ascii_digit()||c=='.'||c=='-'||c=='_')&&clean.contains('.'){realms.insert(clean.to_string());}
                 else if clean.len()>=3&&!clean.chars().all(|c|c.is_ascii_digit())&&(!clean.contains('.')||clean.contains('/')){principals.insert(clean.to_string());}
             }
             let roast=extract_kerberoast(&payload);
-            if packets.len()<100{packets.push(json!({"packet_no":pn,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>() ,"kerberoast":roast}))}
+            if packets.len()<100{packets.push(json!({"packet_no":pn,"origin":origin,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>() ,"kerberoast":roast}))}
         }
         let mut hashcat=Vec::new();
         for pk in &packets{
@@ -530,7 +570,7 @@ impl PcapAnalyzer for KerberosAnalyzer{
                 }
             }
         }
-        Ok(result("kerberos",json!({"packets":packets.len(),"realms":realms.len(),"principals":principals.len(),"roastable":hashcat.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set,"hashcat_lines":hashcat,"hashcat_modes":{"krb5tgs":13100,"krb5asrep":18200},"note":"etype23 RC4-HMAC 可直接爆破；AES etype 17/18 格式为 19900/19700 需完整 principal"})))
+        Ok(result("kerberos",json!({"packets":packets.len(),"stream_messages":stream_hits,"realms":realms.len(),"principals":principals.len(),"roastable":hashcat.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set,"hashcat_lines":hashcat,"hashcat_modes":{"krb5tgs":13100,"krb5asrep":18200},"note":"etype23 RC4-HMAC 可直接爆破；AES etype 17/18 格式为 19900/19700 需完整 principal；TCP 88 流已按 4 字节长度前缀跨分片重组"})))
     }
 }
 

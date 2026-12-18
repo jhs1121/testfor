@@ -15,7 +15,7 @@
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
 - NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。
-- Kerberos：ASN.1 DER 解析 TGS-REP/AS-REP，提取 Kerberoast(hashcat 13100)/AS-REP roast(18200) 哈希，etype23 可直接爆破。
+- Kerberos：TCP 88 流按 4 字节长度前缀跨分片重组，ASN.1 DER 解析 TGS-REP/AS-REP，提取 Kerberoast(hashcat 13100)/AS-REP roast(18200) 哈希，etype23 可直接爆破。
 - WPA：`export_wifi_handshake` 导出 hashcat 22000 格式；`crack_wpa` 内置离线字典爆破（PBKDF2→PTK→KCK→MIC 验证），已在真实 wpa-Induction 样本上验证（正确解出 Induction）。
 - SMB3：`derive_ntlm_keys`/`smb_wireshark_keys` 从密码+NTLM 交换派生 SMB3.0/3.1.1 AES-CCM 会话密钥（NT hash 测试向量验证通过），输出 Wireshark smb2_seskey_list 格式。
 - Sigma：简化 Sigma YAML 引擎 `sigma_scan`（contains/startswith/endswith/re 修饰符、关键字、1 of them/all of them）。
@@ -168,7 +168,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 7. YARA 已接入完整 yara-x 引擎；Sigma 为简化 YAML 引擎（单 selection 条件），完整多条件逻辑尚未实现。
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
 9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
-10. Kerberos 票据 enc-part 已做 ASN.1 提取，但跨 TCP 分片重组未覆盖；游戏/医疗/部分无线协议多数仍是识别级。
+10. Kerberos 票据 enc-part 已做 ASN.1 提取，TCP 88 分片重组已覆盖；游戏/医疗/部分无线协议多数仍是识别级。
 11. 已验证 linktype：Ethernet(1)、raw IP(101/228/229)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、Bluetooth HCI H4(187)/Linux Monitor(197)/H4-with-PHDR(201)、BLE LL(251/256)、usbmon(189/220)、USBPcap(249)。另支持 btsnoop(H1/H4/Linux Monitor) 和 Microsoft Network Monitor 1.x/2.x `.cap`。ICMP 隐写支持 echo 字节流重组+hex 嵌套解码+长度隐写通道+loopback 成对去重（真实样本自动恢复 flag{5217a99f...}、zip 内 flag{053395a7...}、icmp5 长度通道 flag{a3eb9176...}）。
 12. 侧信道隐写检测（covert_channel 模块）：IP id/TTL/TCP seq/ICMP checksum/ICMP id+seq 低字节通道与 ICMP echo 时序二进制通道，带自然噪声过滤（递增计数器/常量字段/长重复串）。命中为提示性质，需人工确认。
 13. DNS 隧道重组支持 hex/base32/base64 编码子域名，自动解码并落盘 artifact。

@@ -34,7 +34,7 @@ target\release\lovelyspark-clone-app.exe
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码 |
 | SMB 加密 | `derive_smb3_keys` + `decrypt_smb2` |
-| Kerberos | `kerberos` 模块：kerberoast hashcat 格式自动出 |
+| Kerberos | `kerberos` 模块：TCP 88 跨分片重组，kerberoast hashcat 格式自动出 |
 | NTLM | `export_ntlm_hashcat`：hashcat 5600 直接喂 |
 | 工控协议 | `modbus`/`s7`/`iec104`：功能码/寄存器/控制命令解析 |
 | 隐写侧信道 | `covert_channel`：IPid/TTL/TCPseq/ICMP checksum/时序 |
