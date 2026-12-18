@@ -610,7 +610,43 @@ fn decrypt_wpa_op(args:&serde_json::Value)->Result<serde_json::Value>{
                         decrypted.push(json!({"packet_no":pn,"bytes":dec.len(),"ethertype":etype.map(|e|format!("0x{e:04x}")),"preview":String::from_utf8_lossy(&dec[..dec.len().min(200)]),"flag":hit,"data_b64":if dec.len()<=65536{Some(base64::engine::general_purpose::STANDARD.encode(&dec))}else{None}}));
                     }
                 }
-                return Ok(json!({"keyset":keysets.last().unwrap(),"decrypted":decrypted,"decrypted_count":decrypted.len(),"frames_scanned":data_frames.len()}));
+                // write translated ethernet pcap when output path given
+                let mut pcap_path=None;
+                if let Ok(out)=arg_str(args,&["out","output","pcap_out"]){
+                    let mut buf=Vec::new();
+                    // pcap global header le, linktype 1 (ethernet)
+                    buf.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+                    buf.extend_from_slice(&2u16.to_le_bytes());
+                    buf.extend_from_slice(&4u16.to_le_bytes());
+                    buf.extend_from_slice(&0i32.to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.extend_from_slice(&65535u32.to_le_bytes());
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    let mut written=0usize;
+                    for d in &decrypted{
+                        if let Some(b64)=d["data_b64"].as_str(){
+                            use base64::Engine;
+                            if let Ok(dec)=base64::engine::general_purpose::STANDARD.decode(b64){
+                                // dec = LLC snap payload: aa aa 03 00 00 00 + ethertype(2) + body → rebuild ethernet frame
+                                if dec.len()>=8&&dec[0]==0xaa&&dec[1]==0xaa{
+                                    let mut eth=Vec::new();
+                                    eth.extend_from_slice(&[0u8;6]);eth.extend_from_slice(&[0u8;6]);
+                                    eth.extend_from_slice(&dec[6..8]);
+                                    eth.extend_from_slice(&dec[8..]);
+                                    let ts=0u32;
+                                    buf.extend_from_slice(&ts.to_le_bytes());
+                                    buf.extend_from_slice(&ts.to_le_bytes());
+                                    buf.extend_from_slice(&(eth.len() as u32).to_le_bytes());
+                                    buf.extend_from_slice(&(eth.len() as u32).to_le_bytes());
+                                    buf.extend_from_slice(&eth);
+                                    written+=1;
+                                }
+                            }
+                        }
+                    }
+                    if std::fs::write(&out,&buf).is_ok(){pcap_path=Some(out)}
+                }
+                return Ok(json!({"keyset":keysets.last().unwrap(),"decrypted":decrypted,"decrypted_count":decrypted.len(),"frames_scanned":data_frames.len(),"out_pcap":pcap_path}));
             }
         }
     }

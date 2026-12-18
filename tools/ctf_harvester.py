@@ -10,7 +10,7 @@ seen=set()
 repos=[]
 for q in queries:
     try:
-        url="https://api.github.com/search/repositories?q="+q+"&sort=stars&per_page=15"
+        url="https://api.github.com/search/repositories?q="+urllib.parse.quote(q)+"&sort=stars&per_page=15"
         req=urllib.request.Request(url,headers={"User-Agent":"ctf-harvest","Accept":"application/vnd.github+json"})
         d=json.loads(urllib.request.urlopen(req,timeout=25).read())
         for it in d.get("items",[]):
