@@ -668,6 +668,20 @@ impl PcapAnalyzer for ModbusAnalyzer{
                 let text=String::from_utf8_lossy(bytes).to_string();
                 let b64text:String=text.chars().filter(|c|c.is_ascii_alphanumeric()||*c=='+'||*c=='/'||*c=='=').collect();
                 let mut entry=json!({"stream":label,"bytes":bytes.len(),"printable_ratio":pr,"text_preview":text.chars().take(500).collect::<String>()});
+                // deep recursive decode chain (base64/hex/xor/zlib/reverse layers)
+                if let Some(dd)=crate::decode::decode_chain(bytes,3){
+                    let mut ddmut=dd.clone();
+                    if let Some(b64data)=dd.get("data_b64").and_then(|v|v.as_str()){
+                        use base64::Engine;
+                        if let Ok(raw)=base64::engine::general_purpose::STANDARD.decode(b64data){
+                            let name=format!("modbus_exfil_deep_{}.bin",label);
+                            if let Ok(_a)=db.store_file_artifact(session_id,"modbus_exfil",&name,None,&raw,json!({"chain":dd.get("chain"),"stream":label})){
+                                ddmut["artifact"]=json!(name);
+                            }
+                        }
+                    }
+                    entry["deep_decode"]=ddmut;
+                }
                 // base64 chain decode: utf8 / utf16le interpretations
                 if b64text.len()>=16{
                     // brute-force start offsets: exfil streams often have junk/noise prefix bytes breaking alignment

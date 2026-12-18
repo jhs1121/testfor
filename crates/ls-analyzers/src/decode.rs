@@ -1,0 +1,163 @@
+//! Recursive multi-layer decoding (cyberchef-lite) for CTF exfil channels.
+//! Tries base64/hex/xor/reverse/zlib/urlencode layers recursively, scores by
+//! printable ratio, file magic and flag patterns, returns the best plaintext chains.
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+pub fn printable_ratio(b: &[u8]) -> f64 {
+    if b.is_empty() { return 0.0 }
+    let n = b.len().min(400);
+    b[..n].iter().filter(|c| c.is_ascii_graphic() || **c == b' ' || **c == 9 || **c == 10 || **c == 13).count() as f64 / n as f64
+}
+
+fn looks_utf16le(b: &[u8]) -> Option<String> {
+    if b.len() < 8 { return None }
+    let nul = b.iter().take(200).skip(1).step_by(2).filter(|x| **x == 0).count();
+    if nul < 20 { return None }
+    let u16v: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let s: String = u16v.iter().take(2000).map(|c| char::from_u32(*c as u32).unwrap_or('\u{fffd}')).collect();
+    let good = s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').count();
+    if good as f64 / s.chars().count().max(1) as f64 > 0.6 { Some(s) } else { None }
+}
+
+fn try_xor_single(b: &[u8]) -> Option<(u8, Vec<u8>, f64)> {
+    let mut best: Option<(u8, Vec<u8>, f64)> = None;
+    for k in 1u16..256 {
+        let dec: Vec<u8> = b.iter().map(|v| v ^ (k as u8)).collect();
+        let pr = printable_ratio(&dec);
+        if pr > 0.75 && best.as_ref().map(|(_, _, p)| pr > *p).unwrap_or(true) {
+            best = Some((k as u8, dec, pr));
+        }
+    }
+    best
+}
+
+fn try_xor_utf16(b: &[u8]) -> Option<(u8, Vec<u8>, f64)> {
+    // xor with single byte on data that is utf16le plaintext: high bytes of ascii chars are key itself
+    let mut freq = [0u32; 256];
+    for x in b.iter().skip(1).step_by(2).take(600) { freq[*x as usize] += 1; }
+    let (k, cnt) = freq.iter().enumerate().max_by_key(|(_, c)| *c).map(|(i, c)| (i, *c)).unwrap_or((0, 0));
+    if k == 0 || cnt < 12 { return None }
+    let dec: Vec<u8> = b.iter().map(|v| v ^ (k as u8)).collect();
+    let u16v: Vec<u16> = dec.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let s: String = u16v.iter().take(400).map(|c| char::from_u32(*c as u32).unwrap_or('\u{fffd}')).collect();
+    let good = s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').count() as f64 / s.chars().count().max(1) as f64;
+    if good > 0.6 { Some((k as u8, dec, good)) } else { None }
+}
+
+fn try_base64(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < 12 || b.len() > 8 * 1024 * 1024 { return None }
+    let txt: String = b.iter().filter(|c| c.is_ascii_alphanumeric() || **c == b'+' || **c == b'/' || **c == b'=').map(|c| *c as char).collect();
+    if txt.len() < 12 || (txt.len() as f64) < (b.len() as f64) * 0.85 { return None }
+    let mut best: Option<Vec<u8>> = None;
+    for off in 0..4usize {
+        if off >= txt.len() { break }
+        let t = &txt[off..];
+        let t = &t[..t.len() / 4 * 4];
+        if t.len() < 12 { continue }
+        if let Ok(dec) = base64::engine::general_purpose::STANDARD.decode(t) {
+            let pr = printable_ratio(&dec);
+            if pr > 0.5 || crate::detect_file_magic_pub(&dec).is_some() {
+                let score = pr + if crate::detect_file_magic_pub(&dec).is_some() { 1.0 } else { 0.0 };
+                if best.as_ref().map(|d| (printable_ratio(d) + if crate::detect_file_magic_pub(d).is_some() { 1.0 } else { 0.0 }) < score).unwrap_or(true) {
+                    best = Some(dec);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn try_hex(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < 20 || b.len() > 8 * 1024 * 1024 { return None }
+    let hexchars = b.iter().filter(|c| c.is_ascii_hexdigit()).count();
+    if (hexchars as f64) < (b.len() as f64) * 0.9 || hexchars < 20 { return None }
+    let clean: Vec<u8> = b.iter().filter(|c| c.is_ascii_hexdigit()).cloned().collect();
+    let clean = &clean[..clean.len() / 2 * 2];
+    hex::decode(clean).ok().filter(|d| printable_ratio(d) > 0.4 || crate::detect_file_magic_pub(d).is_some())
+}
+
+fn try_zlib(b: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    for (name, gz) in [("zlib", false), ("gzip", true)] {
+        let _ = name;
+        let mut out = Vec::new();
+        let ok = if gz {
+            flate2::read::GzDecoder::new(b).read_to_end(&mut out).is_ok()
+        } else {
+            flate2::read::ZlibDecoder::new(b).read_to_end(&mut out).is_ok()
+        };
+        if ok && out.len() >= 8 { return Some(out) }
+    }
+    None
+}
+
+fn flag_hit(b: &[u8]) -> Option<String> {
+    let re = regex::bytes::Regex::new(r"(?i)(?:flag|ctf|key|dasctf|nssctf)\{[^{}]{4,256}\}").unwrap();
+    re.find(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string())
+}
+
+/// Recursively decode a blob, returning the best chain: list of layer names, final plaintext, score.
+pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
+    let mut best: Option<(Vec<String>, Vec<u8>, f64)> = None;
+    let mut stack: Vec<(Vec<u8>, Vec<String>, usize)> = vec![(input.to_vec(), vec![], 0)];
+    let mut visited = std::collections::HashSet::new();
+    let mut budget = 400usize; // avoid blowup
+    while let Some((cur, chain, depth)) = stack.pop() {
+        if budget == 0 { break }
+        budget -= 1;
+        let pr = printable_ratio(&cur);
+        let magic = crate::detect_file_magic_pub(&cur).is_some();
+        let fl = flag_hit(&cur);
+        let utf16 = looks_utf16le(&cur);
+        let score = pr + if magic { 1.5 } else { 0.0 } + if fl.is_some() { 2.0 } else { 0.0 } + if utf16.is_some() { 0.6 } else { 0.0 };
+        if !chain.is_empty() && score > 0.35 {
+            let better = best.as_ref().map(|(_, _, bs)| score > *bs).unwrap_or(true);
+            if better { best = Some((chain.clone(), cur.clone(), score)); }
+        }
+        if depth >= max_depth { continue }
+        let key = (cur.len(), cur.iter().take(32).cloned().collect::<Vec<u8>>());
+        if !visited.insert(key) { continue }
+        if let Some(dec) = try_base64(&cur) {
+            let mut c = chain.clone(); c.push("base64".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = try_hex(&cur) {
+            let mut c = chain.clone(); c.push("hex".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some((k, dec, _)) = try_xor_single(&cur) {
+            let mut c = chain.clone(); c.push(format!("xor_{k:02x}"));
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some((k, dec, _)) = try_xor_utf16(&cur) {
+            let mut c = chain.clone(); c.push(format!("xor_utf16_{k:02x}"));
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = try_zlib(&cur) {
+            let mut c = chain.clone(); c.push("zlib".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if cur.len() < 4 * 1024 * 1024 {
+            let rev: Vec<u8> = cur.iter().rev().cloned().collect();
+            if printable_ratio(&rev) > pr + 0.25 {
+                let mut c = chain.clone(); c.push("reverse".into());
+                stack.push((rev, c, depth + 1));
+            }
+        }
+    }
+    best.map(|(chain, data, score)| {
+        let text = String::from_utf8_lossy(&data).chars().take(600).collect::<String>();
+        let utf16 = looks_utf16le(&data);
+        json!({
+            "chain": chain,
+            "bytes": data.len(),
+            "score": score,
+            "flag": flag_hit(&data),
+            "preview": text,
+            "utf16le_preview": utf16.map(|s| s.chars().take(600).collect::<String>()),
+            "data_b64": if data.len() <= 2 * 1024 * 1024 { Some(base64::engine::general_purpose::STANDARD.encode(&data)) } else { None },
+        })
+    })
+}
