@@ -58,3 +58,15 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 - 9k 包 sqltest：几秒
 - 147k 包：~90 秒
 - 362k 包：~3.5 分钟
+
+## 工控/OT 题（Dragos、网鼎杯 ICS 类）
+
+| 题型 | 看什么 |
+|---|---|
+| Modbus 数据外泄（fc15/16/6 写寄存器/线圈藏数据） | `modbus` 模块 `exfil` 节：自动聚合作弊写入、环回去重、`base64_decode` 偏移爆破解码、`deep_decode` 递归多层解码（base64/hex/xor/zlib/reverse 自动链）；artifact 里有重组原始流和解码结果 |
+| Modbus 扫描/侦察题 | `modbus` transactions：功能码分布、异常功能码、扫描节奏 |
+| S7 / IEC104 题 | `s7comm`/`iec104` 模块：DB 读写、遥测 interrogation |
+
+**多层编码通用心法**：流量里的外泄数据常见编码链 base64→xor单字节、hex→base64、base64→zlib。`deep_decode` 自动尝试这些链并给出转换链标注（如 `["base64","xor_55"]`），artifact 落盘解码结果；解不出来的多层自定义编码属于题目人工环节——拿 artifact 去 CyberChef 接力。
+
+**Linux `tcpdump -i any` 抓包**（linktype 113/276）已支持——遇到解析为零的先怀疑格式。
