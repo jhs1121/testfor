@@ -55,6 +55,62 @@ fn try_xor_utf16(b: &[u8]) -> Option<(u8, Vec<u8>, f64)> {
     if good > 0.6 { Some((k as u8, dec, good)) } else { None }
 }
 
+fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum()
+}
+
+/// repeating-key xor crack: brute-force all keysizes 2-24, per-column chi-squared key,
+/// final keysize selection by common-english-word density (small keysizes overfit otherwise)
+pub fn try_xor_repeating(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>, f64)> {
+    if b.len() < 60 || b.len() > 1024 * 1024 { return None }
+    let eng: &[(u8, f64)] = &[(b' ', 18.3), (b'e', 10.3), (b't', 7.5), (b'a', 6.5), (b'o', 6.2), (b'i', 5.7), (b'n', 5.7), (b's', 5.3), (b'h', 4.9), (b'r', 4.9), (b'd', 3.3), (b'l', 3.3), (b'u', 2.3), (b'c', 2.2), (b'm', 2.0), (b'w', 1.7), (b'f', 1.7), (b'g', 1.6), (b'y', 1.4), (b'p', 1.5), (b'b', 1.3)];
+    let words: &[&[u8]] = &[b" the ", b"the ", b" the", b"ing", b" and ", b"you", b"flag{", b"ctf{", b"pass", b" is ", b"tion", b"ent", b" th"];
+    let mut best: Option<(f64, Vec<u8>, Vec<u8>)> = None;
+    for ks in 2..=24usize {
+        if b.len() < ks * 4 { break }
+        let mut key = Vec::with_capacity(ks);
+        for pos in 0..ks {
+            let col: Vec<u8> = b.iter().skip(pos).step_by(ks).cloned().collect();
+            let mut bestk = 0u8;
+            let mut bestsc = -1e9f64;
+            for k in 0u16..256 {
+                let mut sc = 0f64;
+                let mut bad = 0u32;
+                for v in col.iter().take(300) {
+                    let c = v ^ (k as u8);
+                    if !c.is_ascii_graphic() && c != b' ' && c != 9 && c != 10 && c != 13 { bad += 1; continue }
+                    let lc = c.to_ascii_lowercase();
+                    if let Some((_, f)) = eng.iter().find(|(ch, _)| *ch == lc) { sc += f }
+                }
+                sc -= bad as f64 * 8.0;
+                if sc > bestsc { bestsc = sc; bestk = k as u8 }
+            }
+            key.push(bestk);
+        }
+        let dec: Vec<u8> = b.iter().enumerate().map(|(i, v)| v ^ key[i % ks]).collect();
+        let pr = printable_ratio(&dec);
+        if pr < 0.6 { continue }
+        // word-density score: real english has common substrings; overfit small keys produce punct noise
+        let low: Vec<u8> = dec.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let mut word_hits = 0f64;
+        for w in words {
+            word_hits += low.windows(w.len()).filter(|win| *win == *w).count() as f64;
+        }
+        let punct = dec.iter().take(300).filter(|c| c.is_ascii_punctuation() && **c != b'{' && **c != b'}').count() as f64;
+        let n = dec.len().min(300) as f64;
+        let quality = word_hits / n * 100.0 - punct / n * 30.0 + if flag_hit(&dec).is_some() { 50.0 } else { 0.0 };
+        if best.as_ref().map(|(q, _, _)| quality > *q).unwrap_or(true) {
+            best = Some((quality, key, dec));
+        }
+    }
+    let (quality, key, dec) = best?;
+    let pr = printable_ratio(&dec);
+    if quality > 1.0 {
+        let score = pr + if flag_hit(&dec).is_some() { 2.0 } else { 0.0 };
+        Some((key, dec, score))
+    } else { None }
+}
+
 fn try_base64(b: &[u8]) -> Option<Vec<u8>> {
     if b.len() < 12 || b.len() > 8 * 1024 * 1024 { return None }
     let txt: String = b.iter().filter(|c| c.is_ascii_alphanumeric() || **c == b'+' || **c == b'/' || **c == b'=').map(|c| *c as char).collect();
@@ -143,6 +199,13 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         if let Some((k, dec, _)) = try_xor_utf16(&cur) {
             let mut c = chain.clone(); c.push(format!("xor_utf16_{k:02x}"));
             stack.push((dec, c, depth + 1));
+        }
+        if cur.len()>=60&&cur.len()<=256*1024 {
+            if let Some((key, dec, _)) = try_xor_repeating(&cur) {
+                let kh=hex::encode(&key);
+                let mut c = chain.clone(); c.push(format!("xorrep_{kh}"));
+                stack.push((dec, c, depth + 1));
+            }
         }
         if let Some(dec) = try_zlib(&cur) {
             let mut c = chain.clone(); c.push("zlib".into());
