@@ -115,9 +115,28 @@ function hexdumpHtml(h){
 async function loadHex(no){try{const r=await call('get_packet_hex_dump',{dbPath:state.result.db_path,sessionId:state.result.session_id,packetNo:no});state.packetHex=r;render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 function collectFlags(){const out=new Set();const re=/(?:flag|ctf|key)\{[^{}]{4,256}\}/gi;function scan(x){if(typeof x==='string'){for(const m of x.matchAll(re)){const inner=m[0].slice(m[0].indexOf('{')+1,-1);if(inner.includes(';')||inner.includes('px')||inner.includes('padding')||inner.includes('width')||inner.includes('margin'))continue;out.add(m[0])}}else if(Array.isArray(x))x.forEach(scan);else if(x&&typeof x==='object')Object.values(x).forEach(scan)}scan(state.result?.modules||[]);return [...out]}
 function renderFlags(){const fs=collectFlags();if(!fs.length)return setOut('<div class="badge">未发现 flag 格式字符串</div>');setOut('<h2>Flags ('+fs.length+')</h2>'+fs.map(f=>`<div class="flagbox">${esc(f)}</div>`).join(''))}
-function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>`<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">查看</button> <button class="mini" onclick="saveArtifact('${esc(a.sha256||'')}','${esc(a.name||'artifact')}')">存盘</button></td></tr>`).join('')}</tbody></table><div id="artView"></div>`)}
-async function downloadArtifact(sha,name){try{const r=await invokeOp('artifact_bytes',{sha256:sha});const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
-  let preview;if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
+function artifactKey(a){return a.artifact_id||a.id||a.sha256||''}
+function artifactLookup(key){return /^[0-9a-f]{64}$/i.test(key)?{sha256:key}:{artifact_id:key}}
+function mediaMime(bytes,name){
+  const n=(name||'').toLowerCase();
+  if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff)return 'image/jpeg';
+  if(bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47)return 'image/png';
+  if(bytes[0]===0x47&&bytes[1]===0x49&&bytes[2]===0x46)return 'image/gif';
+  if(bytes[0]===0x42&&bytes[1]===0x4d)return 'image/bmp';
+  if(bytes[0]===0x52&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x46&&bytes[8]===0x57&&bytes[9]===0x41)return 'audio/wav';
+  if(n.endsWith('.png'))return 'image/png';if(n.endsWith('.jpg')||n.endsWith('.jpeg'))return 'image/jpeg';if(n.endsWith('.gif'))return 'image/gif';if(n.endsWith('.bmp'))return 'image/bmp';if(n.endsWith('.wav'))return 'audio/wav';
+  return '';
+}
+function renderArtifacts(){const arts=state.result.artifacts||[];if(!arts.length)return setOut('<div class="badge">无提取文件。可尝试 operations: carve_files / export_http_objects / export_smb_files / compute_file_carving</div>');setOut(`<table><thead><tr><th>kind</th><th>name</th><th>size</th><th>sha256</th><th></th></tr></thead><tbody>${arts.map(a=>{const key=artifactKey(a);return `<tr><td>${esc(a.kind)}</td><td>${esc(a.name)}</td><td>${a.size}</td><td class="small">${esc((a.sha256||'').slice(0,16))}</td><td><button class="mini" onclick="downloadArtifact('${esc(key)}','${esc(a.name||'artifact')}')">查看</button> <button class="mini" onclick="saveArtifact('${esc(key)}','${esc(a.name||'artifact')}')">存盘</button></td></tr>`}).join('')}</tbody></table><div id="artView"></div>`)}
+async function downloadArtifact(key,name){try{const r=await invokeOp('artifact_bytes',artifactLookup(key));const bin=atob(r.bytes_b64);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
+  const mime=mediaMime(bytes,name);let preview='';
+  if(mime.startsWith('image/')){
+    const url=URL.createObjectURL(new Blob([bytes],{type:mime}));
+    preview=`<h3>${esc(name)} 图片预览</h3><div style="background:#fff;display:inline-block;padding:12px;border-radius:8px"><img src="${url}" style="max-width:760px;max-height:520px;image-rendering:auto;display:block"></div><div class="small">${r.size} bytes · ${mime}</div>`;
+  }else if(mime.startsWith('audio/')){
+    const url=URL.createObjectURL(new Blob([bytes],{type:mime}));
+    preview=`<h3>${esc(name)} 音频播放</h3><audio controls src="${url}" style="width:720px"></audio><div class="small">${r.size} bytes · ${mime}</div>`;
+  }else if(r.size<20000){const txt=new TextDecoder('utf8',{fatal:false}).decode(bytes);const printable=[...txt].filter(c=>c>=' '||c==='\n'||c==='\t').length/Math.max(txt.length,1);preview=printable>0.7?`<h3>${esc(name)} 文本内容</h3><pre>${esc(txt.slice(0,8000))}</pre>`:`<h3>${esc(name)} hex</h3><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,1024)]})}</pre>`}
   else preview=`<div class="badge">${r.size} bytes，仅显示头部 hex</div><pre class="hexdump">${hexdumpHtml({bytes:[...bytes.slice(0,512)]})}</pre>`;
   document.getElementById('artView').innerHTML=preview;
   }catch(e){document.getElementById('artView').innerHTML=`<pre class="err">${esc(e)}</pre>`}}
@@ -134,7 +153,7 @@ async function followStream(sid){try{const r=await invokeOp('follow_stream_segme
     setOut(`<h2>Stream ${sid}</h2><pre>${esc(String(r2.text||'').slice(0,30000))}</pre>`);
   }
 }catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
-async function saveArtifact(sha,name){const out=prompt('保存到路径','C:/Users/Administrator/Downloads/'+name);if(!out)return;try{const r=await invokeOp('save_artifact',{sha256:sha,output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
+async function saveArtifact(key,name){const out=prompt('保存到路径','C:/Users/Administrator/Downloads/'+name);if(!out)return;try{const r=await invokeOp('save_artifact',{...artifactLookup(key),output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
 init();
 </script>
 </body>

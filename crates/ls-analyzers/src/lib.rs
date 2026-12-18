@@ -1970,18 +1970,35 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
                 base64::engine::general_purpose::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
             );
             let mut chunks=Vec::new();
+            let mut encoded_chunks=Vec::new();
             let json_re=regex::bytes::Regex::new(r#""data"\s*:\s*"([A-Za-z0-9+/=\s]{16,8192})""#).unwrap();
             for cap in json_re.captures_iter(&joined){
                 let encoded=cap.get(1).map(|m|m.as_bytes()).unwrap_or_default();
                 let compact:Vec<u8>=encoded.iter().copied().filter(|b|!b.is_ascii_whitespace()).collect();
                 if compact.len()<16{continue}
+                encoded_chunks.push(compact.clone());
                 let mut padded=compact;while padded.len()%4!=0{padded.push(b'=')}
                 if let Ok(dec)=b64engine.decode(&padded){
                     if dec.len()>=8{chunks.push(dec)}
                 }
             }
             let mut candidates=Vec::<(&str,Vec<u8>)>::new();
-            if !chunks.is_empty(){
+            let independently_padded=encoded_chunks.len()>1&&encoded_chunks[..encoded_chunks.len()-1].iter().any(|c|c.ends_with(b"="));
+            if encoded_chunks.len()>1&&!independently_padded{
+                // Some exercises split one continuous base64 stream across packet
+                // payloads.  Decode the concatenated alphabet first; decoding each
+                // piece independently invents corrupt bytes at non-quantum boundaries.
+                let mut encoded=Vec::new();
+                for chunk in &encoded_chunks{
+                    let end=chunk.iter().rposition(|b|*b!=b'=').map(|i|i+1).unwrap_or(0);
+                    encoded.extend_from_slice(&chunk[..end]);
+                }
+                while encoded.len()%4!=0{encoded.push(b'=')}
+                if let Ok(blob)=b64engine.decode(&encoded){
+                    if blob.len()>=8{candidates.push(("json_data_base64_stream",blob))}
+                }
+            }
+            if candidates.is_empty()&&!chunks.is_empty(){
                 let mut blob=Vec::new();for chunk in &chunks{blob.extend_from_slice(chunk)}
                 candidates.push(("json_data_base64_concat",blob));
             }
