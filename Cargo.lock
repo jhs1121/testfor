@@ -3112,6 +3112,7 @@ dependencies = [
  "ls-crypto",
  "ls-db",
  "ls-tools",
+ "md5",
  "regex",
  "rusqlite",
  "serde",

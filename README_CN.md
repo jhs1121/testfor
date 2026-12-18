@@ -12,7 +12,7 @@
 - CTF 深解码/跨流量关联：递归 ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16、PNG 文本元数据、JSON Base64/排序反转链；PNG/JPEG/BMP RGB LSB 与 bitplane 导出、图片左右/上下/180°变体、PNG 宽高爆破修复、WAV 频率 nibble/LSB/DTMF/Morse/频谱图；跨 artifact/UDP/DNS 的 XOR key、三份额 XOR、缺失块 parity、AES-GCM 分片 key 自动关联解密。
 - PCAPNG 增强：解析 packet comment 与 Decryption Secrets Block（TLS keylog），支持 classic PCAP 正确 linktype。
 - 隧道/隐写检测：IPIP/GRE 统计；DNS 隧道子域名 hex/base32/base64 重组；IPv6-in-IPv6 FlowLabel 双字节 deflate 传输重组；TCP 小 payload 时序比特信道提取，均能落盘 artifact。
-- GTP/5G：GTP-U 内层 IPv4/IPv6 流透视与文件 carving（带 IP 长度一致性校验，避免把密文误判为内层 IP）；递归识别多 TEID 畸形包，按时间提取内层攻击 TEID 并生成网鼎杯式十进制拼接 `wdflag{...}` 候选；支持 TEID 大端整数派生 AES-ECB key 的流量自动解密。
+- GTP/5G：GTP-U 内层 IPv4/IPv6 流透视与文件 carving（带 IP 长度一致性校验，避免把密文误判为内层 IP）；递归识别多 TEID 畸形包，按时间提取内层攻击 TEID 并生成网鼎杯式十进制拼接 `wdflag{...}` 候选；支持 TEID 大端整数派生 AES-ECB key 和白虎 Misc-01 风格 UDP/2123 transaction-id AES-ECB 自动解密；新增 `fiveg_identity` 模块，从 5G SBI HTTP/2 JSON/URI 和明文 NAS Registration Request 中提取 SUPI/SUCI/IMSI/MSISDN/IMEI，能还原网鼎杯半决赛 Get_supi 类 `flag{IMSI数字}` 候选；新增 `diameter_location` 模块解析 Diameter EPS/MME Location AVP，提取 ECGI/TAI/CGI 及多种 MD5 表示候选；新增 `php_filter_oracle` 离线重放 php://filter oracle，按 HTTP 状态码侧信道逐字节重建任意文件。
 - WiFi：802.11/radiotap 解析，beacon/probe SSID、BSSID、信道、deauth 统计，WPA 四次握手 M1-M4 识别并标记可爆破对。
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z/RAR 列表与提取；ZIP 支持密码候选/掩码爆破、伪加密修复、加密残留时导出 bkcrack known-plaintext 工作流；支持数字碎片 `1 2 3` 拼接、缺失 `PK` 头修复、串联 ZIP 分离和 JPG/PNG 内嵌文件 carving。
@@ -176,7 +176,7 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 13. DNS 隧道重组支持 hex/base32/base64 编码子域名，自动解码并落盘 artifact。
 14. HTTP 提取含 User-Agent/Content-Type/Referer/请求体，gzip 压缩请求体自动解压；数字文件名 `/1 /2 /3` 保留原文件名供碎片拼接；DNS 隧道除 hex/base32/base64 拼接外支持显式序号乱序块重排；协议关键词识别不受标准端口限制。
 15. ls-cli 支持 --evtx 子命令（真实 Windows Security.evtx 26867 条记录验证：进程创建/登录失败/账户变更事件提取）。
-16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。新增合成网鼎杯 misc04 风格链已验证：`1/2/3` 拼接→补 `PK`→拆串联 ZIP→伪加密修复→`!@#QQQ0010flag****` 四位数字掩码命中 `...8456`→提取 JPG 尾嵌 PNG→宽高修复候选/方向变体落盘；真实 HacktivityCon Chess Cheater WAV 自动 Morse 解出 `ARCANGELORICCIARDI`，Spy vs Spy PNG 自动导出 red0 bitplane 图且肉眼可读 `flag{two_MAD_spies}`。
+真实网鼎杯白虎原题端到端验证：Misc-02 `UPF.cap` 命中 `wdflag{3111845611122011}`，Misc-01 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}`，Misc-03 `0.pcapng` 从 1172 个 oracle POST 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}`。16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。新增合成网鼎杯 misc04 风格链已验证：`1/2/3` 拼接→补 `PK`→拆串联 ZIP→伪加密修复→`!@#QQQ0010flag****` 四位数字掩码命中 `...8456`→提取 JPG 尾嵌 PNG→宽高修复候选/方向变体落盘；真实 HacktivityCon Chess Cheater WAV 自动 Morse 解出 `ARCANGELORICCIARDI`，Spy vs Spy PNG 自动导出 red0 bitplane 图且肉眼可读 `flag{two_MAD_spies}`；RUB-SysSec 真实 5G registration-oneplus/quectel 抓包均提取网络侧 SUPI `001010000044882` 并生成 `flag{001010000044882}`，同时解析空口加密 SUCI（protection scheme/key id/output）与 null-scheme NAS IMSI 合成样本。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 
 ## 安全边界

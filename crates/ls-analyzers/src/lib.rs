@@ -8,6 +8,7 @@ mod decode;
 mod protocols;
 mod remaining;
 mod gtp;
+mod phporacle;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalyzerCatalogEntry {
@@ -24,7 +25,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "fiveg_identity", "diameter_location", "php_filter_oracle", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -47,7 +48,7 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(FlagsAnalyzer),
         Box::new(CovertChannelAnalyzer),
     ];
-    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).collect()
+    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).chain([Box::new(phporacle::PhpFilterOracleAnalyzer) as Box<dyn PcapAnalyzer>]).collect()
 }
 
 pub fn run_analyzers(db: &SessionDb, session_id: &str) -> Result<Vec<ModuleResult>> {
@@ -507,7 +508,8 @@ pub(crate) fn result(id: &str, summary: serde_json::Value, data: serde_json::Val
     ModuleResult { module_id: id.into(), summary, data, artifacts: vec![], warnings: vec![] }
 }
 
-pub(crate) fn lossy_preview(bytes: &[u8], max: usize) -> String {
+pub(crate) fn find_subslice_pub(hay:&[u8],needle:&[u8])->Option<usize>{hay.windows(needle.len()).position(|w|w==needle)}
+fn lossy_preview(bytes: &[u8], max: usize) -> String {
     let mut s = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).to_string();
     s = s.chars().map(|c| if c.is_control() && c != '\n' && c != '\r' && c != '\t' { '.' } else { c }).collect();
     s
