@@ -9,6 +9,7 @@ mod protocols;
 mod remaining;
 mod gtp;
 mod phporacle;
+mod srtp;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalyzerCatalogEntry {
@@ -764,10 +765,19 @@ impl PcapAnalyzer for RtpAnalyzer {
             }
         }
         // flows keyed by (src,dst,sport,dport,ssrc,pt)
+        let (sdes_keys,savp_media_ports)=crate::srtp::extract_sdes_material(db,session_id);
+        let mut srtp_decryptor=crate::srtp::SrtpDecryptor::new(&sdes_keys);
         let mut flows=std::collections::BTreeMap::<(String,String,i64,i64,u32,u8),Vec<(u16,u32,Vec<u8>,i64)>>::new();
         let mut telephone_rows=Vec::<(i64,u32,u8,bool)>::new();
         for row in rows {
             let (pno,src,dst,sport,dport,payload) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let mut decrypted_payload=None;
+            if let Some(decryptor)=srtp_decryptor.as_mut(){
+                if (savp_media_ports.is_empty()||savp_media_ports.contains(&sport)||savp_media_ports.contains(&dport))&&payload.len()>=22&&payload[0]>>6==2{
+                    decrypted_payload=decryptor.decrypt_rtp(&payload);
+                }
+            }
+            let payload=decrypted_payload.as_ref().unwrap_or(&payload);
             if payload.len()<13{continue}
             let b0=payload[0];
             if b0>>6!=2{continue}
@@ -916,9 +926,10 @@ impl PcapAnalyzer for RtpAnalyzer {
             }
             let first_ts=plist.first().map(|(_,t,_,_)|*t).unwrap_or(0);
             let last_ts=plist.last().map(|(_,t,_,_)|*t).unwrap_or(0);
-            streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name,"audio_dtmf_digits":stream_audio_dtmf}));
+            streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name,"audio_dtmf_digits":stream_audio_dtmf,"srtp":srtp_decryptor.as_ref().map(|d|d.decrypts_ssrc(ssrc)).unwrap_or(false)}));
         }
-        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len()}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results})))
+        let (sdes_key_count,srtp_packets,srtp_failed,srtp_streams)=srtp_decryptor.as_ref().map(|d|(d.key_count(),d.decrypted_packets,d.failed_packets,d.stream_count())).unwrap_or((0,0,0,0));
+        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams})))
     }
 }
 

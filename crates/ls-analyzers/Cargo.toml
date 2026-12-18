@@ -21,6 +21,7 @@ rusqlite.workspace = true
 flate2.workspace = true
 bt-classic-sbc.workspace = true
 oxideav-g722.workspace = true
+rtci-srtp.workspace = true
 sha2.workspace = true
 image.workspace = true
 zip.workspace = true
