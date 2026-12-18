@@ -499,7 +499,7 @@
   "id": "modbus",
   "name": "Modbus",
   "group": "ics_iot",
-  "description": "Modbus/ICS 工控协议",
+  "description": "Modbus/ICS 工控协议、寄存器 covert bit/low-byte 流提取",
   "default_enabled": true,
   "heavy": false
  },
@@ -603,7 +603,7 @@
   "id": "wifi",
   "name": "Wi-Fi (802.11)",
   "group": "ics_iot",
-  "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / 探针 PNL / Deauth 攻击",
+  "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / 探针 PNL / Deauth 攻击 / 弱口令首轮爆破与 CCMP/TKIP 解密",
   "default_enabled": true,
   "heavy": false
  },
@@ -1107,7 +1107,7 @@
   "id": "covert_channel",
   "name": "Covert Channels",
   "group": "tunnel",
-  "description": "侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序",
+  "description": "侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序/IPv4 evil-bit 碎片重组",
   "default_enabled": true,
   "heavy": false
  }

@@ -101,7 +101,13 @@ fn scan_sdes_text(
     }
 }
 
-pub fn extract_sdes_material(db: &SessionDb, session_id: &str) -> (Vec<SdesKey>, std::collections::BTreeSet<i64>) {
+pub struct SdesMaterial {
+    pub keys: Vec<SdesKey>,
+    pub media_ports: std::collections::BTreeSet<i64>,
+    pub tls13: crate::tls13::Tls13DecryptOutcome,
+}
+
+pub fn extract_sdes_material(db: &SessionDb, session_id: &str) -> SdesMaterial {
     let crypto_re = regex::Regex::new(r"(?im)^a=crypto\s*:\s*\d+\s+([A-Z0-9_]+)\s+inline:([A-Za-z0-9+/=]{32,128})").unwrap();
     let media_re = regex::Regex::new(r"(?im)^m=(?:audio|video)\s+(\d+)\s+RTP/SAVPF?").unwrap();
     let mut keys = Vec::new();
@@ -132,7 +138,11 @@ pub fn extract_sdes_material(db: &SessionDb, session_id: &str) -> (Vec<SdesKey>,
         }
     }
     }
-    (keys, media_ports)
+    let tls13=crate::tls13::decrypt_tls13_streams(db,session_id);
+    for plain in &tls13.plaintexts{
+        scan_sdes_text(&String::from_utf8_lossy(&plain.data),&crypto_re,&media_re,&mut keys,&mut seen,&mut media_ports);
+    }
+    SdesMaterial{keys,media_ports,tls13}
 }
 
 #[cfg(test)]

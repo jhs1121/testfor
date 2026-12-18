@@ -4,12 +4,13 @@ use serde_json::json;
 
 mod attack;
 mod coverage;
-mod decode;
+pub mod decode;
 mod protocols;
 mod remaining;
 mod gtp;
 mod phporacle;
 mod srtp;
+mod tls13;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalyzerCatalogEntry {
@@ -41,11 +42,11 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(HttpAnalyzer),
         Box::new(DnsAnalyzer),
         Box::new(IcmpAnalyzer),
+        Box::new(FtpAnalyzer),
+        Box::new(FileCarvingAnalyzer),
         Box::new(RtpAnalyzer),
         Box::new(TftpAnalyzer),
         Box::new(IpDefragAnalyzer),
-        Box::new(FtpAnalyzer),
-        Box::new(FileCarvingAnalyzer),
         Box::new(FlagsAnalyzer),
         Box::new(CovertChannelAnalyzer),
     ];
@@ -105,7 +106,22 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                     let mut rowidx=0usize;
                     while rowidx<rows.len(){
                         let (name,data)=rows[rowidx].clone();rowidx+=1;
-                        if data.len()>512*1024{continue}
+                        if data.len()>512*1024{
+                            // Modem WAV payloads are often multi-megabyte.  Unlike the generic recursive
+                            // decoder, the FFSK chain is linear in the audio length, so run this targeted
+                            // decoder before applying the normal large-artifact skip.
+                            if data.starts_with(b"RIFF")&&data.get(8..12)==Some(b"WAVE")&&data.len()<=64*1024*1024{
+                                if let Some(decoded)=crate::decode::try_ffsk_modem(&data){
+                                    let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name);
+                                    let (_off,ext,mime)=detect_file_magic(&decoded).unwrap_or((0,"bin","application/octet-stream"));
+                                    let outname=format!("ffsk_decoded_{}.{}",stem,ext);
+                                    if db.store_file_artifact(session_id,"ffsk_modem",&outname,Some(mime),&decoded,json!({"source_artifact":name,"hint":"Bell103/FFSK Manchester/Hamming20 decoded payload"})).is_ok()&&rows.len()<800{
+                                        rows.push((outname,decoded));
+                                    }
+                                }
+                            }
+                            continue
+                        }
                         // direct scan of artifact bytes too (carved files often contain plaintext flags)
                         for m in re_flag.find_iter(&data){
                             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
@@ -765,8 +781,15 @@ impl PcapAnalyzer for RtpAnalyzer {
             }
         }
         // flows keyed by (src,dst,sport,dport,ssrc,pt)
-        let (sdes_keys,savp_media_ports)=crate::srtp::extract_sdes_material(db,session_id);
-        let mut srtp_decryptor=crate::srtp::SrtpDecryptor::new(&sdes_keys);
+        let sdes_material=crate::srtp::extract_sdes_material(db,session_id);
+        for plain in &sdes_material.tls13.plaintexts{
+            if plain.data.windows(4).any(|w|w==b"SIP/")||plain.data.windows(8).any(|w|w==b"a=crypto"){
+                let name=format!("tls13_stream_{}_dir{}.txt",plain.stream_id,plain.direction);
+                let _=db.store_file_artifact(session_id,"tls13_plaintext",&name,Some("text/plain"),&plain.data,serde_json::json!({"stream_id":plain.stream_id,"direction":plain.direction,"records_decrypted":plain.records_decrypted,"note":"TLS 1.3 application data decrypted with SSLKEYLOGFILE evidence; may contain signaling keys present in the capture"}));
+            }
+        }
+        let savp_media_ports=&sdes_material.media_ports;
+        let mut srtp_decryptor=crate::srtp::SrtpDecryptor::new(&sdes_material.keys);
         let mut flows=std::collections::BTreeMap::<(String,String,i64,i64,u32,u8),Vec<(u16,u32,Vec<u8>,i64)>>::new();
         let mut telephone_rows=Vec::<(i64,u32,u8,bool)>::new();
         for row in rows {
@@ -929,7 +952,10 @@ impl PcapAnalyzer for RtpAnalyzer {
             streams_out.push(serde_json::json!({"src":src,"dst":dst,"sport":sport,"dport":dport,"ssrc":format!("{ssrc:x}"),"payload_type":pt,"codec":codec,"packets":plist.len(),"payload_bytes":audio.len(),"duration_ticks":last_ts.wrapping_sub(first_ts),"artifact":wav_name,"audio_dtmf_digits":stream_audio_dtmf,"srtp":srtp_decryptor.as_ref().map(|d|d.decrypts_ssrc(ssrc)).unwrap_or(false)}));
         }
         let (sdes_key_count,srtp_packets,srtp_failed,srtp_streams)=srtp_decryptor.as_ref().map(|d|(d.key_count(),d.decrypted_packets,d.failed_packets,d.stream_count())).unwrap_or((0,0,0,0));
-        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams})))
+        let tls13_keylog_entries=sdes_material.tls13.keylog_entries;
+        let tls13_streams_decrypted=sdes_material.tls13.streams_decrypted;
+        let tls13_records_decrypted=sdes_material.tls13.records_decrypted;
+        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams,"tls13_streams_decrypted":tls13_streams_decrypted}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams,"tls13_keylog_entries":tls13_keylog_entries,"tls13_streams_decrypted":tls13_streams_decrypted,"tls13_records_decrypted":tls13_records_decrypted})))
     }
 }
 
@@ -1754,11 +1780,11 @@ impl PcapAnalyzer for IpDefragAnalyzer {
 
 struct CovertChannelAnalyzer;
 impl PcapAnalyzer for CovertChannelAnalyzer {
-    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"covert_channel", name:"Covert Channels", group:AnalyzerGroup::Network, description:"侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序通道", default_enabled:true, heavy:false } }
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"covert_channel", name:"Covert Channels", group:AnalyzerGroup::Network, description:"侧信道隐写检测: IP id/TTL/TCP seq/ICMP checksum/时序通道/IPv4 evil-bit 碎片筛选", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let mut stmt = db.conn.prepare("SELECT packet_no,ts_ns,src,dst,protocol,tcp_seq,payload,summary_json FROM packets WHERE session_id=?1 ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let mut stmt = db.conn.prepare("SELECT packet_no,ts_ns,src,dst,protocol,tcp_seq,payload,summary_json,linktype,raw_frame FROM packets WHERE session_id=?1 ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |row| {
-            Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<i64>>(5)?,row.get::<_,Vec<u8>>(6)?,row.get::<_,String>(7)?))
+            Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<i64>>(5)?,row.get::<_,Vec<u8>>(6)?,row.get::<_,String>(7)?,row.get::<_,i64>(8)?,row.get::<_,Vec<u8>>(9)?))
         }).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         use std::collections::BTreeMap;
         // per-flow collectors: (src,dst,proto) -> values
@@ -1776,9 +1802,11 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
         let mut times=BTreeMap::<String,Vec<i64>>::new();
         let mut plfirst=BTreeMap::<String,Vec<u8>>::new();
         let mut pllast=BTreeMap::<String,Vec<u8>>::new();
+        let mut evil_payloads=Vec::<(i64,Vec<u8>)>::new();
+        let mut evil_packets=0usize;
         let mut total=0usize;
         for row in rows {
-            let (pno,ts,src,dst,proto,tcp_seq,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let (pno,ts,src,dst,proto,tcp_seq,payload,sumtxt,linktype,raw_frame) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
             total+=1;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
             let key=format!("{}>{}",src.clone().unwrap_or_default(),dst.clone().unwrap_or_default());
@@ -1807,6 +1835,24 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
             if (proto=="udp"||proto=="tcp")&&!payload.is_empty(){
                 plfirst.entry(key.clone()).or_default().push(payload[0]);
                 pllast.entry(key.clone()).or_default().push(*payload.last().unwrap());
+            }
+            // RFC3514-style reserved/"evil" bit selection.  Some forensic tasks mark the
+            // correct fragment-bearing packets with the high bit of the IPv4 flags field;
+            // the remaining packets are decoys and must not be mixed into the stream.
+            let ipoff=match linktype{
+                1 if raw_frame.len()>=34&&raw_frame.get(12..14)==Some(b"\x08\x00")=>Some(14usize),
+                113 if raw_frame.len()>=36=>Some(16usize),
+                101|228|229 if raw_frame.first().map(|v|v>>4)==Some(4)=>Some(0usize),
+                _=>None,
+            };
+            if let Some(off)=ipoff{
+                if raw_frame.len()>=off+8&&raw_frame[off]>>4==4{
+                    let flags_frag=u16::from_be_bytes([raw_frame[off+6],raw_frame[off+7]]);
+                    if flags_frag&0x8000!=0{
+                        evil_packets+=1;
+                        if !payload.is_empty(){evil_payloads.push((pno,payload.clone()))}
+                    }
+                }
             }
             let _=pno;let _=payload;
         }
@@ -1910,7 +1956,57 @@ impl PcapAnalyzer for CovertChannelAnalyzer {
             }
         }
         channels.extend(timing);
-        Ok(result("covert_channel", json!({"packets_scanned":total,"channels":channels.len()}), json!({"channels":channels})))
+        let mut evilbit=serde_json::json!(null);
+        if evil_packets>=2&&!evil_payloads.is_empty(){
+            evil_payloads.sort_by_key(|(pn,_)|*pn);
+            let mut joined=Vec::new();
+            for (_,p) in &evil_payloads{joined.extend_from_slice(p)}
+            use base64::Engine;
+            // RFC3514-style exercises often hand-assemble chunks, so their final
+            // base64 quantum may carry non-zero spare bits.  Accept those bits here;
+            // the file-magic/printable checks below keep this from becoming generic noise.
+            let b64engine=base64::engine::general_purpose::GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                base64::engine::general_purpose::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+            );
+            let mut chunks=Vec::new();
+            let json_re=regex::bytes::Regex::new(r#""data"\s*:\s*"([A-Za-z0-9+/=\s]{16,8192})""#).unwrap();
+            for cap in json_re.captures_iter(&joined){
+                let encoded=cap.get(1).map(|m|m.as_bytes()).unwrap_or_default();
+                let compact:Vec<u8>=encoded.iter().copied().filter(|b|!b.is_ascii_whitespace()).collect();
+                if compact.len()<16{continue}
+                let mut padded=compact;while padded.len()%4!=0{padded.push(b'=')}
+                if let Ok(dec)=b64engine.decode(&padded){
+                    if dec.len()>=8{chunks.push(dec)}
+                }
+            }
+            let mut candidates=Vec::<(&str,Vec<u8>)>::new();
+            if !chunks.is_empty(){
+                let mut blob=Vec::new();for chunk in &chunks{blob.extend_from_slice(chunk)}
+                candidates.push(("json_data_base64_concat",blob));
+            }
+            if chunks.is_empty(){candidates.push(("payload_concat",joined.clone()))}
+            let mut artifacts=Vec::new();
+            for (label,blob) in candidates{
+                if blob.len()<16{continue}
+                let magic=detect_file_magic(&blob);
+                let printable=printable_ratio(&blob);
+                if magic.is_none()&&printable<0.65{continue}
+                let (off,ext,mime)=magic.unwrap_or((0,"bin","application/octet-stream"));
+                if off>=blob.len(){continue}
+                let data=&blob[off..];
+                let name=format!("evilbit_{label}.{ext}");
+                if db.store_file_artifact(session_id,"covert_file",&name,Some(mime),data,serde_json::json!({"channel":"ipv4_evil_bit","selection":label,"evil_packets":evil_packets,"chunks":chunks.len()})).is_ok(){
+                    artifacts.push(name);
+                }
+            }
+            if !artifacts.is_empty(){
+                let channel=json!({"flow":"selected_packets","channel":"ipv4_evil_bit","packets":evil_packets,"json_base64_chunks":chunks.len(),"artifacts":artifacts,"note":"only packets with IPv4 reserved/evil flag bit set were selected"});
+                channels.push(channel.clone());
+                evilbit=channel;
+            }
+        }
+        Ok(result("covert_channel", json!({"packets_scanned":total,"channels":channels.len(),"evilbit_packets":evil_packets}), json!({"channels":channels,"evilbit":evilbit})))
     }
 }
 

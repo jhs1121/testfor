@@ -358,7 +358,17 @@ CREATE TABLE IF NOT EXISTS settings(
         let mut out=Vec::new();
         for row in rows{
             let (name,sp,size)=row.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-            if size>512*1024{continue}
+            if size>512*1024{
+                if size>64*1024*1024{continue}
+                // Multi-megabyte modem/audio attachments are legitimate CTF inputs.  Keep
+                // RIFF/WAVE artifacts available to targeted media decoders while still
+                // excluding other bulky transfers from the generic flag-scan corpus.
+                let is_wav=std::fs::File::open(&sp).ok().and_then(|mut f|{
+                    use std::io::Read;
+                    let mut head=[0u8;12];f.read_exact(&mut head).ok().map(|_|head)
+                }).map(|h|&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
+                if !is_wav{continue}
+            }
             if let Ok(data)=std::fs::read(&sp){out.push((name,data))}
         }
         Ok(out)

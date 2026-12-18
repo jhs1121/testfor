@@ -577,7 +577,7 @@ impl PcapAnalyzer for KerberosAnalyzer{
 
 pub struct WiFiAnalyzer;
 impl PcapAnalyzer for WiFiAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴和 WPA 四次握手消息识别",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴、WPA 四次握手识别、弱口令首轮爆破和 CCMP/TKIP 自动解密",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,protocol,src,dst,summary_json,payload FROM packets WHERE session_id=?1 AND protocol IN ('wlan_mgmt','wlan_data','eapol','wlan') ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -649,7 +649,16 @@ impl PcapAnalyzer for WiFiAnalyzer{
                 let nz=hs.nonce.iter().all(|b|*b==0);
                 if ack&&!mic_set{m1s.push(hs)}else if !ack&&mic_set&&!nz{m2s.push(hs)}
             }
-            let weak=["Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000"];
+            // Small offline first-pass dictionary.  This intentionally is not a full
+            // rockyou clone; it covers common WPA training/CTF passwords and leaves
+            // larger offline cracking to hashcat/aircrack workflows.
+            let weak=[
+                "Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000",
+                "password123","qwertyuiop","football","baseball","welcome1","monkey","dragon","master","sunshine","princess","starwars","superman","batman","mickeymouse",
+                "charlie","donald","jordan","michael","freedom","whatever","trustno1","killer","ninja","mustang","chelsea","liverpool","arsenal","winter","summer","spring","autumn",
+                "chicken","pepper","ginger","muffin","cookie","pokemon","digimon","naruto","spongebob","linksys","netgear","wireless","internet","homewifi","wifi1234",
+                "0123456789","12345678910","0987654321","qazwsxedc","zxcvbnm","asdfghjkl"
+            ];
             let mut ssid_by_bssid=std::collections::BTreeMap::<String,String>::new();
             for e in ssids.values(){
                 if let (Some(ssid),Some(arr))=(e["ssid"].as_str(),e["bssids"].as_array()){
@@ -698,13 +707,14 @@ impl PcapAnalyzer for WiFiAnalyzer{
 
 pub struct ModbusAnalyzer;
 impl PcapAnalyzer for ModbusAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"modbus",name:"Modbus",group:AnalyzerGroup::IcsIot,description:"Modbus TCP MBAP 解析：功能码、读写线圈/寄存器地址和值、异常响应",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"modbus",name:"Modbus",group:AnalyzerGroup::IcsIot,description:"Modbus TCP MBAP 解析：功能码、读写线圈/寄存器地址和值、异常响应、按寄存器拆分 covert bit/low-byte 流",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=502 OR dport=502) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let fnames=[(1u8,"read_coils"),(2,"read_discrete_inputs"),(3,"read_holding_registers"),(4,"read_input_registers"),(5,"write_single_coil"),(6,"write_single_register"),(15,"write_multiple_coils"),(16,"write_multiple_registers"),(20,"read_file_record"),(21,"write_file_record"),(22,"mask_write_register"),(23,"read_write_multiple_registers"),(43,"encapsulated_interface")];
         let mut transactions=Vec::new();let mut fc_counts=std::collections::BTreeMap::<String,u64>::new();let mut exceptions=Vec::new();let mut writes=Vec::new();
         let mut exfil_writes=Vec::<(i64,Vec<u8>)>::new();
+        let mut register_write_rows=Vec::<(u16,u8,u16,u16)>::new();
         for r in rows{
             let (pn,sport,dport,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let mut pos=0usize;
@@ -742,6 +752,7 @@ impl PcapAnalyzer for ModbusAnalyzer{
                             detail["address"]=json!(u16::from_be_bytes([data[0],data[1]]));
                             detail["value"]=json!(u16::from_be_bytes([data[2],data[3]]));
                             writes.push(json!({"packet_no":pn,"function":fname,"address":u16::from_be_bytes([data[0],data[1]]),"value":u16::from_be_bytes([data[2],data[3]]),"direction":direction}));
+                            register_write_rows.push((tid,base_fc,u16::from_be_bytes([data[0],data[1]]),u16::from_be_bytes([data[2],data[3]])));
                             if base_fc==6&&!is_response{exfil_writes.push((pn,data[2..4].to_vec()))}
                         }
                         15|16 if !is_response&&data.len()>=5=>{
@@ -859,6 +870,59 @@ impl PcapAnalyzer for ModbusAnalyzer{
                 }
             }
             exfil=json!({"writes":exfil_writes.len(),"after_dedup":dedup.len(),"streams":decodes,"artifacts":artifacts});
+        }
+        // Register-aware extraction.  ICS challenges often spread independent covert
+        // channels across register addresses; mixing them into one byte stream destroys
+        // the payload.  Query/response pairs carry the same value, so deduplicate exact
+        // Modbus transaction echoes while preserving repeated values from distinct writes.
+        let mut register_streams=Vec::new();
+        if register_write_rows.len()>=8{
+            let mut seen_tx=std::collections::BTreeSet::new();
+            let mut by_addr=std::collections::BTreeMap::<(u8,u16),Vec<u16>>::new();
+            for row in register_write_rows{
+                if seen_tx.insert(row){
+                    by_addr.entry((row.1,row.2)).or_default().push(row.3);
+                }
+            }
+            for ((fc,address),values) in by_addr{
+                if values.len()<8{continue}
+                let mut entry=json!({"function_code":fc,"address":address,"writes":values.len()});
+                let lows:Vec<u8>=values.iter().map(|v|*v as u8).collect();
+                let low_printable=lows.iter().filter(|b|b.is_ascii_graphic()||matches!(**b,b' '|b'\n'|b'\r'|b'\t')).count() as f64/lows.len() as f64;
+                if lows.len()>=16&&(low_printable>0.55||crate::decode::decode_chain(&lows,2).is_some()){
+                    let name=format!("modbus_fc{fc}_reg{address}_values.bin");
+                    if db.store_file_artifact(session_id,"modbus_register_stream",&name,None,&lows,json!({"function_code":fc,"address":address,"encoding":"u16_low_bytes","writes":values.len()})).is_ok(){
+                        entry["values_artifact"]=json!(name);
+                    }
+                }
+                let bitvals:Vec<u8>=values.iter().map(|v|if *v!=0{1}else{0}).collect();
+                let binaryish=values.iter().all(|v|matches!(*v,0|1|0x0000|0xff00));
+                if binaryish&&bitvals.len()>=32{
+                    let mut packed=Vec::with_capacity(bitvals.len()/8);
+                    for chunk in bitvals.chunks_exact(8){
+                        let mut v=0u8;
+                        for bit in chunk{v=(v<<1)|bit}
+                        packed.push(v);
+                    }
+                    let magic=crate::detect_file_magic_pub(&packed);
+                    let printable=crate::decode::printable_ratio(&packed);
+                    // Bit-packed ICS channels are useful even when they are compressed or
+                    // encrypted; expose all complete bytes and let the archive/decode passes decide.
+                    if magic.is_some()||printable>0.35||packed.len()>=32{
+                        let ext=magic.map(|x|x.1).unwrap_or("bin");
+                        let name=format!("modbus_fc{fc}_reg{address}_bits_msb.{ext}");
+                        let mime=magic.map(|x|x.2);
+                        if db.store_file_artifact(session_id,"modbus_register_stream",&name,mime,&packed,json!({"function_code":fc,"address":address,"encoding":"register_values_as_bits_msb_first","writes":values.len(),"bytes":packed.len()})).is_ok(){
+                            entry["bitstream_artifact"]=json!(name);
+                        }
+                    }
+                }
+                if entry.get("values_artifact").is_some()||entry.get("bitstream_artifact").is_some(){register_streams.push(entry)}
+            }
+        }
+        if !register_streams.is_empty(){
+            if exfil.is_null(){exfil=json!({"writes":0,"streams":[],"artifacts":[]})}
+            exfil["register_streams"]=json!(register_streams);
         }
         Ok(result("modbus",json!({"transactions":transactions.len(),"writes":writes.len(),"exceptions":exceptions.len()}),json!({"transactions":transactions.into_iter().take(500).collect::<Vec<_>>() ,"function_counts":fc_counts,"writes":writes,"exceptions":exceptions,"exfil":exfil})))
     }

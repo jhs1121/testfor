@@ -641,6 +641,164 @@ fn decode_wav_pcm(b:&[u8])->Option<(u32,Vec<i16>)>{
     if rate<1000||samples.len()<200{None}else{Some((rate,samples))}
 }
 
+fn uart_decode_bytes(bits:&[u8],inverted:bool)->(Vec<u8>,usize){
+    let mut out=Vec::new();let mut valid=0usize;let mut i=0usize;
+    while i+10<=bits.len(){
+        let bit=|idx:usize|bits[idx]^(if inverted{1}else{0});
+        if bit(i)==0&&bit(i+9)==1{
+            let mut v=0u8;
+            for j in 0..8{v|=bit(i+1+j)<<j}
+            out.push(v);valid+=1;i+=10;
+        }else{i+=1}
+    }
+    (out,valid)
+}
+
+fn fsk_bits_window(samples:&[i16],rate:u32,mark:f64,space:f64,baud:f64,phase:f64,max_bits:usize)->Vec<u8>{
+    let spb=rate as f64/baud;
+    if spb<4.0{return Vec::new()}
+    let half=spb*0.42;
+    let mut out=Vec::new();
+    let mut pos=phase+spb/2.0;
+    while pos+half<samples.len() as f64&&out.len()<max_bits{
+        let start=(pos-half).max(0.0) as usize;
+        let end=((pos+half) as usize).min(samples.len());
+        if end>start{
+            let seg=&samples[start..end];
+            let em=goertzel_power(seg,rate,mark);
+            let es=goertzel_power(seg,rate,space);
+            out.push(if em>=es{1}else{0});
+        }
+        pos+=spb;
+    }
+    out
+}
+
+fn manchester_pair_score(bits:&[u8])->f64{
+    if bits.len()<32{return 0.0}
+    let pairs=bits.len()/2;
+    let valid=(0..pairs).filter(|i|bits[i*2]!=bits[i*2+1]).count();
+    valid as f64/pairs as f64
+}
+
+fn manchester_decode_bits(bits:&[u8],ieee8023:bool)->Vec<u8>{
+    let mut out=Vec::with_capacity(bits.len()/2);
+    for pair in bits.chunks_exact(2){
+        match (pair[0],pair[1]){
+            (0,1)=>out.push(if ieee8023{1}else{0}),
+            (1,0)=>out.push(if ieee8023{0}else{1}),
+            _=>out.push(0),
+        }
+    }
+    out
+}
+
+// ACTF-style (20,15) Hamming blocks.  The on-air block order treats the first
+// received bit as the most-significant bit, while parity positions are the
+// one-based little-endian positions 1,2,4,8,16.  One bit error per block is
+// corrected by XORing the positions of all set bits.
+fn hamming20_decode_bits(bits:&[u8])->(Vec<u8>,usize){
+    let mut out=Vec::with_capacity(bits.len()*15/20);let mut corrected=0usize;
+    for chunk in bits.chunks_exact(20){
+        let mut code=0u32;
+        for &b in chunk{code=(code<<1)|(b as u32)}
+        let mut wrong=0u32;
+        for ind in 0..20u32{
+            if code&(1u32<<ind)!=0{wrong^=ind+1}
+        }
+        if wrong>0&&wrong<=20{code^=1u32<<(wrong-1);corrected+=1}
+        for ind in (0..20u32).rev(){
+            if (ind+1)&ind!=0{
+                out.push(if code&(1u32<<ind)!=0{1}else{0})
+            }
+        }
+    }
+    (out,corrected)
+}
+
+fn extract_data_uri_image(text:&[u8])->Option<Vec<u8>>{
+    let s=String::from_utf8_lossy(text);
+    let pos=s.find("data:image/")?;
+    let b64pos=s[pos..].find(";base64,").map(|x|pos+x+8)?;
+    let encoded:String=s[b64pos..].chars().take_while(|c|c.is_ascii_alphanumeric()||matches!(*c,'+'|'/'|'=')).collect();
+    let encoded=encoded.trim_end_matches('=');
+    if encoded.len()<64{return None}
+    let mut padded=encoded.to_string();
+    while padded.len()%4!=0{padded.push('=')}
+    let decoded=base64::engine::general_purpose::STANDARD.decode(padded).ok()?;
+    if crate::detect_file_magic_pub(&decoded).is_some(){Some(decoded)}else{None}
+}
+
+pub fn try_ffsk_modem(b:&[u8])->Option<Vec<u8>>{
+    let (rate,samples)=decode_wav_pcm(b)?;
+    if samples.len()<rate as usize||rate<8000{return None}
+    let baud=300.0;
+    let spb=rate as f64/baud;
+    if spb<8.0{return None}
+    // Clock recovery: Manchester-encoded traffic has no repeated half-bit pair.
+    // Try a coarse set of bit phases using only the leading symbols, then decode
+    // the whole capture once at the best phase.
+    let probe_len=(samples.len() as f64/spb).floor() as usize;
+    if probe_len<80{return None}
+    let mut best_phase=0.0;let mut best_score=0.0;
+    for pi in 0..32usize{
+        let phase=pi as f64*spb/32.0;
+        let bits=fsk_bits_window(&samples,rate,1270.0,1070.0,baud,phase,probe_len.min(480));
+        let score=manchester_pair_score(&bits);
+        if score>best_score{best_score=score;best_phase=phase}
+    }
+    let server_bits=fsk_bits_window(&samples,rate,2225.0,2025.0,baud,best_phase,usize::MAX);
+    let client_bits=fsk_bits_window(&samples,rate,1270.0,1070.0,baud,best_phase,usize::MAX);
+    if server_bits.len()<80||client_bits.len()<80{return None}
+    let (server_plain,server_valid)=uart_decode_bytes(&server_bits,false);
+    let mut best_client:Option<(f64,Vec<u8>,usize,usize)>=None;
+    for ieee in [true,false]{
+        let manchester=manchester_decode_bits(&client_bits,ieee);
+        let (ecc_bits,corrected)=hamming20_decode_bits(&manchester);
+        let (plain,valid)=uart_decode_bytes(&ecc_bits,false);
+        let pr=printable_ratio(&plain);
+        let meaningful=plain.iter().filter(|v|(32..=126).contains(*v)||matches!(**v,b'\n'|b'\r'|b'\t')).count();
+        let score=pr*100.0+meaningful.min(2000) as f64/20.0+valid.min(1000) as f64/100.0;
+        if best_client.as_ref().map(|(s,_,_,_)|score>*s).unwrap_or(true){best_client=Some((score,plain,valid,corrected))}
+    }
+    let (_,client_plain,client_valid,_corrected)=best_client?;
+    let server_pr=printable_ratio(&server_plain);
+    let client_pr=printable_ratio(&client_plain);
+    let server_good=server_valid>=8&&server_pr>0.65;
+    let client_good=client_valid>=8&&client_pr>0.65;
+    if !server_good&&!client_good{return None}
+    if let Some(img)=extract_data_uri_image(&client_plain){return Some(img)}
+    let mut transcript=Vec::new();
+    if server_good{
+        transcript.extend_from_slice(b"[ffsk server 2225/2025]\n");
+        transcript.extend_from_slice(&server_plain);
+        transcript.extend_from_slice(b"\n");
+    }
+    if client_good{
+        transcript.extend_from_slice(b"[ffsk client 1270/1070 manchester hamming20]\n");
+        transcript.extend_from_slice(&client_plain);
+    }
+    while transcript.last()==Some(&0){transcript.pop();}
+    if transcript.len()>=32{Some(transcript)}else{None}
+}
+
+pub fn try_image_qr(b:&[u8])->Option<Vec<u8>>{
+    if !(b.starts_with(b"\x89PNG\r\n\x1a\n")||b.starts_with(b"\xff\xd8\xff")||b.starts_with(b"BM")){return None}
+    let img=image::load_from_memory(b).ok()?;
+    if img.width()<21||img.height()<21||img.width()as u64*img.height()as u64>4_000_000{return None}
+    let gray=img.to_luma8();
+    let w=gray.width() as usize;let h=gray.height() as usize;
+    let mut prepared=rqrr::PreparedImage::prepare_from_greyscale(w,h,|x,y|gray.get_pixel(x as u32,y as u32)[0]);
+    let grids=prepared.detect_grids();
+    let mut outputs=Vec::new();
+    for grid in grids.iter().take(3){
+        if let Ok((_meta,text))=grid.decode(){
+            if !text.trim().is_empty(){outputs.push(text)}
+        }
+    }
+    if outputs.is_empty(){None}else{Some(outputs.join("\n").into_bytes())}
+}
+
 fn try_wav_lsb(b:&[u8])->Option<Vec<u8>>{
     let (_rate,samples)=decode_wav_pcm(b)?;
     let mut best:Option<(i64,Vec<u8>)>=None;
@@ -1171,6 +1329,14 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         }
         if let Some(dec) = timed!("wav_morse",try_wav_morse(&cur)) {
             let mut c = chain.clone(); c.push("wav_morse".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("ffsk_modem",try_ffsk_modem(&cur)) {
+            let mut c = chain.clone(); c.push("ffsk_modem".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("image_qr",try_image_qr(&cur)) {
+            let mut c = chain.clone(); c.push("image_qr".into());
             stack.push((dec, c, depth + 1));
         }
         if let Some(dec) = timed!("json_base64",try_json_encoded_values(&cur)) {

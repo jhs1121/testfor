@@ -21,11 +21,11 @@ target\release\lovelyspark-clone-app.exe
 | DNS/IPv6/时序隧道 | `tunnel` 模块：DNS hex/base32/base64 子域名自动解码；IPv6 FlowLabel deflate 文件/聊天重组；TCP 小包时序比特流与 56-bit VM 指令帧提取落盘 |
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘；HTTP `206 Content-Range` 分片对象跨流自动重组 |
 | 多层编码/嵌套包 | `flags` 深解码 postpass：ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16LE/BE、PNG tEXt/zTXt/iTXt、JSON Base64 值、JSON index/text 排序+反转链自动递归 |
-| 图片/音频隐写 | PNG/JPEG/BMP RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；bit0/bit1 R/G/B bitplane、翻转/旋转变体自动落盘；损坏 PNG 按 scanline 结构+IHDR CRC 爆破宽高；WAV 支持频率 nibble、LSB、DTMF、Morse，并导出频谱图 BMP；真实 HacktivityCon Morse/red0 bitplane 样本已验证 |
+| 图片/音频隐写 | PNG/JPEG/BMP RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；bit0/bit1 R/G/B bitplane、翻转/旋转变体自动落盘；损坏 PNG 按 scanline 结构+IHDR CRC 爆破宽高；WAV 支持频率 nibble、LSB、DTMF、Morse、Bell103/FFSK Manchester+Hamming(20,15) modem 解码，并导出频谱图 BMP；图片 QR 自动识别，真实 ACTF FFSK modem.wav→QR flag 已验证 |
 | 跨流量密码题 | `flags` 跨 artifact/UDP/DNS 关联：manifest hex key + Base64 密文 XOR、三份 Base64 shares XOR、缺失块 XOR parity 重建、Base64 key halves 校验 SHA-256 后 AES-GCM 解密 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
-| RTP/VoIP 语音/调制题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg`；RFC2833 telephone-event 自动提取按键序列；G.722 宽带音频纯 Rust 解码 WAV，压缩语音内 DTMF 按滑窗音调纯度识别，`65#80#...` 或连续三位十进制（如 `104101108...`）DTMF 字节序列自动转 ASCII flag；Bell103 300 baud FSK 自动解调文本，结合 SIP 电话号码+DTMF access code 自动 XOR 解 flag；明文 SIP/SDP 里的 SDES `inline:` key 自动提取并用 AES_CM_128/256_HMAC_SHA1_80/32 解密 SRTP（认证匹配 key/SSRC，不输出密钥材料），解密后继续走同一 WAV/DTMF/FSK 链，公开 Linphone SDES/SRTP 样本 1145 包认证解密通过；SINCON 类明文信令题适用，DEADFACE 类还需先解 SIP-TLS（真实 KernelCon VoIP 命中 `kernel{bda5f253a372c85d5e537f4998a80417}`；AperiCTF Pick up the phone 2 还原流量内 token `APRK{PHr34k1n6}`（公开 writeup 末尾写作 `APRK{PHr34k1n6!}`，但音频十进制序列不含 `33/!`），3DSCTF HALP 还原 `4952061545946271`） |
+| RTP/VoIP 语音/调制题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg`；RFC2833 telephone-event 自动提取按键序列；G.722 宽带音频纯 Rust 解码 WAV，压缩语音内 DTMF 按滑窗音调纯度识别，`65#80#...` 或连续三位十进制（如 `104101108...`）DTMF 字节序列自动转 ASCII flag；Bell103 300 baud FSK 自动解调文本，结合 SIP 电话号码+DTMF access code 自动 XOR 解 flag；明文 SIP/SDP 里的 SDES `inline:` key 自动提取并用 AES_CM_128/256_HMAC_SHA1_80/32 解密 SRTP（认证匹配 key/SSRC，不输出密钥材料），解密后继续走同一 WAV/DTMF/FSK 链，公开 Linphone SDES/SRTP 样本 1145 包认证解密通过；SINCON 类明文信令题适用；SSLKEYLOGFILE（pcapng DSB 或诊断 tar.gz）可自动解 TLS 1.3 SIP-TLS 后继续 SRTP 链，DEADFACE 类高保真合成链已命中（真实 KernelCon VoIP 命中 `kernel{bda5f253a372c85d5e537f4998a80417}`；AperiCTF Pick up the phone 2 还原流量内 token `APRK{PHr34k1n6}`（公开 writeup 末尾写作 `APRK{PHr34k1n6!}`，但音频十进制序列不含 `33/!`），3DSCTF HALP 还原 `4952061545946271`） |
 | ICMP/字段藏图/加密传输 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片；UDP 聊天泄露 Base64 AES key/IV + ICMP data AES-CBC 密文（Pentathon Last Transmission 类）自动解密出图片/文本 |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
 | 文件拼接/假加密/内嵌文件 | 数字 artifact `1,2,3` 自动按序拼接；缺失 `PK`/ZIP local usize 修复；串联 ZIP 拆 prefix/后续嵌入包；JPG 尾嵌 PNG/ZIP/EXE/PDF/7z/RAR carving；真实网鼎杯白虎 Misc-04 已从 `1/2/3` 端到端恢复两段图片 flag |
@@ -33,7 +33,7 @@ target\release\lovelyspark-clone-app.exe
 | 5G SUPI/SUCI 身份 | `fiveg_identity` 模块：扫描 TCP 重组流/原始包中的 SBI JSON/URI（`supi`、`ueId`、`supiOrSuci`、`gpsi`、`pei`），解析明文 NAS Registration Request 的 5GS mobile identity，输出加密 SUCI 和 null-scheme IMSI；自动生成 `fiveg_identity_candidates.txt` 与 Get_supi 类 `flag{IMSI数字}` 候选 |
 | PHP filter 链 oracle | `php_filter_oracle` 模块：离线重建 `php://filter` dechunk/UCS-4 iconv oracle 探测链，按 HTTP 200/500 状态码逐字节恢复任意文件；真实网鼎杯白虎 Misc-03 `0.pcapng` 从 1172 个 POST observation 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}` |
 | LTE/EPS Diameter 位置 | `diameter_location` 模块：滑窗识别 Diameter message，递归解析 `EPS-Location-Information(1496)` / `MME-Location-Information(1600)`，提取 `E-UTRAN-Cell-Global-Identity(1602)`、TAI/CGI；输出原始 hex、lower/upper hex text MD5、raw bytes MD5，覆盖网鼎杯青龙 misc01；公开题解的“MD5 加密”实际是 lowercase hex 字符串的 MD5 |
-| WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
+| WiFi 握手 | `wifi` 模块自动识别 M1-M4、内置弱口令首轮爆破并解密 CCMP/TKIP 数据帧；`crack_wpa` op 可传字典，`export_wifi_handshake` 可导 hashcat；真实 picoCTF WPA-ing Out 自动破解 `mickeymouse` 并解密 172 帧 |
 | 加密压缩包 | `archive_recovery`/`crack_zip`：收割 FTP PASS/HTTP 表单/文件名/注释/`pass****` 掩码候选，四位数字掩码最多 10k 自动爆破；ZIP 伪加密 bit 自动清除，RAR/7z 密码提取；残留 ZipCrypto 导出 bkcrack known-plaintext 工作流 JSON |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声，decoded keys 落盘 |
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
@@ -44,7 +44,7 @@ target\release\lovelyspark-clone-app.exe
 | Kerberos | `kerberos` 模块：TCP 88 跨分片重组，kerberoast hashcat 格式自动出 |
 | NTLM | `export_ntlm_hashcat`：hashcat 5600 直接喂 |
 | 工控协议 | `modbus`/`s7`/`iec104`：功能码/寄存器/控制命令解析 |
-| 隐写侧信道 | `covert_channel`：IPid/TTL/TCP seq+ack/ICMP checksum+id+timestamp 低位/时序，自动 MSB/LSB/反相解码并 carving 文件 |
+| 隐写侧信道 | `covert_channel`：IPid/TTL/TCP seq+ack/ICMP checksum+id+timestamp 低位/时序，自动 MSB/LSB/反相解码并 carving 文件；IPv4 reserved/RFC3514 evil bit 自动筛选正确碎片包并重组 JSON/Base64 图片（真实 UIUCTF RFCland 已验证） |
 | Windows 日志 | `ls-cli --evtx 日志.evtx` |
 | 文本日志 | `ls-cli --log 日志.log` |
 
@@ -71,7 +71,7 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 
 | 题型 | 看什么 |
 |---|---|
-| Modbus 数据外泄（fc15/16/6 写寄存器/线圈藏数据） | `modbus` 模块 `exfil` 节：自动聚合作弊写入、环回去重、`base64_decode` 偏移爆破解码、`deep_decode` 递归多层解码（base64/hex/xor/zlib/reverse 自动链）；artifact 里有重组原始流和解码结果 |
+| Modbus 数据外泄（fc15/16/6 写寄存器/线圈藏数据） | `modbus` 模块 `exfil` 节：自动聚合作弊写入、环回去重、`base64_decode` 偏移爆破解码、`deep_decode` 递归多层解码；按功能码+寄存器地址拆分 covert stream，0/1 寄存器值自动 MSB bit-pack，low-byte 通道落盘；真实 Huntress Bussing Around 已自动恢复 ZIP、密码和 flag |
 | Modbus 扫描/侦察题 | `modbus` transactions：功能码分布、异常功能码、扫描节奏 |
 | S7 / IEC104 题 | `s7comm`/`iec104` 模块：DB 读写、遥测 interrogation |
 
