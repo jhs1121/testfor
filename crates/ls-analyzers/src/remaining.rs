@@ -788,8 +788,43 @@ fn split_first_zip_prefix(data:&[u8])->Option<(Vec<u8>,usize)>{
     if end<=data.len()&&end<data.len(){Some((data[..end].to_vec(),end))}else{None}
 }
 
+fn repair_zip_missing_usize(data:&[u8])->Option<Vec<u8>>{
+    // Fragmented challenge zips sometimes lose the four-byte uncompressed-size
+    // field in a local header. The filename-length field then lands four bytes
+    // early and looks absurd, while the actual printable filename starts at +26.
+    // Reinsert the compressed size as a best-effort usize value; the central
+    // directory remains authoritative for extraction metadata.
+    let mut pos=0usize;
+    while pos+30<data.len(){
+        let Some(rel)=data[pos..].windows(4).position(|w|w==b"PK\x03\x04")else{break};
+        let at=pos+rel;
+        if at+30>data.len(){break}
+        let namelen=u16::from_le_bytes([data[at+26],data[at+27]]) as usize;
+        let extralen=u16::from_le_bytes([data[at+28],data[at+29]]) as usize;
+        let valid=namelen<=512&&at+30+namelen+extralen<=data.len()&&data[at+30..at+30+namelen].iter().all(|b|b.is_ascii_graphic());
+        if !valid&&at+26<data.len(){
+            let shifted_name_len=u16::from_le_bytes([data[at+22],data[at+23]]) as usize;
+            let shifted_extra_len=u16::from_le_bytes([data[at+24],data[at+25]]) as usize;
+            let name_start=at+26;
+            let name_end=name_start+shifted_name_len;
+            let plausible=shifted_name_len>0&&shifted_name_len<=256&&shifted_extra_len<=1024&&name_end<=data.len()&&data[name_start..name_end].iter().all(|b|b.is_ascii_graphic()||matches!(*b,b'/'|b'\\'|b'.'|b'_'|b'-'));
+            if plausible{
+                let mut fixed=data[..at+22].to_vec();
+                fixed.extend_from_slice(&data[at+18..at+22]);
+                fixed.extend_from_slice(&data[at+22..]);
+                if zip::ZipArchive::new(std::io::Cursor::new(fixed.clone())).is_ok(){return Some(fixed)}
+            }
+        }
+        pos=at+4;
+    }
+    None
+}
+
 fn zip_header_repairs(data:&[u8])->Vec<(&'static str,Vec<u8>)>{
     let mut out=Vec::new();
+    if data.len()>=4&&data.starts_with(b"PK\x03\x04"){
+        out.push(("identity",data.to_vec()));
+    }
     if data.len()>=4&&!data.starts_with(b"PK\x03\x04"){
         if data.starts_with(b"\x03\x04"){
             let mut fixed=b"PK".to_vec();fixed.extend_from_slice(data);out.push(("prepend_PK",fixed));
@@ -800,8 +835,13 @@ fn zip_header_repairs(data:&[u8])->Vec<(&'static str,Vec<u8>)>{
             if pos>0{out.push(("trim_prefix",data[pos..].to_vec()))}
         }
     }
-    out.retain(|(_,v)|zip::ZipArchive::new(std::io::Cursor::new(v.clone())).is_ok());
-    out
+    let mut expanded=Vec::new();
+    for (repair,fixed) in out{
+        expanded.push((repair,fixed.clone()));
+        if let Some(usize_fixed)=repair_zip_missing_usize(&fixed){expanded.push(("missing_local_usize",usize_fixed))}
+    }
+    expanded.retain(|(_,v)|zip::ZipArchive::new(std::io::Cursor::new(v.clone())).is_ok());
+    expanded
 }
 
 fn strip_zip_encryption_bits(data:&[u8])->Vec<u8>{
@@ -941,6 +981,11 @@ impl PcapAnalyzer for ArchiveRecoveryAnalyzer{
             if total>0&&total<=100*1024*1024{
                 let mut combined=Vec::with_capacity(total);
                 for (_,_,data) in &numeric{combined.extend_from_slice(data)}
+                let mut boundary_combined=Vec::with_capacity(total+8);
+                for (_,_,data) in &numeric{
+                    if data.len()>=2&&matches!(&data[..2],b"\x03\x04"|b"\x01\x02"|b"\x05\x06"){boundary_combined.extend_from_slice(b"PK")}
+                    boundary_combined.extend_from_slice(data);
+                }
                 let lo=numeric.first().map(|x|x.0).unwrap_or(0);let hi=numeric.last().map(|x|x.0).unwrap_or(0);
                 if let Some((off,ext,mime))=crate::detect_file_magic_pub(&combined).filter(|x|x.0==0){
                     let outname=format!("concat_numeric_{lo}_{hi}.{ext}");
@@ -950,23 +995,38 @@ impl PcapAnalyzer for ArchiveRecoveryAnalyzer{
                 }else{
                     let outname=format!("concat_numeric_{lo}_{hi}.bin");
                     let _=db.store_file_artifact(session_id,"concatenated_fragments",&outname,Some("application/octet-stream"),&combined,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len(),"magic_repaired":false}));
-                    for (repair,fixed) in zip_header_repairs(&combined){
-                        let fixedname=format!("concat_numeric_repaired_{repair}_{lo}_{hi}.zip");
-                        let _=db.store_file_artifact(session_id,"concatenated_fragments",&fixedname,Some("application/zip"),&fixed,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len(),"repair":repair}));
-                        preexpand_container_artifact(db,session_id,&mut rows,&fixedname,&fixed);
-                        rows.push((fixedname,fixed));
+                    for (source_label,source_bytes) in [("raw",combined.as_slice()),("boundarysig",boundary_combined.as_slice())]{
+                        for (repair,fixed) in zip_header_repairs(source_bytes){
+                            let fixedname=format!("concat_numeric_repaired_{source_label}_{repair}_{lo}_{hi}.zip");
+                            let _=db.store_file_artifact(session_id,"concatenated_fragments",&fixedname,Some("application/zip"),&fixed,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len(),"repair":repair,"signature_boundaries":source_label}));
+                            preexpand_container_artifact(db,session_id,&mut rows,&fixedname,&fixed);
+                            rows.push((fixedname,fixed));
+                        }
                     }
                 }
             }
         }
+        // Concatenation, prefix splitting and embedded carving often rediscover the
+        // exact same archive bytes under several derived names. Archive recovery is
+        // byte-oriented, so deduplicate before the expensive password/extraction pass.
+        {
+            use sha2::{Digest,Sha256};
+            let mut seen=std::collections::HashSet::new();
+            rows.retain(|(_,data)|seen.insert(Sha256::digest(data)));
+        }
         let candidates=archive_password_candidates(db,session_id,&rows);
+        let mut learned_zip_passwords:Vec<String>=Vec::new();
         let mut archives=Vec::new();let mut artifacts=Vec::new();let mut extracted_count=0usize;
         for (name,data) in rows.iter().take(500){
             if data.len()>100*1024*1024{continue}
             if let Some((off,"zip",_))=crate::detect_file_magic_pub(data).filter(|x|x.1=="zip"){
                 if off>4096{continue}
                 let zipdata=&data[off..];
-                let mut entries=extract_zip_bytes(db,session_id,&name,zipdata,&candidates,"normal")?;
+                let ordered_candidates=learned_zip_passwords.iter().cloned().chain(candidates.iter().filter(|c|!learned_zip_passwords.contains(c)).cloned()).collect::<Vec<_>>();
+                let mut entries=extract_zip_bytes(db,session_id,&name,zipdata,&ordered_candidates,"normal")?;
+                for pw in entries.iter().filter_map(|e|e["password"].as_str()){
+                    if !learned_zip_passwords.iter().any(|x|x==pw){learned_zip_passwords.push(pw.to_string())}
+                }
                 let failed_encrypted=entries.iter().any(|e|e["status"].as_str()==Some("failed")&&e["encrypted"].as_bool()==Some(true));
                 let mut fake_stripped=None;
                 if failed_encrypted{

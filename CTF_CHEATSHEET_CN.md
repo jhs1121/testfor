@@ -28,7 +28,7 @@ target\release\lovelyspark-clone-app.exe
 | RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg` |
 | ICMP/字段藏图 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片 |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
-| 文件拼接/假加密/内嵌文件 | 数字 artifact `1,2,3` 自动按序拼接；缺失 `PK` 头修复；串联 ZIP 拆 prefix/后续嵌入包；JPG 尾嵌 PNG/ZIP/EXE/PDF/7z/RAR carving；网鼎杯 misc04 风格链已在合成样本端到端验证 |
+| 文件拼接/假加密/内嵌文件 | 数字 artifact `1,2,3` 自动按序拼接；缺失 `PK`/ZIP local usize 修复；串联 ZIP 拆 prefix/后续嵌入包；JPG 尾嵌 PNG/ZIP/EXE/PDF/7z/RAR carving；真实网鼎杯白虎 Misc-04 已从 `1/2/3` 端到端恢复两段图片 flag |
 | 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文；UDP/2123 网鼎杯白虎 Misc-01 风格 GTP-C/echo AES-ECB 命令通道按 transaction-id 自动解密；真实 `UPF.cap` 命中 `wdflag{3111845611122011}`，真实 `GTP.cap` 命中 `wdflag{d56e780afa0fd2407858228a8cc85d3c}` |
 | 5G SUPI/SUCI 身份 | `fiveg_identity` 模块：扫描 TCP 重组流/原始包中的 SBI JSON/URI（`supi`、`ueId`、`supiOrSuci`、`gpsi`、`pei`），解析明文 NAS Registration Request 的 5GS mobile identity，输出加密 SUCI 和 null-scheme IMSI；自动生成 `fiveg_identity_candidates.txt` 与 Get_supi 类 `flag{IMSI数字}` 候选 |
 | PHP filter 链 oracle | `php_filter_oracle` 模块：离线重建 `php://filter` dechunk/UCS-4 iconv oracle 探测链，按 HTTP 200/500 状态码逐字节恢复任意文件；真实网鼎杯白虎 Misc-03 `0.pcapng` 从 1172 个 POST observation 还原 `wdflag{a77cf572-18b2-4135-b018-967bdec02846}` |
