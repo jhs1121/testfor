@@ -295,7 +295,7 @@ impl PcapAnalyzer for PhpFilterOracleAnalyzer{
                 let report=format!("PHP filter-chain error oracle reconstruction\n\nrecovered outer base64:\n{outer}\n\nrecovered file text:\n{text}\n");
                 if let Ok(a)=db.store_file_artifact(session_id,"php_filter_oracle","php_filter_oracle_recovered.txt",Some("text/plain"),report.as_bytes(),json!({"classified_chars":classified,"oracle_entries":oracle.len()})){artifacts.push(a)}
                 let _=db.store_file_artifact(session_id,"php_filter_oracle","php_filter_oracle_file.bin",Some("application/octet-stream"),&plain,json!({"classified_chars":classified}));
-                let flagre=regex::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
+                let flagre=regex::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
                 let flags:Vec<String>=flagre.find_iter(&text).map(|m|m.as_str().to_string()).collect();
                 result_json=json!({"observations":observations,"oracle_entries":oracle.len(),"solved":true,"classified_chars":classified,"recovered_preview":text.chars().take(300).collect::<String>(),"flags":flags,"candidate_flag":flags.first()});
             }

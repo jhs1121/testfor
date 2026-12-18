@@ -744,6 +744,16 @@ fn archive_password_candidates(db:&SessionDb,session_id:&str,artifact_rows:&[(St
     let mut texts=Vec::new();
     for (name,data) in artifact_rows.iter().take(500){
         if data.len()>256*1024{continue}
+        let lname=name.to_ascii_lowercase();
+        // Reconstructed keyboard input is often exactly the archive password in
+        // USB forensics challenges (HackTM StrangePCAP style), without any
+        // "password=" label.  Treat short printable lines/tokens as candidates.
+        if lname.contains("keyboard")||lname.contains("decoded_keys"){
+            let text=String::from_utf8_lossy(&data[..data.len().min(8192)]);
+            for tok in text.split_whitespace().take(100){
+                if tok.len()>=6&&tok.len()<=80&&tok.chars().all(|c|c.is_ascii_graphic()){push(tok)}
+            }
+        }
         let printable=data.iter().take(2048).filter(|c|c.is_ascii_graphic()||matches!(**c,b' '|b'\n'|b'\r'|b'\t')).count() as f64/data.len().min(2048).max(1) as f64;
         if printable>0.65||name.ends_with(".txt")||name.ends_with(".json")||data.len()<=64*1024{texts.push(String::from_utf8_lossy(&data[..data.len().min(256*1024)]).to_string())}
     }
@@ -1096,11 +1106,414 @@ impl PcapAnalyzer for ArchiveRecoveryAnalyzer{
     }
 }
 
+
+#[derive(Clone,Debug)]
+struct UsbCbw{tag:u32,transfer_len:u32,flags:u8,lun:u8,cdb:[u8;16]}
+
+fn parse_usb_cbw(p:&[u8])->Option<UsbCbw>{
+    if p.len()<31||&p[..4]!=b"USBC"{return None}
+    let mut cdb=[0u8;16];cdb.copy_from_slice(&p[15..31]);
+    Some(UsbCbw{tag:u32::from_le_bytes(p[4..8].try_into().ok()?),transfer_len:u32::from_le_bytes(p[8..12].try_into().ok()?),flags:p[12],lun:p[13]&0x0f,cdb})
+}
+
+fn parse_usb_csw(p:&[u8])->Option<(u32,u8)>{
+    if p.len()<13||&p[..4]!=b"USBS"{return None}
+    Some((u32::from_le_bytes(p[4..8].try_into().ok()?),p[12]))
+}
+
+fn scsi_rw_info(cdb:&[u8;16])->Option<(&'static str,u64,u64)>{
+    let (op,lba,blocks)=match cdb[0]{
+        0x08=>("read6",(((cdb[1]&0x1f)as u64)<<16)|((cdb[2]as u64)<<8)|cdb[3]as u64,if cdb[4]==0{256}else{cdb[4]as u64}),
+        0x0a=>("write6",(((cdb[1]&0x1f)as u64)<<16)|((cdb[2]as u64)<<8)|cdb[3]as u64,if cdb[4]==0{256}else{cdb[4]as u64}),
+        0x28=>("read10",u32::from_be_bytes(cdb[2..6].try_into().ok()?)as u64,u16::from_be_bytes(cdb[7..9].try_into().ok()?)as u64),
+        0x2a=>("write10",u32::from_be_bytes(cdb[2..6].try_into().ok()?)as u64,u16::from_be_bytes(cdb[7..9].try_into().ok()?)as u64),
+        0x88=>("read16",u64::from_be_bytes(cdb[2..10].try_into().ok()?),u32::from_be_bytes(cdb[10..14].try_into().ok()?)as u64),
+        0x8a=>("write16",u64::from_be_bytes(cdb[2..10].try_into().ok()?),u32::from_be_bytes(cdb[10..14].try_into().ok()?)as u64),
+        0xa8=>("read12",u32::from_be_bytes(cdb[2..6].try_into().ok()?)as u64,u32::from_be_bytes(cdb[6..10].try_into().ok()?)as u64),
+        0xaa=>("write12",u32::from_be_bytes(cdb[2..6].try_into().ok()?)as u64,u32::from_be_bytes(cdb[6..10].try_into().ok()?)as u64),
+        _=>return None,
+    };
+    Some((op,lba,blocks))
+}
+
+#[derive(Clone,Debug)]
+struct UasCommand{tag:u16,cdb:[u8;16],packet_no:i64,endpoint:i64}
+
+fn parse_uas_command(p:&[u8],packet_no:i64,endpoint:i64)->Option<UasCommand>{
+    // Linux UAS command_iu: id/tag/prio/len/lun/cdb[16].  Commands using the
+    // SCSI READ/WRITE 6/10/12/16 opcodes fit in exactly one 32-byte IU.
+    if p.len()!=32||p[0]!=0x01{return None}
+    let mut cdb=[0u8;16];cdb.copy_from_slice(&p[16..32]);
+    Some(UasCommand{tag:u16::from_be_bytes([p[2],p[3]]),cdb,packet_no,endpoint})
+}
+
+fn parse_uas_sense(p:&[u8])->Option<(u16,u8)>{
+    if p.len()<8||p[0]!=0x03{return None}
+    Some((u16::from_be_bytes([p[2],p[3]]),p[6]))
+}
+
+fn infer_usb_block_size(blocks:u64,expected:u64,actual:usize)->u64{
+    for bs in [512u64,1024,2048,4096,256]{
+        if blocks>0&&blocks*bs==expected{return bs}
+        if blocks>0&&blocks*bs==actual as u64{return bs}
+    }
+    if blocks>0&&expected%blocks==0{
+        let q=expected/blocks;if matches!(q,256|512|1024|2048|4096){return q}
+    }
+    512
+}
+
+fn fat_kind(fat_type:u8,img:&[u8],fat_start:usize,cluster:u32)->Option<u32>{
+    match fat_type{
+        12=>{
+            let pos=fat_start+cluster as usize+cluster as usize/2;
+            let v=*img.get(pos)?as u32|((*img.get(pos+1)?as u32)<<8);
+            Some(if cluster&1==0{v&0x0fff}else{v>>4})
+        }
+        16=>{
+            let pos=fat_start+cluster as usize*2;
+            Some(u16::from_le_bytes([*img.get(pos)?,*img.get(pos+1)?])as u32)
+        }
+        32=>{
+            let pos=fat_start+cluster as usize*4;
+            Some(u32::from_le_bytes([*img.get(pos)?,*img.get(pos+1)?,*img.get(pos+2)?,*img.get(pos+3)?])&0x0fffffff)
+        }
+        _=>None,
+    }
+}
+
+fn read_fat_chain(img:&[u8],fat_type:u8,fat_start:usize,data_start:usize,bytes_per_cluster:usize,start_cluster:u32,max_bytes:usize)->Vec<u8>{
+    let mut out=Vec::new();let mut cl=start_cluster;let mut seen=std::collections::BTreeSet::new();
+    let eoc=match fat_type{12=>0x0ff8,16=>0xfff8,_=>0x0ffffff8};
+    while cl>=2&&cl<eoc&&seen.insert(cl)&&out.len()<max_bytes{
+        let off=data_start+(cl as usize-2).saturating_mul(bytes_per_cluster);
+        if off>=img.len(){break}
+        let end=(off+bytes_per_cluster).min(img.len());
+        out.extend_from_slice(&img[off..end]);
+        let Some(next)=fat_kind(fat_type,img,fat_start,cl)else{break};
+        if next==cl{break}
+        cl=next;
+    }
+    out.truncate(max_bytes);
+    out
+}
+
+fn fat_lfn_chars(entry:&[u8])->String{
+    let mut units=Vec::new();
+    for pos in [1usize,3,5,7,9,14,16,18,20,22,24,28,30]{
+        if pos+1>=entry.len(){continue}
+        let u=u16::from_le_bytes([entry[pos],entry[pos+1]]);
+        if u==0||u==0xffff{continue}
+        if let Some(ch)=char::from_u32(u as u32){units.push(ch)}
+    }
+    units.into_iter().collect()
+}
+
+fn parse_fat_dirs(img:&[u8],fat_type:u8,fat_start:usize,data_start:usize,bytes_per_cluster:usize,dir:&[u8],depth:usize,out:&mut Vec<serde_json::Value>,files:&mut Vec<(String,Vec<u8>,u64,bool)>){
+    if depth>6||out.len()+files.len()>256{return}
+    let mut lfn=String::new();
+    for ent in dir.chunks_exact(32){
+        let first=ent[0];
+        if first==0{break}
+        let attr=ent[11];
+        if attr==0x0f{
+            let part=fat_lfn_chars(ent);
+            if !part.is_empty(){lfn=format!("{part}{lfn}")}
+            continue
+        }
+        if first==0x05||attr&0x08!=0{lfn.clear();continue}
+        let deleted=first==0xe5;
+        let mut name_bytes=ent[0..8].to_vec();
+        if deleted{name_bytes[0]=b'_'}
+        let mut short=String::from_utf8_lossy(&name_bytes).trim_end().to_string();
+        let ext=String::from_utf8_lossy(&ent[8..11]).trim_end().to_string();
+        if !ext.is_empty(){short.push('.');short.push_str(&ext)}
+        let name=if !lfn.is_empty(){lfn.clone()}else{short};
+        lfn.clear();
+        if name.is_empty()||name=="."||name==".."{continue}
+        let cluster=((u16::from_le_bytes([ent[20],ent[21]])as u32)<<16)|u16::from_le_bytes([ent[26],ent[27]])as u32;
+        let size=u32::from_le_bytes([ent[28],ent[29],ent[30],ent[31]])as usize;
+        if attr&0x10!=0{
+            if cluster>=2{
+                let sub=read_fat_chain(img,fat_type,fat_start,data_start,bytes_per_cluster,cluster,2*1024*1024);
+                parse_fat_dirs(img,fat_type,fat_start,data_start,bytes_per_cluster,&sub,depth+1,out,files);
+            }
+            continue
+        }
+        if size==0||size>32*1024*1024{continue}
+        let data=if cluster>=2{read_fat_chain(img,fat_type,fat_start,data_start,bytes_per_cluster,cluster,size)}else{Vec::new()};
+        if data.len()>=size.min(16){
+            files.push((name.clone(),data,size as u64,deleted));
+        }else{
+            out.push(json!({"name":name,"size":size,"cluster":cluster,"status":"truncated_or_missing","deleted":deleted}));
+        }
+    }
+}
+
+fn extract_fat_files_direct(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    if img.len()<512||img[510]!=0x55||img[511]!=0xaa{return (files,notes)}
+    let bps=u16::from_le_bytes([img[11],img[12]])as usize;
+    let spc=img[13]as usize;
+    let reserved=u16::from_le_bytes([img[14],img[15]])as usize;
+    let fats=img[16]as usize;
+    let root_entries=u16::from_le_bytes([img[17],img[18]])as usize;
+    let fat16_size=u16::from_le_bytes([img[22],img[23]])as usize;
+    let fat32_size=u32::from_le_bytes([img[36],img[37],img[38],img[39]])as usize;
+    let fat_size=if fat16_size!=0{fat16_size}else{fat32_size};
+    if bps<512||bps>4096||spc==0||spc>128||reserved==0||fats==0||fat_size==0{return (files,notes)}
+    let fat_start=reserved*bps;
+    let root_start=fat_start+fats*fat_size*bps;
+    let root_bytes=root_entries*32;
+    let root_sectors=(root_bytes+bps-1)/bps;
+    let data_start=root_start+root_sectors*bps;
+    let bytes_per_cluster=spc*bps;
+    let total16=u16::from_le_bytes([img[19],img[20]])as usize;
+    let total32=u32::from_le_bytes([img[32],img[33],img[34],img[35]])as usize;
+    let total_sectors=if total16!=0{total16}else{total32};
+    let data_sectors=total_sectors.saturating_sub(reserved+fats*fat_size+root_sectors);
+    let cluster_count=if spc>0{data_sectors/spc}else{0};
+    let fat_type=if root_entries==0||cluster_count>=65525{32}else if cluster_count<4085{12}else{16};
+    if fat_type==32{
+        let root_cluster=u32::from_le_bytes([img[44],img[45],img[46],img[47]]);
+        let root=read_fat_chain(img,fat_type,fat_start,data_start,bytes_per_cluster,root_cluster,2*1024*1024);
+        parse_fat_dirs(img,fat_type,fat_start,data_start,bytes_per_cluster,&root,0,&mut notes,&mut files);
+    }else if root_start+root_bytes<=img.len(){
+        parse_fat_dirs(img,fat_type,fat_start,data_start,bytes_per_cluster,&img[root_start..root_start+root_bytes],0,&mut notes,&mut files);
+    }
+    (files,notes)
+}
+
+fn extract_fat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let direct=extract_fat_files_direct(img);
+    if !direct.0.is_empty(){return direct}
+    // Real USB disk dumps often have an MBR before the FAT volume.  Follow the
+    // first plausible FAT partition instead of requiring the image to start at
+    // the boot sector.
+    if img.len()>=512&&img[510]==0x55&&img[511]==0xaa{
+        for i in 0..4{
+            let ent=446+i*16;
+            let typ=img[ent+4];
+            if !matches!(typ,0x01|0x04|0x06|0x0b|0x0c|0x0e){continue}
+            let lba=u32::from_le_bytes([img[ent+8],img[ent+9],img[ent+10],img[ent+11]])as usize;
+            let off=lba.saturating_mul(512);
+            if lba>0&&off+512<=img.len(){
+                let part=extract_fat_files_direct(&img[off..]);
+                if !part.0.is_empty(){return part}
+            }
+        }
+    }
+    direct
+}
+
+fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
+    let sigs:&[(&[u8],&str,&str)]=&[
+        (b"PK\x03\x04","zip","application/zip"),(b"%PDF-","pdf","application/pdf"),(b"\x89PNG\r\n\x1a\n","png","image/png"),(b"\xff\xd8\xff","jpg","image/jpeg"),(b"\x1f\x8b\x08","gz","application/gzip"),(b"7z\xbc\xaf\x27\x1c","7z","application/x-7z-compressed"),(b"Rar!\x1a\x07","rar","application/vnd.rar"),(b"MZ","exe","application/vnd.microsoft.portable-executable"),
+    ];
+    for (sig,ext,mime) in sigs{
+        if data.get(i..i+sig.len())==Some(*sig){
+            let plausible=match *ext{
+                "jpg"=>data.get(i+2)==Some(&0xff),
+                "exe"=>{
+                    if data.len()<=i+0x40{false}else{
+                        let peoff=u32::from_le_bytes(data[i+0x3c..i+0x40].try_into().unwrap_or([0;4]))as usize;
+                        let pe=i.saturating_add(peoff);
+                        pe>=i+64&&pe+4<=data.len()&&data.get(pe..pe+4)==Some(b"PE\0\0")
+                    }
+                }
+                _=>true,
+            };
+            if plausible{return Some((*ext,*mime))}
+        }
+    }
+    None
+}
+
+struct UsbMassStorageAnalyzer;
+impl PcapAnalyzer for UsbMassStorageAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        #[derive(Default)]
+        struct Pending{cbw:Option<UsbCbw>,data:Vec<u8>,data_packets:usize,first_packet:i64}
+        let mut pending=std::collections::BTreeMap::<(i64,i64),Pending>::new();
+        #[derive(Default)]
+        struct UasPending{cmd:Option<UasCommand>,data:Vec<u8>,data_packets:usize}
+        let mut uas_pending=std::collections::BTreeMap::<(i64,i64),Vec<UasPending>>::new();
+        let mut regions=std::collections::BTreeMap::<(i64,i64),Vec<(u64,Vec<u8>,String)>>::new();
+        let mut operations=Vec::new();let mut cbw_count=0usize;let mut csw_count=0usize;let mut uas_commands=0usize;let mut uas_completions=0usize;let mut incomplete=0usize;
+        for r in rows{
+            let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            let bus=sum["usbpcap_bus"].as_i64().or_else(||sum["usb_bus"].as_i64()).unwrap_or(-1);
+            let device=sum["usbpcap_device"].as_i64().or_else(||sum["usb_device"].as_i64()).unwrap_or(-1);
+            let endpoint=sum["usbpcap_endpoint"].as_i64().or_else(||sum["usb_endpoint"].as_i64()).unwrap_or(-1);
+            let key=(bus,device);
+            if let Some(cbw)=parse_usb_cbw(&p){
+                cbw_count+=1;
+                pending.insert(key,Pending{cbw:Some(cbw),data:Vec::new(),data_packets:0,first_packet:pn});
+                continue
+            }
+            if let Some(cmd)=parse_uas_command(&p,pn,endpoint){
+                uas_commands+=1;
+                uas_pending.entry(key).or_default().push(UasPending{cmd:Some(cmd),data:Vec::new(),data_packets:0});
+                continue
+            }
+            if let Some((tag,status))=parse_uas_sense(&p){
+                uas_completions+=1;
+                if let Some(queue)=uas_pending.get_mut(&key){
+                    if let Some(idx)=queue.iter().position(|q|q.cmd.as_ref().map(|c|c.tag)==Some(tag)){
+                        let pend=queue.remove(idx);
+                        if let Some(cmd)=pend.cmd{
+                            if let Some((op,lba,blocks))=scsi_rw_info(&cmd.cdb){
+                                let bs=infer_usb_block_size(blocks,0,pend.data.len());
+                                let take=pend.data.len().min(64*1024*1024);
+                                if take>0{regions.entry(key).or_default().push((lba*bs,pend.data[..take].to_vec(),op.to_string()));}
+                                operations.push(json!({"transport":"uas","tag":tag,"packet_no":cmd.packet_no,"sense_packet_no":pn,"status":status,"expected_bytes":blocks*bs,"captured_bytes":pend.data.len(),"data_packets":pend.data_packets,"complete":pend.data.len()as u64>=blocks*bs,"scsi_op":format!("0x{:02x}",cmd.cdb[0]),"operation":op,"lba":lba,"blocks":blocks,"block_size":bs,"byte_offset":lba*bs}));
+                            }else{
+                                operations.push(json!({"transport":"uas","tag":tag,"packet_no":cmd.packet_no,"sense_packet_no":pn,"status":status,"captured_bytes":pend.data.len(),"data_packets":pend.data_packets,"scsi_op":format!("0x{:02x}",cmd.cdb[0])}));
+                            }
+                        }
+                        continue
+                    }
+                }
+                continue
+            }
+            if let Some((tag,status))=parse_usb_csw(&p){
+                csw_count+=1;
+                if let Some(mut pend)=pending.remove(&key){
+                    if let Some(cbw)=pend.cbw.take().filter(|c|c.tag==tag){
+                        let expected=cbw.transfer_len as usize;
+                        let complete=pend.data.len()>=expected;
+                        if !complete{incomplete+=1}
+                        let mut info=json!({"tag":tag,"packet_no":pend.first_packet,"csw_packet_no":pn,"status":status,"lun":cbw.lun,"expected_bytes":expected,"captured_bytes":pend.data.len(),"data_packets":pend.data_packets,"complete":complete,"scsi_op":format!("0x{:02x}",cbw.cdb[0])});
+                        if let Some((op,lba,blocks))=scsi_rw_info(&cbw.cdb){
+                            let bs=infer_usb_block_size(blocks,expected as u64,pend.data.len());
+                            let take=expected.min(pend.data.len()).min(64*1024*1024);
+                            if take>0{
+                                regions.entry(key).or_default().push((lba*bs,pend.data[..take].to_vec(),op.to_string()));
+                            }
+                            info["operation"]=json!(op);info["lba"]=json!(lba);info["blocks"]=json!(blocks);info["block_size"]=json!(bs);info["byte_offset"]=json!(lba*bs);
+                        }
+                        operations.push(info);
+                    }
+                }
+                continue
+            }
+            if p.is_empty(){continue}
+            if let Some(queue)=uas_pending.get_mut(&key){
+                let packet_in=endpoint>=0x80;
+                let bulk_endpoint=endpoint>=0&&(endpoint&0x7f)!=0;
+                let small_iu = p.len() <= 32 && matches!(p.first(), Some(1..=7));
+                if let Some(pend)=if small_iu{None}else{queue.iter_mut().find(|q|{
+                    let Some(cmd)=&q.cmd else{return false};
+                    let op=scsi_rw_info(&cmd.cdb).map(|x|x.0).unwrap_or("");
+                    endpoint!=cmd.endpoint&&bulk_endpoint&&((op.starts_with("read")&&packet_in)||(op.starts_with("write")&&!packet_in))
+                })}{
+                    // UAS bulk data streams carry no per-packet tag.  CTF captures overwhelmingly use
+                    // one active tagged command per direction, so associate by device and direction.
+                    if pend.data.len()<64*1024*1024{
+                        pend.data.extend_from_slice(&p);
+                        pend.data_packets+=1;
+                        continue
+                    }
+                }
+            }
+            if let Some(pend)=pending.get_mut(&key){
+                if let Some(cbw)=&pend.cbw{
+                    let expect_in=cbw.flags&0x80!=0;
+                    let packet_in=endpoint>=0x80;
+                    if cbw.transfer_len>0&&(endpoint&0x7f)!=0&&expect_in==packet_in&&pend.data.len()<64*1024*1024{
+                        pend.data.extend_from_slice(&p);
+                        pend.data_packets+=1;
+                    }
+                }
+            }
+        }
+        // Finalize capture-truncated commands that never received a CSW.
+        for (key,mut pend) in pending{
+            if let Some(cbw)=pend.cbw.take(){
+                if !pend.data.is_empty(){
+                    incomplete+=1;
+                    let expected=cbw.transfer_len as usize;
+                    let mut info=json!({"tag":cbw.tag,"packet_no":pend.first_packet,"status":"missing_csw","lun":cbw.lun,"expected_bytes":expected,"captured_bytes":pend.data.len(),"data_packets":pend.data_packets,"complete":false,"scsi_op":format!("0x{:02x}",cbw.cdb[0])});
+                    if let Some((op,lba,blocks))=scsi_rw_info(&cbw.cdb){
+                        let bs=infer_usb_block_size(blocks,expected as u64,pend.data.len());
+                        let take=expected.min(pend.data.len()).min(64*1024*1024);
+                        regions.entry(key).or_default().push((lba*bs,pend.data[..take].to_vec(),op.to_string()));
+                        info["operation"]=json!(op);info["lba"]=json!(lba);info["blocks"]=json!(blocks);info["block_size"]=json!(bs);info["byte_offset"]=json!(lba*bs);
+                    }
+                    operations.push(info);
+                }
+            }
+        }
+        for (key,queue) in uas_pending{
+            for pend in queue{
+                if pend.data.is_empty(){continue}
+                incomplete+=1;
+                if let Some(cmd)=pend.cmd{
+                    if let Some((op,lba,blocks))=scsi_rw_info(&cmd.cdb){
+                        let bs=infer_usb_block_size(blocks,0,pend.data.len());
+                        let take=pend.data.len().min(64*1024*1024);
+                        regions.entry(key).or_default().push((lba*bs,pend.data[..take].to_vec(),op.to_string()));
+                        operations.push(json!({"transport":"uas","tag":cmd.tag,"packet_no":cmd.packet_no,"status":"missing_sense","expected_bytes":blocks*bs,"captured_bytes":pend.data.len(),"data_packets":pend.data_packets,"complete":false,"scsi_op":format!("0x{:02x}",cmd.cdb[0]),"operation":op,"lba":lba,"blocks":blocks,"block_size":bs,"byte_offset":lba*bs}));
+                    }
+                }
+            }
+        }
+        let mut images=Vec::new();let mut carved_files=Vec::new();let mut fat_files=Vec::new();
+        for ((bus,device),parts) in regions{
+            if parts.is_empty(){continue}
+            let max_end=parts.iter().map(|(off,d,_)|off.saturating_add(d.len()as u64)).max().unwrap_or(0);
+            if max_end==0||max_end>128*1024*1024{continue}
+            let mut img=vec![0u8;max_end as usize];
+            for (off,data,_) in &parts{
+                let start=*off as usize;
+                if start<img.len(){let end=(start+data.len()).min(img.len());img[start..end].copy_from_slice(&data[..end-start]);}
+            }
+            let meaningful=img.iter().any(|b|*b!=0);
+            if !meaningful{continue}
+            let imgname=format!("usb_mass_storage_bus{bus}_dev{device}.img");
+            let artifact=db.store_file_artifact(session_id,"usb_mass_storage_image",&imgname,Some("application/octet-stream"),&img,json!({"bus":bus,"device":device,"regions":parts.len(),"bytes":img.len()})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            images.push(json!({"bus":bus,"device":device,"bytes":img.len(),"regions":parts.len(),"artifact":artifact}));
+            // FAT directory extraction: exposes filenames even when payload has no magic signature.
+            let (ff,notes)=extract_fat_files(&img);
+            for (name,data,size,deleted) in ff.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_fat_bus{bus}_dev{device}_{clean}");
+                let artifact=db.store_file_artifact(session_id,"usb_fat_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"deleted":deleted,"artifact":artifact}));
+            }
+            for note in notes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            // Raw carving across the reconstructed sectors.  ZIP/PNG/JPEG/PDF endings are trimmed;
+            // other formats remain useful as contiguous-prefix artifacts for the recursive decoder.
+            let scan_limit=img.len().saturating_sub(4).min(16*1024*1024);
+            let mut pos=0usize;let mut carved_count=0usize;
+            while pos<scan_limit&&carved_count<24{
+                if let Some((ext,mime))=usb_file_sig_at(&img,pos){
+                    let (blob,complete)=crate::trim_file_end(ext,&img,pos);
+                    if blob.len()>=16&&blob.len()<=64*1024*1024{
+                        let outname=format!("usb_carved_bus{bus}_dev{device}_{pos:x}.{ext}");
+                        let artifact=db.store_file_artifact(session_id,"usb_mass_storage_file",&outname,Some(mime),&blob,json!({"bus":bus,"device":device,"offset":pos,"complete":complete})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                        carved_files.push(json!({"bus":bus,"device":device,"offset":pos,"type":ext,"size":blob.len(),"complete":complete,"artifact":artifact}));
+                        carved_count+=1;
+                        pos+=blob.len().max(4);
+                        continue
+                    }
+                }
+                pos+=1;
+            }
+        }
+        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；同时支持捕获截断时的不完整数据"})))
+    }
+}
+
 pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
         Box::new(WiresharkAdapterAnalyzer),Box::new(HttpObjectsAnalyzer),Box::new(PortInventoryAnalyzer{id:"network_services",name:"网络服务",desc:"端口到服务映射和流量统计",include_control:false}),Box::new(PortInventoryAnalyzer{id:"network_facts",name:"网络设备取证",desc:"网络服务/设备角色线索统计",include_control:true}),Box::new(CrsAnalyzer),Box::new(ThreatIntelAnalyzer),Box::new(SuricataAdapterAnalyzer),
         Box::new(BluetoothAnalyzer{id:"bluetooth",name:"Bluetooth",le:false}),Box::new(BluetoothAnalyzer{id:"bluetooth_le",name:"Bluetooth LE",le:true}),
-        Box::new(UsbAnalyzer{id:"usb_keyboard",name:"USB 键盘",keyboard:true}),Box::new(UsbAnalyzer{id:"usb_mouse",name:"USB 鼠标",keyboard:false}),Box::new(UsbAnalyzer{id:"usb_hid_reports",name:"USB HID 通用",keyboard:false}),Box::new(UsbAnalyzer{id:"gamepad",name:"游戏手柄",keyboard:false}),
+        Box::new(UsbMassStorageAnalyzer),Box::new(UsbAnalyzer{id:"usb_keyboard",name:"USB 键盘",keyboard:true}),Box::new(UsbAnalyzer{id:"usb_mouse",name:"USB 鼠标",keyboard:false}),Box::new(UsbAnalyzer{id:"usb_hid_reports",name:"USB HID 通用",keyboard:false}),Box::new(UsbAnalyzer{id:"gamepad",name:"游戏手柄",keyboard:false}),
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
@@ -1187,4 +1600,101 @@ fn decode_http_transfer(headers:&str,body:&[u8])->(Vec<u8>,Vec<String>){
         }
     }
     (data,transforms)
+}
+
+#[cfg(test)]
+mod usb_mass_storage_tests {
+    use super::*;
+
+    fn test_cbw(write: bool) -> Vec<u8> {
+        let mut cdb=[0u8;16];
+        cdb[0]=if write{0x2a}else{0x28};
+        cdb[7]=0;
+        cdb[8]=2;
+        let mut p=b"USBC".to_vec();
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&1024u32.to_le_bytes());
+        p.push(if write{0}else{0x80});
+        p.push(0);
+        p.push(10);
+        p.extend_from_slice(&cdb);
+        p
+    }
+
+    #[test]
+    fn parses_bot_cbw_and_scsi_write10() {
+        let cbw=parse_usb_cbw(&test_cbw(true)).unwrap();
+        assert_eq!(cbw.tag,7);
+        assert_eq!(cbw.transfer_len,1024);
+        let (op,lba,blocks)=scsi_rw_info(&cbw.cdb).unwrap();
+        assert_eq!((op,lba,blocks),("write10",0,2));
+    }
+
+    #[test]
+    fn parses_uas_command_and_sense() {
+        let mut cdb=[0u8;16];cdb[0]=0x28;cdb[8]=1;
+        let mut p=vec![1,0,0,9,0,0,0,0];
+        p.extend_from_slice(&[0;8]);
+        p.extend_from_slice(&cdb);
+        let cmd=parse_uas_command(&p,1,2).unwrap();
+        assert_eq!(cmd.tag,9);
+        assert_eq!(scsi_rw_info(&cmd.cdb).unwrap().0,"read10");
+        assert_eq!(parse_uas_sense(&[3,0,0,9,0,14,0,0]),Some((9,0)));
+    }
+
+    fn simple_fat_image(total_sectors: usize) -> Vec<u8> {
+        let mut img=vec![0u8;total_sectors*512];
+        img[0..3].copy_from_slice(&[0xeb,0x3c,0x90]);
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13]=1;
+        img[14..16].copy_from_slice(&1u16.to_le_bytes());
+        img[16]=1;
+        img[17..19].copy_from_slice(&16u16.to_le_bytes());
+        if total_sectors<65536{img[19..21].copy_from_slice(&(total_sectors as u16).to_le_bytes())}else{img[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes())}
+        img[21]=0xf8;
+        img[22..24].copy_from_slice(&1u16.to_le_bytes());
+        img[510]=0x55;img[511]=0xaa;
+        img[512..518].copy_from_slice(&[0xf8,0xff,0xff,0xff,0xff,0xff]);
+        img[1024..1035].copy_from_slice(b"FLAG    TXT");
+        img[1024+11]=0x20;
+        img[1024+26..1024+28].copy_from_slice(&2u16.to_le_bytes());
+        img[1024+28..1024+32].copy_from_slice(&4u32.to_le_bytes());
+        img[1536..1540].copy_from_slice(b"test");
+        img
+    }
+
+    #[test]
+    fn extracts_simple_fat12_file() {
+        let img=simple_fat_image(64);
+        let (files,notes)=extract_fat_files(&img);
+        assert!(notes.is_empty());
+        assert_eq!(files.len(),1);
+        assert_eq!(files[0].0,"FLAG.TXT");
+        assert_eq!(&files[0].1,b"test");
+    }
+
+    #[test]
+    fn extracts_simple_fat16_file() {
+        let img=simple_fat_image(4200);
+        let (files,notes)=extract_fat_files(&img);
+        assert!(notes.is_empty());
+        assert_eq!(files.len(),1);
+        assert_eq!(files[0].0,"FLAG.TXT");
+        assert_eq!(&files[0].1,b"test");
+    }
+
+    #[test]
+    fn follows_mbr_partition_to_fat_volume() {
+        let volume=simple_fat_image(64);
+        let mut disk=vec![0u8;2048*512+volume.len()];
+        disk[446+4]=0x0e;
+        disk[446+8..446+12].copy_from_slice(&2048u32.to_le_bytes());
+        disk[446+12..446+16].copy_from_slice(&64u32.to_le_bytes());
+        disk[510]=0x55;disk[511]=0xaa;
+        disk[2048*512..].copy_from_slice(&volume);
+        let (files,notes)=extract_fat_files(&disk);
+        assert!(notes.is_empty());
+        assert_eq!(files.len(),1);
+        assert_eq!(&files[0].1,b"test");
+    }
 }

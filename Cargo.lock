@@ -3472,6 +3472,7 @@ dependencies = [
 name = "ls-analyzers"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "aes-gcm",
  "async-trait",
  "base64 0.22.1",
@@ -3494,6 +3495,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tar",
  "unrar-rs",

@@ -27,7 +27,7 @@ pub fn analyzer_catalog() -> Vec<AnalyzerCatalogEntry> {
 }
 
 pub fn implemented_analyzer_ids() -> &'static [&'static str] {
-    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "fiveg_identity", "diameter_location", "php_filter_oracle", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
+    &["overview", "streams", "http", "dns", "icmp", "ftp", "file_carving", "flags", "tls", "port_scan", "packet_loss", "udp", "arp", "telnet", "ssh", "smtp", "pop3", "imap", "tftp", "snmp", "syslog", "mysql", "postgresql", "mongodb", "redis", "dhcp", "dhcpv6", "ntp", "sqli", "webshell", "cmdi", "var_overwrite", "jndi", "idor", "websocket", "graphql", "secrets", "reverse_shell", "upload_spoof", "web_brute_force", "scanner", "asset_profile", "capture_correlation", "cookie", "xor_payload", "entropy", "smb", "ntlm", "udp_exfil", "fake_tls", "c2", "attack_timeline", "proxy_tunnels", "cs_beacon", "clickfix", "quic", "grpc", "rtsp", "rtmp", "rtp", "sip", "tftp_files", "gtp", "fiveg_identity", "diameter_location", "php_filter_oracle", "ip_defrag", "pop3_mail", "imap_mail", "mqtt", "coap", "irc", "wechat", "qq", "cms", "rdp", "vnc", "rmcp", "radius", "ike", "ssdp", "stun", "wireguard", "zabbix", "loopback", "opcua", "modbus", "iec104", "cotp", "s7", "mms", "dnp3", "bacnet", "ethernetip", "omron_fins", "profinet", "goose", "lte", "wifi", "bluetooth", "bluetooth_le", "can_pcap", "gnss_track", "mavlink", "someip", "dicom", "hl7", "mctp", "zigbee", "pn_ptcp", "kerberos", "ldap", "ldap_seal", "smb3", "winrm", "k8s", "ad_domain", "wireshark_adapter", "lldp", "network_control", "ospf", "cdp", "network_services", "network_facts", "kcp", "lan_naming", "vpn", "tunnel_decap", "http_objects", "video_streams", "sim_card", "private_protocols", "crs", "app_server_abuse", "cs_callback", "modern_c2", "c2_sessions", "cn_rat", "vshell", "fake_smb_c2", "client_crypto", "yinhu", "threat_intel", "suricata", "tunnel", "covert_channel", "usb_mass_storage", "usb_keyboard", "usb_mouse", "usb_hid_reports", "gamepad"]
 }
 
 pub trait PcapAnalyzer: Send + Sync {
@@ -79,7 +79,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
     }
     // artifact deep-decode post-pass: rescan extracted files through recursive decode chains after ALL modules stored artifacts
     {
-        let re_flag=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
+        let re_flag=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
         if let Ok(rows)=db.list_artifacts_for_flags(session_id){
             let mut rows=rows;
             if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("postpass artifact rows: {}",rows.len())}
@@ -385,11 +385,12 @@ fn http_stream_uris(out:&[ModuleResult])->std::collections::BTreeMap<i64,String>
 
 fn cross_artifact_recoveries(db:&SessionDb,session_id:&str,rows:&[(String,Vec<u8>)],stream_uris:&std::collections::BTreeMap<i64,String>)->Vec<(String,String,String)>{
     use sha2::Digest;
-    let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
+    let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
     let mut found=Vec::new();let mut seen=std::collections::BTreeSet::new();
     let mut push_hits=|data:&[u8],encoding:&str,source:&str,found:&mut Vec<(String,String,String)>,seen:&mut std::collections::BTreeSet<String>|{
         for m in flag_re.find_iter(data){
             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+            if !crate::decode::plausible_flag_candidate(&value){continue}
             if seen.insert(value.clone()){found.push((value,encoding.to_string(),source.to_string()))}
         }
     };
@@ -756,7 +757,7 @@ fn store_rtp_audio_dtmf(db:&SessionDb,session_id:&str,wav:&[u8],ssrc:u32,src:&st
 
 struct RtpAnalyzer;
 impl PcapAnalyzer for RtpAnalyzer {
-    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、G.711/G.722 WAV、RFC2833/音频 DTMF、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、TLS1.2/1.3 keylog 解密、SDES SRTP、G.711/G.722 WAV、RFC2833/音频 DTMF、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
         let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='udp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
@@ -783,9 +784,9 @@ impl PcapAnalyzer for RtpAnalyzer {
         // flows keyed by (src,dst,sport,dport,ssrc,pt)
         let sdes_material=crate::srtp::extract_sdes_material(db,session_id);
         for plain in &sdes_material.tls13.plaintexts{
-            if plain.data.windows(4).any(|w|w==b"SIP/")||plain.data.windows(8).any(|w|w==b"a=crypto"){
-                let name=format!("tls13_stream_{}_dir{}.txt",plain.stream_id,plain.direction);
-                let _=db.store_file_artifact(session_id,"tls13_plaintext",&name,Some("text/plain"),&plain.data,serde_json::json!({"stream_id":plain.stream_id,"direction":plain.direction,"records_decrypted":plain.records_decrypted,"note":"TLS 1.3 application data decrypted with SSLKEYLOGFILE evidence; may contain signaling keys present in the capture"}));
+            if !plain.data.is_empty(){
+                let name=format!("tls_stream_{}_dir{}.txt",plain.stream_id,plain.direction);
+                let _=db.store_file_artifact(session_id,"tls_plaintext",&name,Some("text/plain"),&plain.data,serde_json::json!({"stream_id":plain.stream_id,"direction":plain.direction,"records_decrypted":plain.records_decrypted,"note":"TLS 1.2/1.3 application data decrypted with SSLKEYLOGFILE evidence; may contain signaling keys or other capture-local secrets"}));
             }
         }
         let savp_media_ports=&sdes_material.media_ports;
@@ -955,7 +956,7 @@ impl PcapAnalyzer for RtpAnalyzer {
         let tls13_keylog_entries=sdes_material.tls13.keylog_entries;
         let tls13_streams_decrypted=sdes_material.tls13.streams_decrypted;
         let tls13_records_decrypted=sdes_material.tls13.records_decrypted;
-        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams,"tls13_streams_decrypted":tls13_streams_decrypted}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams,"tls13_keylog_entries":tls13_keylog_entries,"tls13_streams_decrypted":tls13_streams_decrypted,"tls13_records_decrypted":tls13_records_decrypted})))
+        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams,"tls_streams_decrypted":tls13_streams_decrypted,"tls13_streams_decrypted":tls13_streams_decrypted}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams,"tls_keylog_entries":tls13_keylog_entries,"tls_streams_decrypted":tls13_streams_decrypted,"tls_records_decrypted":tls13_records_decrypted,"tls13_keylog_entries":tls13_keylog_entries,"tls13_streams_decrypted":tls13_streams_decrypted,"tls13_records_decrypted":tls13_records_decrypted})))
     }
 }
 
@@ -1738,7 +1739,7 @@ impl PcapAnalyzer for IpDefragAnalyzer {
             let _=(sport,dport);
             groups.entry(key).or_default().push(Frag{offset,data:payload,first,hlen});
         }
-        let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
+        let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
         let mut out=Vec::new();let mut saved=0usize;
         for (key,frags) in &groups{
             if frags.len()<2{continue}
@@ -2208,7 +2209,7 @@ struct FlagsAnalyzer;
 impl PcapAnalyzer for FlagsAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"flags", name:"Flag 检测", group:AnalyzerGroup::Files, description:"常见 flag{...} 格式直接扫描", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let re = regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
+        let re = regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
         let payloads = db.payloads(session_id)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut flags = Vec::new();

@@ -437,9 +437,9 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
     if linktype==189||linktype==220{
         let header_len=if linktype==220{64}else{48};
         if frame.len()>=48{
-            let xfer_type=frame[9];let epnum=frame[10];let devnum=frame[11];let data_len=u32::from_le_bytes([frame[40],frame[41],frame[42],frame[43]]);
+            let xfer_type=frame[9];let epnum=frame[10];let devnum=frame[11];let busnum=u16::from_le_bytes([frame[12],frame[13]]);let data_len=u32::from_le_bytes([frame[36],frame[37],frame[38],frame[39]]);
             let start=header_len.min(frame.len());
-            return Ok(PacketRecord{protocol:"usb".into(),payload:frame[start..].to_vec(),summary:json!({"usb_transfer_type":xfer_type,"usb_endpoint":epnum,"usb_device":devnum,"usb_data_len":data_len,"usbmon_header_len":header_len}),..Default::default()})
+            return Ok(PacketRecord{protocol:"usb".into(),payload:frame[start..].to_vec(),summary:json!({"usb_transfer_type":xfer_type,"usb_endpoint":epnum,"usb_device":devnum,"usb_bus":busnum,"usb_data_len":data_len,"usbmon_header_len":header_len}),..Default::default()})
         }
         return Ok(PacketRecord{protocol:"usb".into(),payload:Vec::new(),summary:json!({"error":"short usbmon frame"}),..Default::default()})
     }

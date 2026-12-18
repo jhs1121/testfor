@@ -1208,8 +1208,13 @@ pub(crate) fn plausible_flag_candidate(value:&str)->bool{
     if prefix.len()>12||inner.len()<4||inner.len()>160{return false}
     let prefix_mixed=prefix.bytes().any(|c|c.is_ascii_uppercase())&&prefix.bytes().any(|c|c.is_ascii_lowercase());
     if prefix.len()>8&&prefix_mixed{return false}
+    let prefix_lower=prefix.to_ascii_lowercase();
+    let trusted_short_prefix=prefix_lower.contains("ctf")||prefix_lower.contains("flag")||prefix_lower.contains("key")||prefix.bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'_');
+    if inner.len()<8&&!trusted_short_prefix{return false}
     if inner.bytes().any(|c|matches!(c,b'\\'|b'['|b']'|b'"'|b'\''|b'`'|b';'|b'<'|b'>')){return false}
     let len=inner.len();
+    let alnum=inner.bytes().filter(|c|c.is_ascii_alphanumeric()).count();
+    if !trusted_short_prefix&&alnum*10<len*7{return false}
     let safe=inner.bytes().filter(|c|c.is_ascii_alphanumeric()||matches!(*c,b'_'|b'-'|b'!'|b'@'|b'#'|b'$'|b'%'|b'^'|b'&'|b'*'|b'('|b')'|b'.'|b','|b'?')).count();
     if safe*5<len*4{return false}
     let digits=inner.bytes().filter(|c|c.is_ascii_digit()).count();
@@ -1226,7 +1231,7 @@ pub(crate) fn plausible_flag_candidate(value:&str)->bool{
 
 fn flag_hit(b: &[u8]) -> Option<String> {
     static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap());
+    let re = RE.get_or_init(|| regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\})|\b[A-Za-z0-9][A-Za-z0-9_]{1,32}\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap());
     re.find_iter(b).map(|m| String::from_utf8_lossy(m.as_bytes()).to_string()).find(|v|plausible_flag_candidate(v))
 }
 
@@ -1414,10 +1419,10 @@ mod tests{
     }
     #[test]
     fn flag_plausibility_rejects_xor_noise(){
-        for good in ["APRK{PHr34k1n6}","MALOY{893d0c85065c6cf39d2f3f66}","kernel{bda5f253a372c85d5e537f4998a80417}","flag{two_MAD_spies}","HTB{13713#}"]{
+        for good in ["APRK{PHr34k1n6}","MALOY{893d0c85065c6cf39d2f3f66}","kernel{bda5f253a372c85d5e537f4998a80417}","flag{two_MAD_spies}","HTB{13713#}","HackTM{88f1005c6b308c2713993af1218d8ad2ffaf3eb927a3f73dad3654dc1d00d4ae}","3DS{4952061545946271}"]{
             assert!(plausible_flag_candidate(good),"{good}");
         }
-        for bad in ["FDM{z[XwhguE@APjgs\\\\}","KFKDHN{JLkIDckBkMMKkeXIITNmhIDyF^MMKJHbEHZfnMo@fHd}","cxEAvXbeGafZKEY{@WzEuzy`XEDhF@w`yWzuzTvzxddU`vtVbUPfzQUtDdDzZVfbAYW@YWetBvDzYVvHaaEWWbzTpEF}","HX_SX{rswqrstY}"]{
+        for bad in ["FDM{z[XwhguE@APjgs\\\\}","KFKDHN{JLkIDckBkMMKkeXIITNmhIDyF^MMKJHbEHZfnMo@fHd}","cxEAvXbeGafZKEY{@WzEuzy`XEDhF@w`yWzuzTvzxddU`vtVbUPfzQUtDdDzZVfbAYW@YWetBvDzYVvHaaEWWbzTpEF}","HX_SX{rswqrstY}","cc{.x.7i}","bV{-###}","C8o{x2|J%k8.}"]{
             assert!(!plausible_flag_candidate(bad),"{bad}");
         }
     }
