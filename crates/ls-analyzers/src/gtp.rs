@@ -87,18 +87,36 @@ impl PcapAnalyzer for GtpAnalyzer{
             tpdu+=1;
             let ver=inner[0]>>4;
             if ver==4{
+                let ihl=((inner[0]&0x0f) as usize)*4;
+                if ihl<20||inner.len()<ihl+4{continue}
+                let total_len=u16::from_be_bytes([inner[2],inner[3]]) as usize;
+                // Random encrypted bytes often start with nibble 4 by accident.  Require the
+                // IPv4 length fields to be coherent before treating them as an inner packet.
+                if total_len<ihl||total_len>inner.len(){continue}
                 let proto=inner[9];
                 let isrc=format!("{}.{}.{}.{}",inner[12],inner[13],inner[14],inner[15]);
                 let idst=format!("{}.{}.{}.{}",inner[16],inner[17],inner[18],inner[19]);
                 inner_hosts.insert(isrc.clone());inner_hosts.insert(idst.clone());
-                let ihl=((inner[0]&0x0f) as usize)*4;
-                if inner.len()<ihl+4{continue}
-                let rest=&inner[ihl..];
+                let rest=&inner[ihl..total_len.min(inner.len())];
                 let (sp,dp,l4)=if proto==6||proto==17{
                     if rest.len()<4{continue}
                     (u16::from_be_bytes([rest[0],rest[1]]),u16::from_be_bytes([rest[2],rest[3]]),&rest[if proto==17{8.min(rest.len())}else{20.min(rest.len())}..])
                 }else{(0,0,&rest[..])};
                 let _=(&src,&dst);
+                if !l4.is_empty(){flows.entry((isrc,idst,proto,sp,dp)).or_default().push(l4.to_vec())}
+            }else if ver==6&&inner.len()>=40{
+                let payload_len=u16::from_be_bytes([inner[4],inner[5]]) as usize;
+                if payload_len+40>inner.len(){continue}
+                let proto=inner[6];
+                let fmt6=|b:&[u8]|(0..8).map(|i|format!("{:x}",u16::from_be_bytes([b[i*2],b[i*2+1]]))).collect::<Vec<_>>().join(":");
+                let isrc=fmt6(&inner[8..24]);let idst=fmt6(&inner[24..40]);
+                inner_hosts.insert(isrc.clone());inner_hosts.insert(idst.clone());
+                let end=40+payload_len;
+                let rest=&inner[40..end.min(inner.len())];
+                let (sp,dp,l4)=if proto==6||proto==17{
+                    if rest.len()<4{continue}
+                    (u16::from_be_bytes([rest[0],rest[1]]),u16::from_be_bytes([rest[2],rest[3]]),&rest[if proto==17{8.min(rest.len())}else{20.min(rest.len())}..])
+                }else{(0,0,&rest[..])};
                 if !l4.is_empty(){flows.entry((isrc,idst,proto,sp,dp)).or_default().push(l4.to_vec())}
             }
         }

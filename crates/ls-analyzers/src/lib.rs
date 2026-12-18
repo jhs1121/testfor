@@ -76,9 +76,10 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
     }
     // artifact deep-decode post-pass: rescan extracted files through recursive decode chains after ALL modules stored artifacts
     {
-        let re_flag=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+        let re_flag=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[^{}]{4,256}\}").unwrap();
         if let Ok(rows)=db.list_artifacts_for_flags(session_id){
             if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("postpass artifact rows: {}",rows.len())}
+            let stream_uris=http_stream_uris(&out);
             if let Some(flags_pos)=out.iter().position(|r|r.module_id=="flags"){
                 let mut updated=false;
                 {
@@ -92,7 +93,11 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
                             if seen.insert(value.clone()){arr.push(json!({"value":value,"encoding":"artifact_plain","artifact":name}));updated=true}
                         }
-                        if let Some(dd)=crate::decode::decode_chain(data,2){
+                        let decode_start=std::time::Instant::now();
+                        let decoded_chain=crate::decode::decode_chain(data,4);
+                        let decode_ms=decode_start.elapsed().as_millis();
+                        if decode_ms>20{eprintln!("postpass artifact {name} {} bytes decode_chain {decode_ms}ms",data.len())}
+                        if let Some(dd)=decoded_chain{
                             if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
                                 let value=fv.to_string();
                                 if seen.insert(value.clone()){
@@ -101,6 +106,12 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                     updated=true;
                                 }
                             }
+                        }
+                    }
+                    for (value,encoding,source) in cross_artifact_recoveries(db,session_id,&rows,&stream_uris){
+                        if seen.insert(value.clone()){
+                            arr.push(json!({"value":value,"encoding":encoding,"artifact":source}));
+                            updated=true;
                         }
                     }
                     // stream-level deep scan: xor/hex-encoded flags sitting directly in tcp/udp streams
@@ -117,7 +128,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                     if blob.len()<24{continue}
                                     blob.truncate(64*1024);
                                     let pr=blob.iter().take(400).filter(|c|c.is_ascii_graphic()||**c==b' ').count() as f64/blob.len().min(400) as f64;
-                                    let ddopt=crate::decode::decode_chain(&blob,2);
+                                    let ddopt=crate::decode::decode_chain(&blob,4);
                                     if std::env::var("LS_TRACE_MODULES").is_ok(){eprintln!("stream {sid} blob {} pr {:.2} dd {}",blob.len(),pr,ddopt.as_ref().map(|d|d.to_string().chars().take(100).collect::<String>()).unwrap_or_else(||"None".into()))}
                                     if let Some(dd)=ddopt{
                                         if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
@@ -158,6 +169,224 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
         }
     }
     Ok(out)
+}
+
+fn decode_b64_lenient_token(token:&str)->Option<Vec<u8>>{
+    use base64::Engine;
+    let compact=token.trim();
+    if compact.len()<12||compact.len()>512{return None}
+    let mut padded=compact.to_string();while padded.len()%4!=0{padded.push('=')}
+    base64::engine::general_purpose::STANDARD.decode(&padded).ok().filter(|v|v.len()>=8&&v.len()<=384)
+}
+
+fn scan_b64_tokens(data:&[u8])->Vec<(String,Vec<u8>)>{
+    let re=regex::bytes::Regex::new(r"[A-Za-z0-9+/]{12,384}={0,2}").unwrap();
+    let mut out=Vec::new();let mut seen=std::collections::BTreeSet::new();
+    for m in re.find_iter(data).take(256){
+        let token=String::from_utf8_lossy(m.as_bytes()).to_string();
+        if !seen.insert(token.clone()){continue}
+        if let Some(dec)=decode_b64_lenient_token(&token){out.push((token,dec))}
+    }
+    out
+}
+
+fn collect_udp_dns_b64_tokens(db:&SessionDb,session_id:&str)->Vec<(String,Vec<u8>)>{
+    let mut out=Vec::new();let mut seen=std::collections::BTreeSet::new();
+    if let Ok(mut stmt)=db.conn.prepare("SELECT payload FROM packets WHERE session_id=?1 AND protocol IN ('udp','dns') AND length(payload)<512 LIMIT 20000"){
+        if let Ok(rows)=stmt.query_map(rusqlite::params![session_id],|r|r.get::<_,Vec<u8>>(0)){
+            for row in rows.flatten(){
+                for (token,dec) in scan_b64_tokens(&row){
+                    if seen.insert(token.clone()){out.push((token,dec))}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn json_key_material(v:&serde_json::Value,out:&mut Vec<Vec<u8>>){
+    if let serde_json::Value::Object(map)=v{
+        for (k,val) in map{
+            let kl=k.to_ascii_lowercase();
+            if kl.contains("key"){
+                if let Some(s)=val.as_str(){
+                    let clean=s.trim().trim_start_matches("0x");
+                    if clean.len()>=16&&clean.len()<=256&&clean.len()%2==0&&clean.chars().all(|c|c.is_ascii_hexdigit()){
+                        if let Ok(key)=hex::decode(clean){if key.len()>=8&&key.len()<=128{out.push(key)}}
+                    }
+                }
+            }
+            json_key_material(val,out);
+        }
+    }else if let serde_json::Value::Array(arr)=v{for x in arr{json_key_material(x,out)}}
+}
+
+fn artifact_stream_id(name:&str)->Option<i64>{
+    let re=regex::Regex::new(r"^(?:http_)?stream(\d+)_").unwrap();
+    re.captures(name).and_then(|c|c[1].parse().ok())
+}
+
+fn http_stream_uris(out:&[ModuleResult])->std::collections::BTreeMap<i64,String>{
+    let mut map=std::collections::BTreeMap::new();
+    if let Some(http)=out.iter().find(|r|r.module_id=="http"){
+        if let Some(exchanges)=http.data["exchanges"].as_array(){
+            for ex in exchanges{
+                if let (Some(sid),Some(uri))=(ex["stream_id"].as_i64(),ex["uri"].as_str()){map.insert(sid,uri.to_string());}
+            }
+        }
+    }
+    map
+}
+
+fn cross_artifact_recoveries(db:&SessionDb,session_id:&str,rows:&[(String,Vec<u8>)],stream_uris:&std::collections::BTreeMap<i64,String>)->Vec<(String,String,String)>{
+    use sha2::Digest;
+    let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[^{}]{4,256}\}").unwrap();
+    let mut found=Vec::new();let mut seen=std::collections::BTreeSet::new();
+    let mut push_hits=|data:&[u8],encoding:&str,source:&str,found:&mut Vec<(String,String,String)>,seen:&mut std::collections::BTreeSet<String>|{
+        for m in flag_re.find_iter(data){
+            let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+            if seen.insert(value.clone()){found.push((value,encoding.to_string(),source.to_string()))}
+        }
+    };
+
+    let mut keys=Vec::<Vec<u8>>::new();
+    let mut xor_hint=false;
+    let mut aes_manifests=Vec::<(String,serde_json::Value)>::new();
+    let mut parity_manifests=Vec::<(String,serde_json::Value)>::new();
+    let mut artifact_tokens=Vec::<(String,Vec<u8>)>::new();
+    for (name,data) in rows{
+        let text=String::from_utf8_lossy(data);
+        let lower=text.to_ascii_lowercase();
+        if lower.contains("xor")||lower.contains("share"){xor_hint=true}
+        if let Ok(v)=serde_json::from_slice::<serde_json::Value>(data){
+            json_key_material(&v,&mut keys);
+            if v.get("algorithm").and_then(|x|x.as_str()).map(|s|s.to_ascii_uppercase().contains("GCM")).unwrap_or(false)&&v.get("nonce").is_some(){aes_manifests.push((name.clone(),v.clone()))}
+            if v.get("count").is_some()&&v.get("length").is_some()&&v.get("parity").and_then(|x|x.as_str()).map(|s|s.eq_ignore_ascii_case("xor")).unwrap_or(false){parity_manifests.push((name.clone(),v.clone()))}
+        }
+        let keyre=regex::Regex::new("(?i)(?:xor[_ -]?key|key[_ -]?hex|key)\\s*[\"':= ]+([0-9a-f]{16,256})").unwrap();
+        for cap in keyre.captures_iter(&text){
+            if let Ok(key)=hex::decode(&cap[1]){if key.len()>=8&&key.len()<=128{keys.push(key)}}
+        }
+        let trimmed=text.trim();
+        if trimmed.len()>=12&&trimmed.len()<=384&&trimmed.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'+'|'/'|'=')){
+            if let Some(dec)=decode_b64_lenient_token(trimmed){artifact_tokens.push((name.clone(),dec))}
+        }
+        for (_token,dec) in scan_b64_tokens(data){artifact_tokens.push((name.clone(),dec))}
+    }
+    keys.sort();keys.dedup();
+    artifact_tokens.sort_by(|a,b|a.0.cmp(&b.0).then_with(||a.1.cmp(&b.1)));artifact_tokens.dedup();
+
+    for (ctname,ct) in artifact_tokens.iter().filter(|(_,ct)|ct.len()>=12&&ct.len()<=1024){
+        for key in keys.iter().take(16){
+            let plain=ct.iter().enumerate().map(|(i,b)|b^key[i%key.len()]).collect::<Vec<_>>();
+            push_hits(&plain,"cross:base64_xor_key",ctname,&mut found,&mut seen);
+        }
+    }
+
+    let need_channel_tokens=xor_hint||!aes_manifests.is_empty();
+    let channel_tokens=if need_channel_tokens{collect_udp_dns_b64_tokens(db,session_id)}else{Vec::new()};
+    let mut all_tokens=artifact_tokens.iter().map(|(n,d)|(n.clone(),d.clone())).collect::<Vec<_>>();
+    all_tokens.extend(channel_tokens.iter().map(|(n,d)|(format!("packet:{n}"),d.clone())));
+    all_tokens.sort();all_tokens.dedup();
+
+    if xor_hint{
+        let mut bylen:std::collections::BTreeMap<usize,Vec<Vec<u8>>>=std::collections::BTreeMap::new();
+        for (_,dec) in all_tokens.iter(){
+            if dec.len()>=16&&dec.len()<=128{
+                let group=bylen.entry(dec.len()).or_default();
+                if !group.contains(dec){group.push(dec.clone())}
+            }
+        }
+        for shares in bylen.values_mut(){
+            if shares.len()>16{shares.truncate(16)}
+            if shares.len()<3{continue}
+            for i in 0..shares.len()-2{for j in i+1..shares.len()-1{for k in j+1..shares.len(){
+                let plain=(0..shares[i].len()).map(|x|shares[i][x]^shares[j][x]^shares[k][x]).collect::<Vec<_>>();
+                push_hits(&plain,"cross:xor_three_base64_shares","mixed_channel_shares",&mut found,&mut seen);
+            }}}
+        }
+    }
+
+    for (mname,manifest) in parity_manifests.iter().take(4){
+        let count=manifest.get("count").and_then(|v|v.as_u64()).unwrap_or(0) as usize;
+        let length=manifest.get("length").and_then(|v|v.as_u64()).unwrap_or(0) as usize;
+        if count<2||count>64||length==0||length>1024*1024{continue}
+        let mut blocks:std::collections::BTreeMap<usize,Vec<u8>>=std::collections::BTreeMap::new();let mut parity:Option<Vec<u8>>=None;
+        for (name,data) in rows{
+            let sid=match artifact_stream_id(name){Some(x)=>x,None=>continue};
+            let uri=stream_uris.get(&sid).cloned().unwrap_or_default();
+            let text=String::from_utf8_lossy(data).trim().to_string();
+            let decoded=if text.len()<=384{text.as_str()}else{""};
+            let decoded=if decoded.is_empty(){None}else{decode_b64_lenient_token(decoded)};
+            if let Some(dec)=decoded{
+                if uri=="/parity"{parity=Some(dec)}
+                else if let Some(idx)=uri.strip_prefix("/block/").and_then(|x|x.parse::<usize>().ok()){blocks.insert(idx,dec);}
+            }
+        }
+        if let Some(par)=parity{
+            if blocks.len()+1==count&&(0..count).all(|i|blocks.contains_key(&i)||(0..count).filter(|x|!blocks.contains_key(x)).count()==1){
+                let missing=(0..count).find(|i|!blocks.contains_key(i));
+                if let Some(miss)=missing{
+                    let size=par.len();
+                    if blocks.values().all(|b|b.len()==size){
+                        let mut rec=par.clone();
+                        for b in blocks.values(){for i in 0..size{rec[i]^=b[i]}}
+                        blocks.insert(miss,rec);
+                        let mut joined=Vec::new();
+                        for i in 0..count{if let Some(b)=blocks.get(&i){joined.extend_from_slice(b)}}
+                        joined.truncate(length);
+                        if let Some(dd)=crate::decode::decode_chain(&joined,4){
+                            if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
+                                if seen.insert(fv.to_string()){found.push((fv.to_string(),"cross:missing_block_xor_parity".into(),mname.clone()))}
+                            }
+                        }
+                        push_hits(&joined,"cross:missing_block_xor_parity",mname,&mut found,&mut seen);
+                    }
+                }
+            }
+        }
+    }
+
+    for (mname,manifest) in aes_manifests.iter().take(4){
+        let nonce_hex=manifest.get("nonce").and_then(|v|v.as_str()).unwrap_or("");
+        let aad=manifest.get("aad").and_then(|v|v.as_str()).unwrap_or("").as_bytes().to_vec();
+        let expected=manifest.get("key_sha256").and_then(|v|v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let Ok(nonce)=hex::decode(nonce_hex) else{continue};
+        if nonce.len()!=12||expected.len()!=64{continue}
+        let mut shares=Vec::<Vec<u8>>::new();
+        for (_,dec) in all_tokens.iter(){
+            if dec.len()==16&&!shares.contains(dec){shares.push(dec.clone())}
+        }
+        if shares.len()>12{shares.truncate(12)}
+        let mut keys=Vec::<Vec<u8>>::new();
+        for i in 0..shares.len(){for j in 0..shares.len(){
+            if i==j{continue}
+            let mut key=shares[i].clone();key.extend_from_slice(&shares[j]);
+            if hex::encode(sha2::Sha256::digest(&key))==expected{keys.push(key)}
+        }}
+        keys.sort();keys.dedup();
+        if keys.is_empty(){continue}
+        let mut cts=Vec::new();
+        for (name,data) in rows{
+            if name==mname{continue}
+            let printable=data.iter().take(64).filter(|c|c.is_ascii_graphic()||**c==b' ').count() as f64/data.len().min(64).max(1) as f64;
+            if data.len()>=29&&data.len()<=1024*1024&&printable<0.7{cts.push((name.clone(),data.clone()))}
+            if cts.len()>=64{break}
+        }
+        for key in keys.iter(){
+            for (ctname,ct) in cts.iter(){
+                if let Ok(plain)=ls_crypto::aes_gcm_decrypt(ct,key,&nonce,&aad){
+                    push_hits(&plain,"cross:aes_gcm_split_key",ctname,&mut found,&mut seen);
+                    if let Some(dd)=crate::decode::decode_chain(&plain,4){
+                        if let Some(fv)=dd.get("flag").and_then(|v|v.as_str()){
+                            if seen.insert(fv.to_string()){found.push((fv.to_string(),"cross:aes_gcm_split_key".into(),ctname.clone()))}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn result(id: &str, summary: serde_json::Value, data: serde_json::Value) -> ModuleResult {
@@ -306,7 +535,7 @@ impl PcapAnalyzer for TftpAnalyzer {
             let op=payload[1];
             let (Some(src),Some(dst))=(src.clone(),dst.clone())else{continue};
             if op==1||op==2{
-                // RRQ/WRQ: opcode + filename  + mode 
+                // RRQ/WRQ: opcode + filename\0 + mode\0
                 let rest=&payload[2..];
                 if let Some(zpos)=rest.iter().position(|b|*b==0){
                     let filename=String::from_utf8_lossy(&rest[..zpos]).to_string();
@@ -446,7 +675,46 @@ impl PcapAnalyzer for DnsAnalyzer {
                 queries.push(json!({"packet_no":packet_no,"sport":sport,"dport":dport,"response":sport==Some(53),"id":msg["id"],"qr":msg["qr"],"opcode":msg["opcode"],"rcode":msg["rcode"],"questions":msg["questions"],"answers":msg["answers"],"name":msg["questions"].as_array().and_then(|x|x.first()).map(|q|q["name"].clone()).unwrap_or(json!(null))}));
             }
         }
-        Ok(result("dns", json!({"queries":queries.len()}), json!({"queries":queries})))
+        // Indexed TXT reassembly: CTF DNS exfil often stores base64 fragments as
+        // "1/5:chunk" answers for the same owner name.  Reassemble in index order
+        // and expose both the joined text and decoded bytes to the artifact post-pass.
+        use base64::Engine;
+        let mut groups=std::collections::BTreeMap::<(String,usize),std::collections::BTreeMap<usize,String>>::new();
+        for q in &queries{
+            if q["response"].as_bool()!=Some(true){continue}
+            let owner=q["name"].as_str().unwrap_or("").to_string();
+            if let Some(answers)=q["answers"].as_array(){
+                for a in answers{
+                    if a["type_code"].as_u64()!=Some(16){continue}
+                    if let Some(parts)=a["data"].as_array(){
+                        for part in parts.iter().filter_map(|x|x.as_str()){
+                            let Some((idxspec,chunk))=part.split_once(':') else{continue};
+                            let Some((idx,total))=idxspec.split_once('/') else{continue};
+                            if let (Ok(i),Ok(t))=(idx.parse::<usize>(),total.parse::<usize>()){
+                                if i>0&&t>0&&i<=t&&t<=512{groups.entry((owner.clone(),t)).or_default().insert(i,chunk.to_string());}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut indexed_txt=Vec::new();
+        for ((owner,total),chunks) in groups{
+            if chunks.len()<2{continue}
+            let joined=(1..=total).filter_map(|i|chunks.get(&i)).cloned().collect::<Vec<_>>().join("");
+            if joined.len()<12{continue}
+            let mut artifact=None;let mut decoded_len=0usize;
+            let clean_owner=owner.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(48).collect::<String>();
+            let raw_name=format!("dns_indexed_txt_{clean_owner}.txt");
+            let _=db.store_file_artifact(session_id,"dns_indexed_txt",&raw_name,Some("text/plain"),joined.as_bytes(),serde_json::json!({"owner":owner,"total":total,"parts":chunks.len()}));
+            if let Ok(decoded)=base64::engine::general_purpose::STANDARD.decode(&joined){
+                decoded_len=decoded.len();
+                let name=format!("dns_indexed_txt_{clean_owner}.bin");
+                artifact=db.store_file_artifact(session_id,"dns_indexed_txt_decoded",&name,Some("application/octet-stream"),&decoded,serde_json::json!({"owner":owner,"total":total,"parts":chunks.len(),"encoding":"base64"})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            }
+            indexed_txt.push(json!({"owner":owner,"total":total,"parts":chunks.len(),"joined_len":joined.len(),"decoded_len":decoded_len,"artifact":artifact,"preview":joined.chars().take(200).collect::<String>()}));
+        }
+        Ok(result("dns", json!({"queries":queries.len(),"indexed_txt":indexed_txt.len()}), json!({"queries":queries,"indexed_txt":indexed_txt})))
     }
 }
 
@@ -547,25 +815,226 @@ fn decycled_single_byte_channel(chunks:&[Vec<u8>])->Option<(usize,usize,Vec<u8>)
     None
 }
 
+fn png_structure(data:&[u8],offset:usize)->(usize,bool,usize){
+    if data.len()<offset+8||data[offset..offset+8]!=*b"\x89PNG\r\n\x1a\n"{return (0,false,0)}
+    let mut pos=offset+8;let mut chunks=0usize;
+    while pos+8<=data.len(){
+        let len=u32::from_be_bytes([data[pos],data[pos+1],data[pos+2],data[pos+3]]) as usize;
+        let typ=&data[pos+4..pos+8];
+        if len>64*1024*1024||pos+12+len>data.len()||!typ.iter().all(|b|b.is_ascii_alphabetic()){break}
+        chunks+=1;pos+=12+len;
+        if typ==b"IEND"{return (chunks,true,pos)}
+    }
+    (chunks,false,pos)
+}
+
+fn trim_file_end(ext:&str,data:&[u8],offset:usize)->(Vec<u8>,bool){
+    match ext{
+        "png"=>{
+            let (_,complete,end)=png_structure(data,offset);
+            if complete{(data[offset..end].to_vec(),true)}else{(data[offset..].to_vec(),false)}
+        }
+        "jpg"=>{
+            if let Some(pos)=data.windows(2).rposition(|w|w==[0xff,0xd9]){
+                if pos+2>offset+4{return (data[offset..pos+2].to_vec(),true)}
+            }
+            (data[offset..].to_vec(),false)
+        }
+        "zip"=>{
+            if let Some(pos)=data.windows(4).rposition(|w|w==[0x50,0x4b,0x05,0x06]){
+                if pos+22<=data.len(){
+                    let comment=u16::from_le_bytes([data[pos+20],data[pos+21]]) as usize;
+                    let end=(pos+22+comment).min(data.len());
+                    return (data[offset..end].to_vec(),end==pos+22+comment)
+                }
+            }
+            (data[offset..].to_vec(),false)
+        }
+        "pdf"=>{
+            if let Some(pos)=data.windows(5).rposition(|w|w==b"%%EOF"){return (data[offset..(pos+5).min(data.len())].to_vec(),true)}
+            (data[offset..].to_vec(),false)
+        }
+        _=>(data[offset..].to_vec(),false)
+    }
+}
+
+fn icmp_file_quality(ext:&str,data:&[u8],offset:usize,complete:bool)->i64{
+    let mut score=1000i64-(offset.min(512)as i64)+(data.len().min(1024*1024)/64)as i64;
+    match ext{
+        "png"=>{
+            let (chunks,png_complete,end)=png_structure(data,offset);
+            score+=chunks as i64*120+if png_complete{1600}else{0}+(end/64)as i64;
+        }
+        "jpg"=>{if data.windows(2).any(|w|w==[0xff,0xd9]){score+=1000}}
+        "zip"=>{if data.windows(4).any(|w|w==[0x50,0x4b,0x05,0x06]){score+=800}}
+        "pdf"=>{if data.windows(5).any(|w|w==b"%%EOF"){score+=500}}
+        _=>{}
+    }
+    if complete{score+=400}
+    score
+}
+
+fn icmp_decompress(cur:&[u8])->Option<(Vec<u8>,bool,&'static str)>{
+    use std::io::Read;
+    if cur.len()>=3&&cur[0]==0x1f&&cur[1]==0x8b&&cur[2]==8{
+        let mut out=Vec::new();let ok=flate2::read::GzDecoder::new(cur).read_to_end(&mut out).is_ok();
+        if !out.is_empty(){return Some((out,ok,"gzip"))}
+    }
+    if cur.len()>=2&&cur[0]==0x78{
+        let mut out=Vec::new();let ok=flate2::read::ZlibDecoder::new(cur).read_to_end(&mut out).is_ok();
+        if !out.is_empty(){return Some((out,ok,"zlib"))}
+    }
+    None
+}
+
+fn icmp_base64_lenient(clean:&[u8])->Option<Vec<u8>>{
+    fn val(b:u8)->Option<u8>{
+        match b{b'A'..=b'Z'=>Some(b-b'A'),b'a'..=b'z'=>Some(b-b'a'+26),b'0'..=b'9'=>Some(b-b'0'+52),b'+'=>Some(62),b'/'=>Some(63),_=>None}
+    }
+    if clean.len()<8{return None}
+    let mut out=Vec::new();
+    for chunk in clean.chunks(4){
+        if chunk.len()==1{return None}
+        let pad=chunk.iter().filter(|b|**b==b'=').count();
+        let vals=chunk.iter().filter(|b|**b!=b'=').map(|b|val(*b)).collect::<Option<Vec<u8>>>()?;
+        if vals.len()<2{return None}
+        let a=vals[0];let b=vals[1];
+        out.push((a<<2)|(b>>4));
+        if vals.len()>=3{
+            let c=vals[2];out.push(((b&0x0f)<<4)|(c>>2));
+            if vals.len()>=4&&pad==0{
+                let d=vals[3];out.push(((c&3)<<6)|d);
+            }
+        }
+        if chunk.len()<4||pad>0{break}
+    }
+    if out.is_empty(){None}else{Some(out)}
+}
+
+fn icmp_decoded_layers(input:&[u8])->Vec<(Vec<String>,Vec<u8>,bool)>{
+    let mut out=vec![(Vec::<String>::new(),input.to_vec(),true)];
+    let mut cur=input.to_vec();let mut chain=Vec::<String>::new();
+    for _ in 0..5{
+        let clean=cur.iter().copied().filter(|b|!b.is_ascii_whitespace()).collect::<Vec<u8>>();
+        let hexchars=clean.iter().filter(|b|b.is_ascii_hexdigit()).count();
+        if clean.len()>=16&&clean.len()%2==0&&hexchars*20>=clean.len()*19{
+            if let Ok(dec)=hex::decode(&clean){
+                if !dec.is_empty(){chain.push("hex".into());cur=dec;out.push((chain.clone(),cur.clone(),true));continue}
+            }
+        }
+        let b64chars=clean.iter().filter(|b|b.is_ascii_alphanumeric()||**b==b'+'||**b==b'/'||**b==b'=').count();
+        if clean.len()>=16&&b64chars*50>=clean.len()*49{
+            if let Some(dec)=icmp_base64_lenient(&clean){
+                if !dec.is_empty()&&dec!=cur{chain.push("base64".into());cur=dec;out.push((chain.clone(),cur.clone(),true));continue}
+            }
+        }
+        if let Some((dec,complete,kind))=icmp_decompress(&cur){
+            chain.push(kind.into());cur=dec;out.push((chain.clone(),cur.clone(),complete));continue
+        }
+        break
+    }
+    out
+}
+
+fn icmp_tagged_chunk_candidate(chunks:&[Vec<u8>])->Option<(String,Vec<u8>)>{
+    let mut chunk_tagged=Vec::<(usize,Vec<u8>)>::new();
+    let mut data_tagged=Vec::<(usize,Vec<u8>)>::new();
+    for c in chunks{
+        let printable=c.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count();
+        if c.is_empty()||printable*5<c.len()*4{continue}
+        let s=String::from_utf8_lossy(c).trim().to_string();
+        if let Some(rest)=s.strip_prefix("CHUNK_"){
+            let mut parts=rest.splitn(2,':');
+            if let (Some(idx),Some(data))=(parts.next(),parts.next()){
+                if let Ok(n)=idx.parse::<usize>(){chunk_tagged.push((n,data.as_bytes().to_vec()))}
+            }
+        }else if let Some(rest)=s.strip_prefix("data:"){
+            let mut parts=rest.splitn(3,':');
+            if let (Some(idx),Some(_total),Some(data))=(parts.next(),parts.next(),parts.next()){
+                if let Ok(n)=idx.parse::<usize>(){data_tagged.push((n,data.as_bytes().to_vec()))}
+            }
+        }
+    }
+    for (label,mut tagged) in [("numbered_chunks",chunk_tagged),("sequenced_data_hex",data_tagged)]{
+        if tagged.len()<3{continue}
+        tagged.sort_by_key(|(n,_)|*n);
+        let mut seen=std::collections::BTreeSet::new();let mut out=Vec::new();
+        for (n,data) in tagged{if seen.insert(n){out.extend_from_slice(&data)}}
+        if out.len()>=24{return Some((label.into(),out))}
+    }
+    None
+}
+
+fn icmp_candidate_blobs(chunks:&[Vec<u8>])->Vec<(String,Vec<u8>)>{
+    fn simple_hash(b:&[u8])->u64{let mut h=0xcbf29ce484222325u64;for x in b{h^=*x as u64;h=h.wrapping_mul(0x100000001b3)}h}
+    let mut out=Vec::<(String,Vec<u8>)>::new();let mut seen=std::collections::HashSet::new();
+    let mut push=|label:String,blob:Vec<u8>|{
+        if blob.len()>=16&&seen.insert((blob.len(),simple_hash(&blob))){out.push((label,blob))}
+    };
+    push("raw".into(),chunks.concat());
+    if let Some((label,blob))=icmp_tagged_chunk_candidate(chunks){push(label,blob)}
+    if chunks.len()>=6{
+        for phase in 0..2usize{
+            push(format!("stride2_phase{phase}"),chunks.iter().skip(phase).step_by(2).flat_map(|c|c.iter().copied()).collect());
+        }
+    }
+    let mut counts=std::collections::BTreeMap::<usize,usize>::new();
+    for c in chunks{*counts.entry(c.len()).or_insert(0)+=1}
+    if let Some((dominant,count))=counts.into_iter().max_by_key(|(_,c)|*c){
+        if count*5>=chunks.len()*4&&dominant>=8&&chunks.len()>=3{
+            let widths_base=[4usize,8,12,16,24,32,48,64];
+            for offset in 0..dominant.min(64){
+                let mut widths=widths_base.to_vec();widths.push(dominant-offset);widths.sort_unstable();widths.dedup();
+                for width in widths{
+                    if width==0||offset+width>dominant{continue}
+                    let pieces=chunks.iter().filter(|c|c.len()>=offset+width).map(|c|&c[offset..offset+width]).collect::<Vec<_>>();
+                    if pieces.len()<3{continue}
+                    let blob=pieces.concat();
+                    push(format!("slice_off{offset}_w{width}"),blob);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn icmp_ascii_timing_candidates(events:&[(i64,i64)])->Vec<(String,Vec<u8>,f64)>{
+    let mut ev=events.to_vec();ev.sort_by_key(|(ts,pno)|(*ts,*pno));
+    let mut out=Vec::new();
+    for (label,divisor,max_ms) in [("timing_ms",1_000_000i64,255i64),("timing_10ms",10_000_000i64,2550i64)]{
+        let mut bytes=Vec::new();
+        for w in ev.windows(2){
+            let delta_ns=w[1].0.saturating_sub(w[0].0);
+            let ms=delta_ns/divisor;
+            if ms>=9&&ms<=max_ms{bytes.push(ms as u8)}
+        }
+        if bytes.len()<8{continue}
+        let printable=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len() as f64;
+        if printable>=0.8{out.push((label.into(),bytes,printable))}
+    }
+    out
+}
+
 struct IcmpAnalyzer;
 impl PcapAnalyzer for IcmpAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"icmp", name:"ICMP", group:AnalyzerGroup::Network, description:"ICMP 包统计、隧道/隐写 payload 线索和可打印数据重组", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,length(payload),payload,summary_json FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
-        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let mut stmt = db.conn.prepare("SELECT ts_ns,packet_no,src,dst,length(payload),payload,summary_json FROM packets WHERE session_id=?1 AND protocol='icmp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?,r.get::<_,String>(6)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let mut packets = Vec::new();let mut flows=std::collections::BTreeMap::<(String,String),Vec<Vec<u8>>>::new();
         let mut len_flows=std::collections::BTreeMap::<(String,String),Vec<(i64,bool)>>::new();
+        let mut seq_flows=std::collections::BTreeMap::<(String,String),Vec<i64>>::new();
+        let mut timing_flows=std::collections::BTreeMap::<(String,String),Vec<(i64,i64)>>::new();
         let mut last_echo=std::collections::BTreeMap::<(String,String),(Vec<u8>,bool)>::new();
         for row in rows {
-            let (packet_no,src,dst,len,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
+            let (ts_ns,packet_no,src,dst,len,payload,sumtxt) = row.map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
             let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
-            let icmp_type=sum["icmp_type"].as_u64().unwrap_or(0) as u8;let code=sum["icmp_code"].as_u64().unwrap_or(0) as u8;let data:&[u8]=&payload;
+            let icmp_type=sum["icmp_type"].as_u64().unwrap_or(0) as u8;let code=sum["icmp_code"].as_u64().unwrap_or(0) as u8;let icmp_seq=sum["icmp_seq"].as_i64().unwrap_or(-1);let data:&[u8]=&payload;
             let printable=if data.is_empty(){0.0}else{data.iter().filter(|b|b.is_ascii_graphic()||**b==b' '||**b==b'\r'||**b==b'\n').count() as f64/data.len() as f64};
-            if printable>0.65&&!data.is_empty()&&icmp_type!=8{
-                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().push(data.to_vec())}
-            }
-            if icmp_type==8&&!data.is_empty(){
-                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a,b)).or_default().push(data.to_vec())}
+            // Echo requests and replies can both carry binary exfiltration chunks.  Do not
+            // printable-filter here: JPEG/PNG/gzip fragments are deliberately non-printable.
+            if matches!(icmp_type,0|8)&&!data.is_empty(){
+                if let (Some(a),Some(b))=(src.clone(),dst.clone()){flows.entry((a.clone(),b.clone())).or_default().push(data.to_vec());seq_flows.entry((a.clone(),b.clone())).or_default().push(icmp_seq);timing_flows.entry((a,b)).or_default().push((ts_ns,packet_no))}
             }
             if icmp_type==8{
                 if let (Some(a),Some(b))=(src.clone(),dst.clone()){len_flows.entry((a,b)).or_default().push((len,data.iter().all(|b|*b==0)))}
@@ -573,46 +1042,80 @@ impl PcapAnalyzer for IcmpAnalyzer {
             packets.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"icmp_type":icmp_type,"code":code,"payload_len":len,"data_len":data.len(),"printable_ratio":printable,"preview":lossy_preview(data,96)}));
         }
         let mut reassembled=Vec::new();
-        for ((src,dst),chunks) in flows{
+        let mut seen_icmp_carves=std::collections::BTreeSet::<(usize,Vec<u8>,Vec<u8>)>::new();
+        for ((src,dst),mut chunks) in flows{
+            // Fragmented exfiltration is commonly indexed by icmp.seq; reorder only when
+            // the capture order is visibly not sequence order (normal ascending pings are unchanged).
+            if let Some(seqs)=seq_flows.get(&(src.clone(),dst.clone())){
+                if seqs.len()==chunks.len(){
+                    let unique=seqs.iter().collect::<std::collections::BTreeSet<_>>().len();
+                    let out_of_order=seqs.windows(2).any(|w|w[0]>w[1]);
+                    if out_of_order&&unique*2>=seqs.len(){
+                        let mut pairs=seqs.iter().copied().zip(chunks.into_iter()).collect::<Vec<_>>();
+                        pairs.sort_by_key(|(seq,_)|*seq);
+                        chunks=pairs.into_iter().map(|(_,chunk)|chunk).collect();
+                    }
+                }
+            }
             // loopback captures duplicate each packet exactly once; detect pairwise duplication first
             let pairs=chunks.len().saturating_sub(1);
             let dups=chunks.windows(2).filter(|w|w[0]==w[1]).count();
-            let mut data=Vec::new();
+            let mut data=Vec::new();let mut dedup_chunks=Vec::<Vec<u8>>::new();
             if pairs>=6&&dups*2>=pairs{
                 // alternating collapse: keep,drop,keep,drop — genuine repeated bytes survive
                 let mut prev:Option<&Vec<u8>>=None;let mut prev_kept=false;
                 for c in &chunks{
                     let is_dup=prev==Some(c)&&prev_kept;
-                    if !is_dup{data.extend_from_slice(c)}
+                    if !is_dup{data.extend_from_slice(c);dedup_chunks.push(c.clone())}
                     prev=Some(c);prev_kept=!is_dup;
                 }
             }else{
-                for c in &chunks{data.extend_from_slice(c)}
+                for c in &chunks{data.extend_from_slice(c);dedup_chunks.push(c.clone())}
             }
-            // null-stripping: captures like icmp3 carry "50   "-style padded bytes
-            let stripped:Vec<u8>=if data.iter().filter(|b|**b==0).count()*5>data.len(){data.iter().copied().filter(|b|*b!=0).collect()}else{data.clone()};
+            // null-stripping: captures like icmp3 carry "50\0\0\0"-style padded bytes
+            let zero_count=data.iter().filter(|b|**b==0).count();
+            let nonzero=data.len().saturating_sub(zero_count);
+            let nonzero_printable=data.iter().filter(|b|**b!=0&&(b.is_ascii_graphic()||**b==b' ')).count();
+            let strip_zeros=!data.is_empty()&&zero_count*2>data.len()&&nonzero>0&&nonzero_printable*5>=nonzero*4;
+            let stripped:Vec<u8>=if strip_zeros{data.iter().copied().filter(|b|*b!=0).collect()}else{data.clone()};
             let text=String::from_utf8_lossy(&stripped).to_string();
             let hexish=text.chars().filter(|c|c.is_ascii_hexdigit()).collect::<String>();
             let hex_raw=if hexish.len()>=16&&hexish.len()%2==0{hex::decode(&hexish).ok()}else{None};
             let hex_decoded=hex_raw.as_ref().map(|b|String::from_utf8_lossy(b).to_string());
-            // covert-file carving: if the channel payload is a file (image/zip/exe/audio...), save it as an artifact
-            let mut carved_name=None;
-            let candidates:Vec<(&str,&[u8])>={
-                let mut v:Vec<(&str,&[u8])>=vec![("raw",&stripped)];
-                if let Some(hb)=&hex_raw{v.push(("hex",hb))}
-                v
-            };
-            for (enc,blob) in candidates{
-                if let Some((offset,ext,mime))=detect_file_magic(blob){
-                    let carved=&blob[offset..];
-                    if carved.len()>=16{
-                        let name=format!("icmp_covert_{}_{}.{}",src.replace('.',"_"),enc,ext);
-                        if let Ok(_a)=db.store_file_artifact(session_id,"covert_file",&name,Some(mime),carved,serde_json::json!({"src":src,"dst":dst,"encoding":enc,"magic_offset":offset})){
-                            carved_name=Some(name);
+            // Covert-file carving.  CTF ICMP exfiltration often uses a fixed offset/width
+            // inside every padded payload (HacktivityCon), plain binary echo replies
+            // (247CTF), or hex(base64(gzip(file))) text (UTCTF Nittaku).  Score structural
+            // file validity rather than accepting the first magic bytes in corrupted padding.
+            let mut carved_name=None;let mut carving_info=json!(null);
+            let mut best_hit:Option<(i64,String,String,String,Vec<u8>,usize,Vec<String>,bool,usize)>=None;
+            for (label,candidate) in icmp_candidate_blobs(&dedup_chunks){
+                for (chain,decoded,decode_complete) in icmp_decoded_layers(&candidate){
+                    if decoded.len()<16{continue}
+                    if let Some((offset,ext,mime))=detect_file_magic(&decoded){
+                        let (carved,file_complete)=trim_file_end(ext,&decoded,offset);
+                        if carved.len()<16{continue}
+                        let mut quality=icmp_file_quality(ext,&decoded,offset,file_complete)+chain.len()as i64*15;
+                        if !decode_complete{quality-=200}
+                        let complete=file_complete&&decode_complete;
+                        if best_hit.as_ref().map(|x|quality>x.0).unwrap_or(true){
+                            best_hit=Some((quality,label.clone(),ext.to_string(),mime.to_string(),carved,offset,chain.clone(),complete,decoded.len()));
                         }
-                        break;
                     }
                 }
+            }
+            if let Some((quality,label,ext,mime,carved,offset,chain,complete,decoded_len))=best_hit{
+                let mut strategy=label.clone();
+                if !chain.is_empty(){strategy.push('_');strategy.push_str(&chain.join("_"))}
+                let clean_strategy=strategy.chars().map(|c|if c.is_ascii_alphanumeric()||c=='_'{c}else{'_'}).take(56).collect::<String>();
+                let name=format!("icmp_covert_{}_{}.{}",src.replace('.',"_"),clean_strategy,ext);
+                let dedupe_key=(carved.len(),carved.iter().take(32).copied().collect::<Vec<u8>>(),carved.iter().rev().take(32).copied().collect::<Vec<u8>>());
+                let duplicate=!seen_icmp_carves.insert(dedupe_key);
+                if !duplicate{
+                    if let Ok(_a)=db.store_file_artifact(session_id,"covert_file",&name,Some(&mime),&carved,serde_json::json!({"src":src,"dst":dst,"strategy":label,"decode_chain":chain,"magic_offset":offset,"complete":complete,"quality":quality,"decoded_bytes":decoded_len})){
+                        carved_name=Some(name);
+                    }
+                }
+                carving_info=json!({"strategy":label,"decode_chain":chain,"magic_offset":offset,"complete":complete,"quality":quality,"decoded_bytes":decoded_len,"file_bytes":carved.len(),"mime":mime,"duplicate_of_earlier_flow":duplicate});
             }
             let mut decycled_info=json!(null);
             if let Some((period,phase,bytes))=decycled_single_byte_channel(&chunks){
@@ -627,7 +1130,22 @@ impl PcapAnalyzer for IcmpAnalyzer {
                 }
                 decycled_info=json!({"period":period,"phase":phase,"bytes":bytes.len(),"text":dtext.chars().take(1000).collect::<String>(),"artifact":artifact});
             }
-            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"carved_file":carved_name,"decycled_single_byte":decycled_info,"entropy":shannon_entropy(&data)}));
+            reassembled.push(json!({"src":src,"dst":dst,"bytes":data.len(),"text":text.chars().take(2000).collect::<String>(),"hexish_decode":hex_decoded,"carved_file":carved_name,"carving":carving_info,"decycled_single_byte":decycled_info,"entropy":shannon_entropy(&data)}));
+        }
+        let mut timing_channels=Vec::new();
+        for ((src,dst),events) in &timing_flows{
+            for (mode,bytes,printable) in icmp_ascii_timing_candidates(events){
+                let text=String::from_utf8_lossy(&bytes).to_string();
+                let flagish=match (text.find('{'),text.find('}')){(Some(open),Some(close))=>open>=3&&close>open&&text[..open].chars().all(|c|c.is_ascii_alphanumeric()||c=='_'),_=>false};
+                let distinct=bytes.iter().collect::<std::collections::BTreeSet<_>>().len();
+                if !flagish&&(printable<0.95||bytes.len()<16||distinct<4){continue}
+                let mut artifact=None;
+                let clean_src=src.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
+                let clean_dst=dst.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
+                let name=format!("icmp_{mode}_{clean_src}_{clean_dst}.txt");
+                artifact=db.store_file_artifact(session_id,"icmp_timing_text",&name,Some("text/plain"),&bytes,serde_json::json!({"src":src,"dst":dst,"mode":mode,"printable_ratio":printable})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                timing_channels.push(json!({"src":src,"dst":dst,"mode":mode,"bytes":bytes.len(),"printable_ratio":printable,"text":text.chars().take(1000).collect::<String>(),"artifact":artifact}));
+            }
         }
         let mut len_channels=Vec::new();
         for ((src,dst),lens) in &len_flows{
@@ -642,7 +1160,7 @@ impl PcapAnalyzer for IcmpAnalyzer {
             let text:String=all.iter().map(|b|if (32u8..=126u8).contains(b){*b as char}else{'.'}).collect();
             len_channels.push(json!({"src":src,"dst":dst,"channel":"icmp_payload_length","packets":lens.len(),"printable_prefix":prefix,"text":text}));
         }
-        Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len(),"len_channels":len_channels.len()}), json!({"packets":packets,"reassembled_flows":reassembled,"len_channels":len_channels})))
+        Ok(result("icmp", json!({"packets":packets.len(),"reassembled_flows":reassembled.len(),"len_channels":len_channels.len(),"timing_channels":timing_channels.len()}), json!({"packets":packets,"reassembled_flows":reassembled,"len_channels":len_channels,"timing_channels":timing_channels})))
     }
 }
 
@@ -672,7 +1190,7 @@ impl PcapAnalyzer for IpDefragAnalyzer {
             let _=(sport,dport);
             groups.entry(key).or_default().push(Frag{offset,data:payload,first,hlen});
         }
-        let flag_re=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+        let flag_re=regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[^{}]{4,256}\}").unwrap();
         let mut out=Vec::new();let mut saved=0usize;
         for (key,frags) in &groups{
             if frags.len()<2{continue}
@@ -931,7 +1449,7 @@ struct FlagsAnalyzer;
 impl PcapAnalyzer for FlagsAnalyzer {
     fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"flags", name:"Flag 检测", group:AnalyzerGroup::Files, description:"常见 flag{...} 格式直接扫描", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
-        let re = regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\}").unwrap();
+        let re = regex::bytes::Regex::new(r"(?i:\b[a-z0-9_]*(?:ctf|flag|key)\{[^{}]{4,256}\})|\b[A-Z][A-Z0-9_]{2,32}\{[^{}]{4,256}\}").unwrap();
         let payloads = db.payloads(session_id)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut flags = Vec::new();
@@ -967,9 +1485,20 @@ impl PcapAnalyzer for FlagsAnalyzer {
         // encoded-flag layer: base64/hex tokens in payloads decoded then rescanned
         use base64::Engine;
         let b64re=regex::bytes::Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").unwrap();
-        let hexre=regex::bytes::Regex::new(r"(?:[0-9a-fA-F]{2}){10,}").unwrap();
-        let _=hexre;
+        let hexre=regex::bytes::Regex::new(r"[0-9a-fA-F]{20,}").unwrap();
         for payload in payloads.iter(){
+            for m in hexre.find_iter(payload){
+                let tok=m.as_bytes();
+                if tok.len()>2000{continue}
+                let usable=if tok.len()%2==0{tok}else{&tok[..tok.len()-1]};
+                if let Ok(decoded)=hex::decode(usable){
+                    for fm in re.find_iter(&decoded){
+                        let value=String::from_utf8_lossy(fm.as_bytes()).to_string();
+                        if css_check(&value){continue}
+                        if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"hex","token":String::from_utf8_lossy(tok).chars().take(80).collect::<String>()}))}
+                    }
+                }
+            }
             for m in b64re.find_iter(payload){
                 let tok=m.as_bytes();
                 if tok.len()>400{continue}
@@ -985,5 +1514,42 @@ impl PcapAnalyzer for FlagsAnalyzer {
             }
         }
         Ok(result("flags", json!({"flags":flags.len()}), json!({"flags":flags})))
+    }
+}
+
+#[cfg(test)]
+mod icmp_helper_tests {
+    use super::*;
+
+    #[test]
+    fn lenient_base64_accepts_truncated_final_quantum() {
+        use base64::Engine;
+        let raw=b"\x1f\x8b\x08\x08partial-gzip";
+        let encoded=base64::engine::general_purpose::STANDARD.encode(raw);
+        let truncated=&encoded[..encoded.len()-1];
+        let decoded=icmp_base64_lenient(truncated.as_bytes()).unwrap();
+        assert!(decoded.len()>=raw.len()-1);
+        assert_eq!(&decoded[..8],&raw[..8]);
+    }
+
+    #[test]
+    fn png_structure_detects_complete_iend() {
+        let mut png=b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());png.extend_from_slice(b"IHDR");png.extend_from_slice(&[0;13]);png.extend_from_slice(&[0;4]);
+        png.extend_from_slice(&0u32.to_be_bytes());png.extend_from_slice(b"IEND");png.extend_from_slice(&[0;4]);
+        let (chunks,complete,end)=png_structure(&png,0);
+        assert_eq!(chunks,2);assert!(complete);assert_eq!(end,png.len());
+    }
+
+    #[test]
+    fn fixed_width_slice_candidate_is_generated() {
+        let chunks=(0..4).map(|i|{
+            let mut c=vec![0u8;40];
+            let chunkbytes:[u8;8]=if i==0{*b"\x89PNG\r\n\x1a\n"}else{[i as u8;8]};
+            c[16..24].copy_from_slice(&chunkbytes);
+            c
+        }).collect::<Vec<_>>();
+        let candidates=icmp_candidate_blobs(&chunks);
+        assert!(candidates.iter().any(|(label,blob)|label=="slice_off16_w8"&&blob.starts_with(b"\x89PNG\r\n\x1a\n")));
     }
 }

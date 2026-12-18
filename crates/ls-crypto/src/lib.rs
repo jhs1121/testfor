@@ -50,6 +50,16 @@ pub fn aes_ecb_decrypt(data:&[u8],key:&[u8])->Result<Vec<u8>>{
     match key.len(){16=>dec_blocks!(aes::Aes128),24=>dec_blocks!(aes::Aes192),32=>dec_blocks!(aes::Aes256),n=>Err(CoreError::InvalidInput(format!("unsupported AES key length {n}")))}
 }
 
+pub fn aes_gcm_decrypt(data:&[u8],key:&[u8],nonce:&[u8],aad:&[u8])->Result<Vec<u8>>{
+    use aes_gcm::aead::{Aead,Payload};
+    if nonce.len()!=12{return Err(CoreError::InvalidInput("AES-GCM nonce must be 12 bytes".into()))}
+    macro_rules! dec_gcm{($ty:ty)=>{{
+        let cipher=<$ty>::new_from_slice(key).map_err(|e|CoreError::InvalidInput(e.to_string()))?;
+        cipher.decrypt(aes_gcm::Nonce::from_slice(nonce),Payload{msg:data,aad}).map_err(|e|CoreError::Parse(e.to_string()))
+    }}}
+    match key.len(){16=>dec_gcm!(aes_gcm::Aes128Gcm),32=>dec_gcm!(aes_gcm::Aes256Gcm),n=>Err(CoreError::InvalidInput(format!("unsupported AES-GCM key length {n}")))}
+}
+
 fn unpad_pkcs7(data:&[u8])->Option<Vec<u8>>{let pad=*data.last()?as usize;if pad==0||pad>16||pad>data.len(){return None}if data[data.len()-pad..].iter().any(|b|*b as usize!=pad){return None}Some(data[..data.len()-pad].to_vec())}
 
 pub fn decrypt_shiro_rememberme(cookie:&str,key_text:&str)->Result<serde_json::Value>{

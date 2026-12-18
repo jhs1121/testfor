@@ -8,10 +8,11 @@
 - Tauri v2 桌面壳：最小可用界面，不追求复刻原 UI。
 - `ls-cli`：命令行和 MCP stdio 入口。
 - analyzer catalog：138 个 PCAP 分析模块全部注册（默认运行 136 个；overview/streams 为基础模块）。
-- 已实现深化协议：HTTP（含 chunked/gzip/multipart 上传提取）、FTP/EPSV、DNS、ICMP、SMTP、SMB2/NTLM、MQTT、WebSocket、MySQL、PostgreSQL、Redis、MongoDB、ARP、Kerberos（realm/principal/etype）、USB HID。
+- 已实现深化协议：HTTP（含 chunked/gzip/multipart 上传提取、跨连接 `206 Content-Range` 分片对象重组）、FTP/EPSV、DNS、ICMP、SMTP、SMB2/NTLM、MQTT、WebSocket、MySQL、PostgreSQL、Redis、MongoDB、ARP、Kerberos（realm/principal/etype）、USB HID。
+- CTF 深解码/跨流量关联：递归 ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16、PNG 文本元数据、JSON Base64/排序反转链；PNG RGB LSB、WAV 频率 nibble；跨 artifact/UDP/DNS 的 XOR key、三份额 XOR、缺失块 parity、AES-GCM 分片 key 自动关联解密。
 - PCAPNG 增强：解析 packet comment 与 Decryption Secrets Block（TLS keylog），支持 classic PCAP 正确 linktype。
 - 隧道/隐写检测：IPIP/GRE 统计；DNS 隧道子域名 hex/base32/base64 重组；IPv6-in-IPv6 FlowLabel 双字节 deflate 传输重组；TCP 小 payload 时序比特信道提取，均能落盘 artifact。
-- GTP/5G：GTP-U 内层 IP/流透视与文件 carving；递归识别多 TEID 畸形包，按时间提取内层攻击 TEID 并生成网鼎杯式十进制拼接 `wdflag{...}` 候选；支持 TEID 大端整数派生 AES-ECB key 的流量自动解密。
+- GTP/5G：GTP-U 内层 IPv4/IPv6 流透视与文件 carving（带 IP 长度一致性校验，避免把密文误判为内层 IP）；递归识别多 TEID 畸形包，按时间提取内层攻击 TEID 并生成网鼎杯式十进制拼接 `wdflag{...}` 候选；支持 TEID 大端整数派生 AES-ECB key 的流量自动解密。
 - WiFi：802.11/radiotap 解析，beacon/probe SSID、BSSID、信道、deauth 统计，WPA 四次握手 M1-M4 识别并标记可爆破对。
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z 列表与提取（ZIP 支持密码）。
@@ -170,11 +171,12 @@ target\debug\ls-cli.exe --op decode_text "{\"input\":\"aGVsbG8=\",\"encoding\":\
 8. MQTT/WebSocket/SMB/ICMP/USB/DNS/FTP/HTTP 等核心协议已经明显深化，但工业协议、无线、游戏/专有协议多数仍是识别和线索级实现。
 9. SMB3 完整链路已实现：密钥派生 + SMB2 Transform 消息纯 Rust AES-128-CCM 解密（`decrypt_smb2` operation，含 cargo 单元测试向量验证），可提取解密后的 SMB2 命令流和 CREATE/READ/WRITE 文件数据。
 10. Kerberos 票据 enc-part 已做 ASN.1 提取，TCP 88 分片重组已覆盖；游戏/医疗/部分无线协议多数仍是识别级。
-11. 已验证 linktype：Ethernet(1)、raw IP(101/228/229)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、Bluetooth HCI H4(187)/Linux Monitor(197)/H4-with-PHDR(201)、BLE LL(251/256)、usbmon(189/220)、USBPcap(249)。另支持 btsnoop(H1/H4/Linux Monitor) 和 Microsoft Network Monitor 1.x/2.x `.cap`。ICMP 隐写支持 echo 字节流重组+hex 嵌套解码+长度隐写通道+周期垃圾字节 decycling+loopback 成对去重（真实样本自动恢复 flag{5217a99f...}、zip 内 flag{053395a7...}、icmp5 长度通道 flag{a3eb9176...}、ACECTF{p1n6_0f_D347h}）。
+11. 已验证 linktype：Ethernet(1)、raw IP(101/228/229)、Linux cooked(113)、BSD loopback(0/108)、802.11/radiotap(105/127)、Bluetooth HCI H4(187)/Linux Monitor(197)/H4-with-PHDR(201)、BLE LL(251/256)、usbmon(189/220)、USBPcap(249)。另支持 btsnoop(H1/H4/Linux Monitor) 和 Microsoft Network Monitor 1.x/2.x `.cap`。ICMP 隐写支持 echo request/reply 二进制流重组+hex/base64/gzip 嵌套解码+长度隐写通道+周期垃圾字节 decycling+loopback 成对去重+定长包固定 offset/width 切片重组（真实样本自动恢复 flag{5217a99f...}、zip 内 flag{053395a7...}、icmp5 长度通道 flag{a3eb9176...}、ACECTF{p1n6_0f_D347h}；真实 HacktivityCon ICMP PNG、247CTF JPEG、UTCTF base64/gzip 截断 PNG 均已端到端落盘）。
 12. 侧信道隐写检测（covert_channel 模块）：IP id/TTL/TCP seq/ICMP checksum/ICMP id+seq 低字节通道与 ICMP echo 时序二进制通道，带自然噪声过滤（递增计数器/常量字段/长重复串）。命中为提示性质，需人工确认。
 13. DNS 隧道重组支持 hex/base32/base64 编码子域名，自动解码并落盘 artifact。
 14. HTTP 提取含 User-Agent/Content-Type/Referer/请求体，gzip 压缩请求体自动解压；协议关键词识别不受标准端口限制（如 12345 端口的 RDP mstshash）。
 15. ls-cli 支持 --evtx 子命令（真实 Windows Security.evtx 26867 条记录验证：进程创建/登录失败/账户变更事件提取）。
+16. MALOY PCAP 30 题基准（含 easiest/medium/hardest 全难度）release 全量验证：30/30 精确命中预期 flag、0 错误，单个抓包约 2–3 秒；覆盖多层 ZIP/Base85、HTTP Content-Range、PNG RGB LSB、WAV 频率 nibble、三份额 XOR、parity 缺块恢复和 AES-GCM 分片 key。
 11. 前端是最小工作流界面，不复刻 LovelySpark 原页面。
 
 ## 安全边界

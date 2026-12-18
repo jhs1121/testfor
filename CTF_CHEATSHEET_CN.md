@@ -17,13 +17,16 @@ target\release\lovelyspark-clone-app.exe
 | 题型特征 | 看哪里 |
 |---|---|
 | 任何题先看 | `flags` 模块（自动正则全盘扫描）、HTML 报告 Flags 区 |
-| ping/ICMP 隐写 | `icmp` 模块：echo 字节流重组、hex 嵌套解码、长度隐写通道、周期垃圾字节 decycling；`covert_channel` 补充 checksum/时序 |
+| ping/ICMP 隐写 | `icmp` 模块：echo request/reply 二进制流重组、hex/base64/gzip 嵌套解码、长度隐写通道、周期垃圾字节 decycling、定长包固定 offset/width 切片重组；`covert_channel` 补充 checksum/时序 |
 | DNS/IPv6/时序隧道 | `tunnel` 模块：DNS hex/base32/base64 子域名自动解码；IPv6 FlowLabel deflate 文件/聊天重组；TCP 小包时序比特流与 56-bit VM 指令帧提取落盘 |
-| 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘 |
+| 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘；HTTP `206 Content-Range` 分片对象跨流自动重组 |
+| 多层编码/嵌套包 | `flags` 深解码 postpass：ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16LE/BE、PNG tEXt/zTXt/iTXt、JSON Base64 值、JSON index/text 排序+反转链自动递归 |
+| 图片/音频隐写 | PNG RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；WAV 单音频率题按 `400+100*n Hz` 高/低 nibble 自动还原 |
+| 跨流量密码题 | `flags` 跨 artifact/UDP/DNS 关联：manifest hex key + Base64 密文 XOR、三份 Base64 shares XOR、缺失块 XOR parity 重建、Base64 key halves 校验 SHA-256 后 AES-GCM 解密 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
 | RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV 音频 artifact 直接可听；MPEG-TS 视频重组 .ts |
-| ICMP/字段藏图 | `icmp`+`covert_channel`：文件 magic 自动 carve 落盘（PNG/ZIP/EXE） |
+| ICMP/字段藏图 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片 |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
 | 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |

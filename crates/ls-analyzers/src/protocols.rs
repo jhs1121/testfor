@@ -236,7 +236,33 @@ impl PcapAnalyzer for UdpAnalyzer {
         let mut stmt=db.conn.prepare("SELECT coalesce(dport,sport,-1),count(*),sum(length(payload)) FROM packets WHERE session_id=?1 AND protocol='udp' GROUP BY 1 ORDER BY 2 DESC LIMIT 100").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok(json!({"port":r.get::<_,i64>(0)?,"packets":r.get::<_,i64>(1)?,"payload_bytes":r.get::<_,Option<i64>>(2)?}))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let mut ports=Vec::new();for r in rows{ports.push(r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?)}
-        Ok(result("udp",json!({"ports":ports.len()}),json!({"ports":ports})))
+        // UDP datagrams are self-contained: scan each payload for embedded zlib/gzip
+        // members (CTFs often use a small marker such as ZLIB\0 followed by deflate data).
+        let mut compressed=Vec::new();let mut seen=std::collections::BTreeSet::new();
+        if let Ok(mut ps)=db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='udp' AND length(payload)>=8"){
+            if let Ok(prow_iter)=ps.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Vec<u8>>(5)?))){
+                use std::io::Read;
+                for row in prow_iter{
+                    let Ok((pno,src,dst,sport,dport,payload))=row else{continue};
+                    for off in 0..payload.len().saturating_sub(2){
+                        let two=&payload[off..off+2];
+                        let gzip=two==b"\x1f\x8b";
+                        let zlib=!gzip&&two[0]&0x0f==8&&((two[0] as usize)*256+two[1] as usize)%31==0;
+                        if !gzip&&!zlib{continue}
+                        let mut out=Vec::new();
+                        let ok=if gzip{flate2::read::GzDecoder::new(&payload[off..]).read_to_end(&mut out).is_ok()}else{flate2::read::ZlibDecoder::new(&payload[off..]).read_to_end(&mut out).is_ok()};
+                        if !ok||out.len()<4||out.len()>4*1024*1024{continue}
+                        let key=(out.len(),out.iter().take(32).copied().collect::<Vec<u8>>());
+                        if !seen.insert(key){continue}
+                        let name=format!("udp_compressed_p{pno}.bin");
+                        let artifact=db.store_file_artifact(session_id,"udp_compressed",&name,Some("application/octet-stream"),&out,serde_json::json!({"packet_no":pno,"src":src,"dst":dst,"sport":sport,"dport":dport,"offset":off,"encoding":if gzip{"gzip"}else{"zlib"}})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                        compressed.push(json!({"packet_no":pno,"src":src,"dst":dst,"sport":sport,"dport":dport,"offset":off,"encoding":if gzip{"gzip"}else{"zlib"},"bytes":out.len(),"preview":lossy_preview(&out,160),"artifact":artifact}));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(result("udp",json!({"ports":ports.len(),"compressed_payloads":compressed.len()}),json!({"ports":ports,"compressed_payloads":compressed})))
     }
 }
 

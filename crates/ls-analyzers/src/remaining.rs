@@ -23,11 +23,18 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"http_objects",name:"HTTP 对象",group:AnalyzerGroup::Webapp,description:"从 HTTP 响应中按 Header/Content-Type/Content-Length 提取对象",default_enabled:true,heavy:true}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let streams=db.list_streams(session_id)?;let mut objects=Vec::new();
+        let mut range_parts:std::collections::BTreeMap<(String,String,usize),std::collections::BTreeMap<usize,Vec<u8>>>=std::collections::BTreeMap::new();
         if let Some(arr)=streams.as_array(){for s in arr{
             let sid=s["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
             let pa=s["port_a"].as_i64().unwrap_or(0);let pb=s["port_b"].as_i64().unwrap_or(0);
             let server_dir=if [80,8080,8000,8081,8888].contains(&(pa as u16)){0}else if [80,8080,8000,8081,8888].contains(&(pb as u16)){1}else{1};
             let mut resp=Vec::new();let mut reqdata=Vec::new();for (d,p) in chunks.iter(){if *d==server_dir{resp.extend_from_slice(p)}else{reqdata.extend_from_slice(p)}}
+            let reqtext=String::from_utf8_lossy(&reqdata).to_string();
+            let reqline=reqtext.lines().next().unwrap_or("");
+            let mut reqparts=reqline.split_whitespace();
+            let method=reqparts.next().unwrap_or("").to_ascii_uppercase();
+            let reqpath=reqparts.next().unwrap_or("").to_string();
+            let host=reqtext.lines().find_map(|l|if l.to_ascii_lowercase().starts_with("host:"){l[5..].trim().split(':').next().map(str::to_string)}else{None}).unwrap_or_default();
             for (filename,mime,body,field) in extract_multipart_uploads(&reqdata){
                 if body.len()>=2{
                     if let Ok(stored)=db.store_file_artifact(session_id,"http_upload",&filename,Some(&mime),&body,json!({"stream_id":sid,"field":field,"direction":"request"})){objects.push(stored)}
@@ -43,6 +50,15 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
                 let max_end=resp.len();let end=content_length.map(|l|header_end.saturating_add(l).min(max_end)).unwrap_or(max_end);
                 let raw_body=&resp[header_end..end];idx+=1;
                 let (body,transforms)=decode_http_transfer(&headers,raw_body);
+                if ["GET","HEAD"].contains(&method.as_str())&&!reqpath.is_empty(){
+                    if let Some((start,finish,total))=parse_content_range(&lower){
+                        let expected=finish.saturating_sub(start).saturating_add(1);
+                        if start<total&&total<=128*1024*1024&&!body.is_empty(){
+                            let piece=body.iter().take(expected).copied().collect::<Vec<_>>();
+                            range_parts.entry((host.clone(),reqpath.clone(),total)).or_default().insert(start,piece);
+                        }
+                    }
+                }
                 if body.len()>=16{
                     let ext=extension_for_mime(&mime);let name=format!("http_stream{}_{}.{}",sid,idx,ext);
                     if let Ok(stored)=db.store_file_artifact(session_id,"http_object",&name,Some(&mime),&body,json!({"stream_id":sid,"object_index":idx,"transforms":transforms})){objects.push(stored)}
@@ -50,11 +66,36 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
                 if end<=pos{break}pos=end;
             }
         }}
+        for ((host,path,total),parts) in range_parts.iter(){
+            if *total==0||*total>128*1024*1024{continue}
+            let mut joined=vec![0u8;*total];let mut filled=vec![false;*total];
+            for (start,piece) in parts.iter(){
+                for (i,b) in piece.iter().enumerate(){
+                    let pos=start+i;if pos>=*total{break}
+                    joined[pos]=*b;filled[pos]=true;
+                }
+            }
+            let covered=filled.iter().filter(|x|**x).count();
+            if covered==*total{
+                let clean=path.rsplit('/').next().unwrap_or("object").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).collect::<String>();
+                let name=format!("http_range_joined_{}",if clean.is_empty(){"object".into()}else{clean});
+                if let Ok(stored)=db.store_file_artifact(session_id,"http_object",&name,Some("application/octet-stream"),&joined,json!({"content_range_joined":true,"host":host,"path":path,"total":total,"parts":parts.len()})){objects.push(stored)}
+            }
+        }
         Ok(result("http_objects",json!({"objects":objects.len()}),json!({"objects":objects})))
     }
 }
 fn extension_for_mime(m:&str)->&'static str{match m{"text/html"=>"html","text/plain"=>"txt","application/json"=>"json","image/png"=>"png","image/jpeg"=>"jpg","application/zip"=>"zip","application/pdf"=>"pdf",_=>"bin"}}
 fn find_subslice(hay:&[u8],needle:&[u8])->Option<usize>{hay.windows(needle.len()).position(|w|w==needle)}
+
+fn parse_content_range(headers_lower:&str)->Option<(usize,usize,usize)>{
+    let line=headers_lower.lines().find_map(|l|l.strip_prefix("content-range:"))?.trim();
+    let spec=line.strip_prefix("bytes ")?;
+    let (range,total_s)=spec.split_once('/')?;
+    let total=total_s.trim().parse::<usize>().ok()?;
+    let (start_s,end_s)=range.split_once('-')?;
+    Some((start_s.trim().parse().ok()?,end_s.trim().parse().ok()?,total))
+}
 
 
 fn base32_decode(input:&str)->Option<Vec<u8>>{
@@ -144,14 +185,14 @@ impl PcapAnalyzer for TunnelAnalyzer{
                     if let Some(bytes)=base32_decode(&joined){
                         // sanity: decoded should be shorter than encoded and have some printable or known magic
                         let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
-                        let magic=bytes.starts_with(b"PK")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||bytes.starts_with(b"ELF")||pr>0.6;
+                        let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||bytes.starts_with(b"ELF")||pr>0.6;
                         if magic{decoded=Some(bytes);encoding=json!("base32")}
                     }
                 }
                 if decoded.is_none(){
                     if let Some(bytes)=base64url_decode(&joined){
                         let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
-                        let magic=bytes.starts_with(b"PK")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||pr>0.6;
+                        let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||pr>0.6;
                         if magic{decoded=Some(bytes);encoding=json!("base64")}
                     }
                 }
