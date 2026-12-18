@@ -556,10 +556,11 @@ fn parse_transport(data: &[u8], proto: u8, src: String, dst: String) -> Result<P
             p.sport = Some(u16::from_be_bytes(data[0..2].try_into().unwrap()));
             p.dport = Some(u16::from_be_bytes(data[2..4].try_into().unwrap()));
             p.tcp_seq = Some(u32::from_be_bytes(data[4..8].try_into().unwrap()));
+            let tcp_ack=u32::from_be_bytes(data[8..12].try_into().unwrap());
             let off = ((data[12] >> 4) as usize) * 4;
             p.tcp_flags = Some(data[13]);
             p.payload = if data.len() > off { data[off..].to_vec() } else { Vec::new() };
-            p.summary = json!({"transport":"tcp","payload_len":p.payload.len(),"flags":p.tcp_flags});
+            p.summary = json!({"transport":"tcp","payload_len":p.payload.len(),"flags":p.tcp_flags,"tcp_ack":tcp_ack});
         }
         17 => {
             if data.len() < 8 { return Err(CoreError::Parse("short udp".into())); }

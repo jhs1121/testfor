@@ -21,16 +21,17 @@ target\release\lovelyspark-clone-app.exe
 | DNS/IPv6/时序隧道 | `tunnel` 模块：DNS hex/base32/base64 子域名自动解码；IPv6 FlowLabel deflate 文件/聊天重组；TCP 小包时序比特流与 56-bit VM 指令帧提取落盘 |
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘；HTTP `206 Content-Range` 分片对象跨流自动重组 |
 | 多层编码/嵌套包 | `flags` 深解码 postpass：ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16LE/BE、PNG tEXt/zTXt/iTXt、JSON Base64 值、JSON index/text 排序+反转链自动递归 |
-| 图片/音频隐写 | PNG RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；WAV 单音频率题按 `400+100*n Hz` 高/低 nibble 自动还原 |
+| 图片/音频隐写 | PNG/JPEG/BMP RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；bit0/bit1 R/G/B bitplane、翻转/旋转变体自动落盘；损坏 PNG 按 scanline 结构+IHDR CRC 爆破宽高；WAV 支持频率 nibble、LSB、DTMF、Morse，并导出频谱图 BMP；真实 HacktivityCon Morse/red0 bitplane 样本已验证 |
 | 跨流量密码题 | `flags` 跨 artifact/UDP/DNS 关联：manifest hex key + Base64 密文 XOR、三份 Base64 shares XOR、缺失块 XOR parity 重建、Base64 key halves 校验 SHA-256 后 AES-GCM 解密 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
-| RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV 音频 artifact 直接可听；MPEG-TS 视频重组 .ts |
+| RTP/VoIP 语音题 | `rtp` 模块：G.711 自动解码 WAV；MPEG-TS 重组 .ts；SDP `rtpmap` 识别动态 H264/Opus，H264 FU-A/STAP-A 重组 Annex-B `.h264`，Opus 封装 `.ogg` |
 | ICMP/字段藏图 | `icmp`：普通拼接、echo reply 二进制、固定 offset/width 切片（如 HacktivityCon `pkt[58:74]` 类）自动多策略评分，PNG/JPEG/ZIP/PDF/EXE 落盘；base64/gzip 截断流也尽量恢复部分图片 |
 | IP 分片重组 | `ip_defrag` 模块：按 ip_id 自动重组,扫 flag+carve 文件 |
+| 文件拼接/假加密/内嵌文件 | 数字 artifact `1,2,3` 自动按序拼接；缺失 `PK` 头修复；串联 ZIP 拆 prefix/后续嵌入包；JPG 尾嵌 PNG/ZIP/EXE/PDF/7z/RAR carving；网鼎杯 misc04 风格链已在合成样本端到端验证 |
 | 5G/核心网 GTP | `gtp` 模块：隧道内层流量透视、inner hosts、内层 flag/文件提取；多 TEID 畸形包识别，内层攻击 TEID 自动按时间转十进制拼接出 `wdflag{...}` 候选；TEID 派生 AES-ECB key 自动尝试解密并落盘明文 |
 | WiFi 握手 | `crack_wpa` op：内置 PBKDF2 字典爆破；或 `export_wifi_handshake` 导 hashcat |
-| 加密压缩包 | `crack_zip` op：传 db+session_id 自动收割本抓包密码候选（FTP PASS/HTTP表单/文件名），ZipCrypto+WinZipAES |
+| 加密压缩包 | `archive_recovery`/`crack_zip`：收割 FTP PASS/HTTP 表单/文件名/注释/`pass****` 掩码候选，四位数字掩码最多 10k 自动爆破；ZIP 伪加密 bit 自动清除，RAR/7z 密码提取；残留 ZipCrypto 导出 bkcrack known-plaintext 工作流 JSON |
 | USB 键盘 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声，decoded keys 落盘 |
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
@@ -40,7 +41,7 @@ target\release\lovelyspark-clone-app.exe
 | Kerberos | `kerberos` 模块：TCP 88 跨分片重组，kerberoast hashcat 格式自动出 |
 | NTLM | `export_ntlm_hashcat`：hashcat 5600 直接喂 |
 | 工控协议 | `modbus`/`s7`/`iec104`：功能码/寄存器/控制命令解析 |
-| 隐写侧信道 | `covert_channel`：IPid/TTL/TCPseq/ICMP checksum/时序 |
+| 隐写侧信道 | `covert_channel`：IPid/TTL/TCP seq+ack/ICMP checksum+id+timestamp 低位/时序，自动 MSB/LSB/反相解码并 carving 文件 |
 | Windows 日志 | `ls-cli --evtx 日志.evtx` |
 | 文本日志 | `ls-cli --log 日志.log` |
 

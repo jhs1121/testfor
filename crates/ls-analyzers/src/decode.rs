@@ -434,7 +434,7 @@ fn decode_png_pixels(b:&[u8])->Option<(usize,usize,usize,Vec<u8>)>{
     if rowlen==0||height>20000{return None}
     let mut comp=Vec::new();
     if flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut comp).is_err(){return None}
-    if comp.len()<height*(rowlen+1){return None}
+    if comp.len()!=height*(rowlen+1){return None}
     let mut out=vec![0u8;height*rowlen];
     for y in 0..height{
         let filter=comp[y*(rowlen+1)];
@@ -455,6 +455,70 @@ fn decode_png_pixels(b:&[u8])->Option<(usize,usize,usize,Vec<u8>)>{
         }
     }
     Some((width,height,bpp,out))
+}
+
+fn crc32_png(data:&[u8])->u32{
+    let mut crc=0xffff_ffffu32;
+    for b in data{
+        crc^=*b as u32;
+        for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xedb8_8320}else{crc>>1}}
+    }
+    !crc
+}
+
+fn png_write_chunk(out:&mut Vec<u8>,typ:&[u8;4],data:&[u8]){
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(typ);out.extend_from_slice(data);
+    let mut crcdata=typ.to_vec();crcdata.extend_from_slice(data);
+    out.extend_from_slice(&crc32_png(&crcdata).to_be_bytes());
+}
+
+pub(crate) fn png_dimension_candidates(b:&[u8],max_candidates:usize)->Vec<(usize,usize,Vec<u8>)>{
+    use std::io::Read;
+    if b.len()<16||b[..8]!=*b"\x89PNG\r\n\x1a\n"{return Vec::new()}
+    let mut pos=8usize;let mut ihdr=None;let mut ihdr_crc=None;let mut idat=Vec::new();
+    while pos+12<=b.len(){
+        let len=u32::from_be_bytes([b[pos],b[pos+1],b[pos+2],b[pos+3]]) as usize;
+        let typ=&b[pos+4..pos+8];let start=pos+8;
+        if len>64*1024*1024||start+len>b.len(){break}
+        let data=&b[start..start+len];
+        if typ==b"IHDR"&&len>=13{ihdr=Some(data[..13].to_vec());if start+len+4<=b.len(){ihdr_crc=Some(u32::from_be_bytes([b[start+len],b[start+len+1],b[start+len+2],b[start+len+3]]))}}else if typ==b"IDAT"{idat.extend_from_slice(data)}
+        pos=start+len+4;if typ==b"IEND"{break}
+    }
+    let Some(ihdr)=ihdr else{return Vec::new()};
+    if idat.is_empty()||ihdr[8]!=8{return Vec::new()}
+    let bpp=match ihdr[9]{0=>1usize,2=>3,4=>2,6=>4,_=>return Vec::new()};
+    let orig_w=u32::from_be_bytes([ihdr[0],ihdr[1],ihdr[2],ihdr[3]]) as usize;
+    let orig_h=u32::from_be_bytes([ihdr[4],ihdr[5],ihdr[6],ihdr[7]]) as usize;
+    if decode_png_pixels(b).is_some(){return Vec::new()}
+    let mut raw=Vec::new();
+    if flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).is_err()||raw.is_empty(){return Vec::new()}
+    let mut candidates=Vec::new();
+    for h in 1..=raw.len().min(4096){
+        if raw.len()%h!=0{continue}
+        let stride=raw.len()/h;
+        if stride<=1||(stride-1)%bpp!=0{continue}
+        let w=(stride-1)/bpp;
+        if w==0||w>8192||(w==orig_w&&h==orig_h){continue}
+        if (0..h).all(|y|raw[y*stride]<=4){
+            let mut newihdr=ihdr.clone();
+            newihdr[..4].copy_from_slice(&(w as u32).to_be_bytes());
+            newihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+            let mut png=b"\x89PNG\r\n\x1a\n".to_vec();
+            png_write_chunk(&mut png,b"IHDR",&newihdr);
+            png_write_chunk(&mut png,b"IDAT",&idat);
+            png_write_chunk(&mut png,b"IEND",b"");
+            let mut crcdata=b"IHDR".to_vec();crcdata.extend_from_slice(&newihdr);
+            let crc_ok=ihdr_crc==Some(crc32_png(&crcdata));
+            candidates.push((w,h,png,crc_ok));
+        }
+    }
+    candidates.sort_by_key(|(w,h,_,crc_ok)|{
+        let aspect=(*w as f64/(*h).max(1) as f64).ln().abs();
+        (if *crc_ok{0}else{10_000})+(aspect*100.0) as i64 - if *h==orig_h||*w==orig_w{25}else{0}
+    });
+    candidates.truncate(max_candidates);
+    candidates.into_iter().map(|(w,h,png,_)|(w,h,png)).collect()
 }
 
 fn try_png_lsb(b:&[u8])->Option<Vec<u8>>{
@@ -484,6 +548,280 @@ fn try_png_lsb(b:&[u8])->Option<Vec<u8>>{
         }
     }
     best.map(|(_,v)|v)
+}
+
+fn compressed_or_flag_score(data:&[u8],length_prefixed:bool)->i64{
+    if data.is_empty(){return 0}
+    let mut score=(printable_ratio(data)*20.0) as i64;
+    if flag_hit(data).is_some(){score+=100}
+    if crate::detect_file_magic_pub(data).is_some(){score+=30}
+    if data.starts_with(b"\x78\x01")||data.starts_with(b"\x78\x9c")||data.starts_with(b"\x78\xda")||data.starts_with(b"\x1f\x8b"){score+=40}
+    if length_prefixed{score+=12}
+    score
+}
+
+fn collect_lsb_bytes(samples:&[u8],step:usize,channels:&[usize],plane:u8,msb_first:bool,max_bits:usize)->Vec<u8>{
+    let mut out=Vec::new();let mut acc=0u8;let mut nbits=0u8;let mut used=0usize;
+    'outer: for px in samples.chunks_exact(step){
+        for ch in channels{
+            if *ch>=px.len(){continue}
+            let bit=(px[*ch]>>plane)&1;
+            if msb_first{acc=(acc<<1)|bit}else{acc|=bit<<nbits}
+            nbits+=1;used+=1;
+            if nbits==8{out.push(acc);acc=0;nbits=0}
+            if used>=max_bits{break 'outer}
+        }
+    }
+    out
+}
+
+fn score_lsb_variants(bits:Vec<u8>)->Option<(i64,Vec<u8>)>{
+    if bits.len()<16{return None}
+    let mut best:Option<(i64,Vec<u8>)>=None;
+    for be in [true,false]{
+        let n=if be{u32::from_be_bytes([bits[0],bits[1],bits[2],bits[3]])}else{u32::from_le_bytes([bits[0],bits[1],bits[2],bits[3]])} as usize;
+        if n>=4&&n<=bits.len().saturating_sub(4)&&n<=1024*1024{
+            let payload=bits[4..4+n].to_vec();
+            let score=compressed_or_flag_score(&payload,true);
+            if best.as_ref().map(|(s,_)|score>*s).unwrap_or(true){best=Some((score,payload))}
+        }
+    }
+    let raw_len=bits.len().min(512*1024);
+    let raw=bits[..raw_len].to_vec();
+    let score=compressed_or_flag_score(&raw,false)-8;
+    if best.as_ref().map(|(s,_)|score>*s).unwrap_or(true){best=Some((score,raw))}
+    best.filter(|(score,_)|*score>=25)
+}
+
+fn try_image_lsb(b:&[u8])->Option<Vec<u8>>{
+    if !(b.starts_with(b"\x89PNG\r\n\x1a\n")||b.starts_with(b"\xff\xd8\xff")||b.starts_with(b"BM")){return None}
+    let img=image::load_from_memory(b).ok()?;
+    let (w,h)=(img.width(),img.height());
+    if w==0||h==0||w as usize*h as usize>8_000_000{return None}
+    let rgb=img.to_rgb8().into_raw();
+    let rgba=img.to_rgba8().into_raw();
+    let mut best:Option<(i64,Vec<u8>)>=None;
+    let channel_sets:[[usize;4];5]=[[0,1,2,99],[0,99,99,99],[1,99,99,99],[2,99,99,99],[0,1,2,3]];
+    for (bpp,pixels) in [(3usize,rgb),(4usize,rgba)]{
+        for plane in 0u8..2{
+            for set in channel_sets{
+                let channels=set.iter().copied().filter(|x|*x<4&&*x<bpp).collect::<Vec<_>>();
+                if channels.is_empty(){continue}
+                for msb in [true,false]{
+                    let bits=collect_lsb_bytes(&pixels,bpp,&channels,plane,msb,2_000_000);
+                    if let Some((score,payload))=score_lsb_variants(bits){
+                        if best.as_ref().map(|(s,_)|score>*s).unwrap_or(true){best=Some((score,payload))}
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_,v)|v)
+}
+
+fn decode_wav_pcm(b:&[u8])->Option<(u32,Vec<i16>)>{
+    if b.len()<64||&b[..4]!=b"RIFF"||&b[8..12]!=b"WAVE"{return None}
+    let mut pos=12usize;let mut rate=0u32;let mut channels=1u16;let mut bits=16u16;let mut samples:Vec<i16>=Vec::new();
+    while pos+8<=b.len(){
+        let len=u32::from_le_bytes([b[pos+4],b[pos+5],b[pos+6],b[pos+7]]) as usize;
+        let start=pos+8;if start+len>b.len(){break}
+        if &b[pos..pos+4]==b"fmt "&&len>=16{
+            channels=u16::from_le_bytes([b[start+2],b[start+3]]);
+            rate=u32::from_le_bytes([b[start+4],b[start+5],b[start+6],b[start+7]]);
+            bits=u16::from_le_bytes([b[start+14],b[start+15]]);
+        }else if &b[pos..pos+4]==b"data"{
+            if bits==16{
+                samples=b[start..start+len].chunks_exact(2).step_by(channels.max(1) as usize).map(|x|i16::from_le_bytes([x[0],x[1]])).collect();
+            }else if bits==8{
+                samples=b[start..start+len].iter().step_by(channels.max(1) as usize).map(|x|((*x as i16)-128)*256).collect();
+            }
+        }
+        pos=start+len+(len&1);
+    }
+    if rate<1000||samples.len()<200{None}else{Some((rate,samples))}
+}
+
+fn try_wav_lsb(b:&[u8])->Option<Vec<u8>>{
+    let (_rate,samples)=decode_wav_pcm(b)?;
+    let mut best:Option<(i64,Vec<u8>)>=None;
+    let bytes=samples.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+    let lowbytes=samples.iter().map(|x|(x&0xff) as u8).collect::<Vec<_>>();
+    for data in [bytes,lowbytes]{
+        for step in [1usize,2]{
+            for plane in 0u8..2{
+                for msb in [true,false]{
+                    let bits=collect_lsb_bytes(&data,step,&[0],plane,msb,2_000_000);
+                    if let Some((score,payload))=score_lsb_variants(bits){
+                        if best.as_ref().map(|(s,_)|score>*s).unwrap_or(true){best=Some((score,payload))}
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_,v)|v)
+}
+
+fn goertzel_power(seg:&[i16],rate:u32,freq:f64)->f64{
+    let w=2.0*std::f64::consts::PI*freq/rate as f64;
+    let coeff=2.0*w.cos();
+    let mut q0=0f64;let mut q1=0f64;let mut q2=0f64;
+    for x in seg{q0=coeff*q1-q2+*x as f64;q2=q1;q1=q0}
+    q1*q1+q2*q2-coeff*q1*q2
+}
+
+fn wav_activity_segments(samples:&[i16],rate:u32,frames_per_sec:usize)->Vec<(usize,usize,bool)>{
+    let frame=(rate as usize/frames_per_sec).max(1);
+    let count=samples.len()/frame;
+    if count<4{return Vec::new()}
+    let mut rms=Vec::with_capacity(count);
+    for i in 0..count{
+        let seg=&samples[i*frame..(i+1)*frame];
+        let v=(seg.iter().map(|x|(*x as f64)*(*x as f64)).sum::<f64>()/seg.len() as f64).sqrt();
+        rms.push(v);
+    }
+    let max=rms.iter().copied().fold(0f64,f64::max);
+    if max<100.0{return Vec::new()}
+    let threshold=(max*0.18).max(30.0);
+    let active=rms.iter().map(|v|*v>threshold).collect::<Vec<_>>();
+    let mut out=Vec::new();let mut i=0usize;
+    while i<count{
+        let state=active[i];let start=i;
+        while i<count&&active[i]==state{i+=1}
+        out.push((start*frame,i*frame,state));
+    }
+    out
+}
+
+fn try_wav_dtmf(b:&[u8])->Option<Vec<u8>>{
+    let (rate,samples)=decode_wav_pcm(b)?;
+    let segments=wav_activity_segments(&samples,rate,50);
+    let lows=[697.0,770.0,852.0,941.0];let highs=[1209.0,1336.0,1477.0,1633.0];
+    let keys=[b'1',b'2',b'3',b'A',b'4',b'5',b'6',b'B',b'7',b'8',b'9',b'C',b'*',b'0',b'#',b'D'];
+    let mut out=Vec::new();let mut confident=0usize;
+    for (start,end,active) in segments{
+        if !active||end-start<(rate as usize/35).max(80){continue}
+        let seg=&samples[start..end];
+        let mut lp=lows.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
+        let mut hp=highs.iter().map(|f|goertzel_power(seg,rate,*f)).collect::<Vec<_>>();
+        fn top2(p:&mut Vec<f64>)->(usize,f64,f64){
+            let mut idx=(0..p.len()).collect::<Vec<_>>();idx.sort_by(|a,b|p[*b].partial_cmp(&p[*a]).unwrap_or(std::cmp::Ordering::Equal));
+            (idx[0],p[idx[0]],p[idx[1]])
+        }
+        let (li,l1,l2)=top2(&mut lp);let (hi,h1,h2)=top2(&mut hp);
+        if l1>l2*1.5&&h1>h2*1.5{confident+=1;out.push(keys[li*4+hi])}
+    }
+    if out.len()>=4&&confident*3>=out.len()*2{Some(out)}else{None}
+}
+
+fn morse_lookup(code:&str)->Option<char>{
+    Some(match code{
+        ".-"=>'A',"-..."=>'B',"-.-."=>'C',"-.."=> 'D',"."=>'E',"..-."=>'F',"--."=>'G',"...."=>'H',".."=> 'I',".---"=>'J',"-.-"=>'K',".-.."=> 'L',"--"=> 'M',"-."=>'N',"---"=>'O',".--."=>'P',"--.-"=>'Q',".-."=>'R',"..."=>'S',"-"=> 'T',"..-"=>'U',"...-"=>'V',".--"=>'W',"-..-"=>'X',"-.--"=>'Y',"--.."=> 'Z',
+        "-----"=>'0',".----"=>'1',"..---"=>'2',"...--"=>'3',"....-"=>'4',"....."=>'5',"-...."=>'6',"--..."=>'7',"---.."=>'8',"----."=>'9',
+        _=>return None
+    })
+}
+
+fn try_wav_morse(b:&[u8])->Option<Vec<u8>>{
+    let (rate,samples)=decode_wav_pcm(b)?;
+    let segments=wav_activity_segments(&samples,rate,100);
+    let active=segments.iter().filter(|x|x.2).map(|x|(x.1-x.0)*1000/rate as usize).filter(|x|*x>=5).collect::<Vec<_>>();
+    if active.len()<4{return None}
+    let unit=active.iter().copied().min().unwrap_or(0).max(5);
+    if unit>250{return None}
+    let mut out=String::new();let mut cur=String::new();let mut letters=0usize;
+    for (start,end,is_on) in segments{
+        let dur=(end-start)*1000/rate as usize;
+        if is_on{
+            if dur<=unit*2{cur.push('.')}else{cur.push('-')}
+        }else if dur>=unit*5{
+            if let Some(ch)=morse_lookup(&cur){out.push(ch);letters+=1}
+            cur.clear();out.push(' ');
+        }else if dur>=unit*2{
+            if let Some(ch)=morse_lookup(&cur){out.push(ch);letters+=1}
+            cur.clear();
+        }
+    }
+    if let Some(ch)=morse_lookup(&cur){out.push(ch);letters+=1}
+    if letters>=4{Some(out.trim().as_bytes().to_vec())}else{None}
+}
+
+fn fft_inplace(re:&mut [f64],im:&mut [f64]){
+    let n=re.len();if n<=1{return}
+    let mut j=0usize;
+    for i in 1..n{
+        let mut bit=n>>1;
+        while j&bit!=0{j^=bit;bit>>=1}
+        j^=bit;
+        if i<j{re.swap(i,j);im.swap(i,j)}
+    }
+    let mut len=2usize;
+    while len<=n{
+        let ang=-2.0*std::f64::consts::PI/len as f64;
+        let wr=ang.cos();let wi=ang.sin();
+        for i in (0..n).step_by(len){
+            let mut cr=1.0;let mut ci=0.0;
+            for k in 0..len/2{
+                let ur=re[i+k];let ui=im[i+k];
+                let vr=re[i+k+len/2]*cr-im[i+k+len/2]*ci;
+                let vi=re[i+k+len/2]*ci+im[i+k+len/2]*cr;
+                re[i+k]=ur+vr;im[i+k]=ui+vi;
+                re[i+k+len/2]=ur-vr;im[i+k+len/2]=ui-vi;
+                let ncr=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=ncr;
+            }
+        }
+        len*=2;
+    }
+}
+
+fn bmp24(width:usize,height:usize,rgb:&[u8])->Option<Vec<u8>>{
+    if rgb.len()<width*height*3{return None}
+    let row_bytes=width*3;let stride=(row_bytes+3)&!3;let img_len=stride*height;let file_len=54+img_len;
+    let mut out=Vec::with_capacity(file_len);
+    out.extend_from_slice(b"BM");out.extend_from_slice(&(file_len as u32).to_le_bytes());out.extend_from_slice(&[0;4]);out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());out.extend_from_slice(&(width as i32).to_le_bytes());out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());out.extend_from_slice(&24u16.to_le_bytes());out.extend_from_slice(&[0;4]);out.extend_from_slice(&(img_len as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());out.extend_from_slice(&2835i32.to_le_bytes());out.extend_from_slice(&[0;8]);
+    for y in (0..height).rev(){
+        let mut row=Vec::with_capacity(stride);
+        for x in 0..width{
+            let pos=(y*width+x)*3;
+            row.push(rgb[pos+2]);row.push(rgb[pos+1]);row.push(rgb[pos]);
+        }
+        row.resize(stride,0);out.extend_from_slice(&row);
+    }
+    Some(out)
+}
+
+pub(crate) fn wav_spectrogram_bmp(b:&[u8],width:usize,height:usize)->Option<Vec<u8>>{
+    let (_rate,samples)=decode_wav_pcm(b)?;
+    if samples.len()<512||width<64||height<32{return None}
+    let nfft=256usize;let bins=nfft/2;let width=width.min(1024);let height=height.min(512);
+    let mut mags=vec![0f64;width*bins];let mut maxv=0f64;
+    for x in 0..width{
+        let start=x*(samples.len().saturating_sub(nfft))/width.max(1);
+        if start+nfft>samples.len(){break}
+        let mut re=vec![0f64;nfft];let mut im=vec![0f64;nfft];
+        for i in 0..nfft{
+            let win=0.54-0.46*(2.0*std::f64::consts::PI*i as f64/(nfft-1) as f64).cos();
+            re[i]=samples[start+i] as f64*win;
+        }
+        fft_inplace(&mut re,&mut im);
+        for k in 0..bins{
+            let mag=(re[k]*re[k]+im[k]*im[k]).sqrt().ln_1p();
+            mags[x*bins+k]=mag;if mag>maxv{maxv=mag}
+        }
+    }
+    if maxv<=0.0{return None}
+    let mut rgb=vec![0u8;width*height*3];
+    for y in 0..height{
+        let bin=(height-1-y)*bins/height;
+        for x in 0..width{
+            let v=(mags[x*bins+bin]/maxv*255.0) as u8;
+            let pos=(y*width+x)*3;
+            rgb[pos]=v;rgb[pos+1]=(v as u16*2).min(255) as u8;rgb[pos+2]=255u8.saturating_sub(v/2);
+        }
+    }
+    bmp24(width,height,&rgb)
 }
 
 fn try_wav_tone_nibbles(b:&[u8])->Option<Vec<u8>>{
@@ -655,7 +993,13 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         nodes+=1;
         if budget == 0 { break }
         budget -= 1;
-        let pr = printable_ratio(&cur);
+        let pr = if cur.len()<=600{printable_ratio(&cur)}else{
+            let mut sample=Vec::with_capacity(600);
+            sample.extend_from_slice(&cur[..200]);
+            let mid=cur.len()/2;sample.extend_from_slice(&cur[mid..(mid+200).min(cur.len())]);
+            sample.extend_from_slice(&cur[cur.len().saturating_sub(200)..]);
+            printable_ratio(&sample)
+        };
         let magic = crate::detect_file_magic_pub(&cur).is_some();
         let fl = flag_hit(&cur);
         let utf16 = looks_utf16le(&cur);
@@ -709,6 +1053,22 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         }
         if let Some(dec) = timed!("wav_tones",try_wav_tone_nibbles(&cur)) {
             let mut c = chain.clone(); c.push("wav_tones".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("image_lsb",try_image_lsb(&cur)) {
+            let mut c = chain.clone(); c.push("image_lsb".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("wav_lsb",try_wav_lsb(&cur)) {
+            let mut c = chain.clone(); c.push("wav_lsb".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("wav_dtmf",try_wav_dtmf(&cur)) {
+            let mut c = chain.clone(); c.push("wav_dtmf".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("wav_morse",try_wav_morse(&cur)) {
+            let mut c = chain.clone(); c.push("wav_morse".into());
             stack.push((dec, c, depth + 1));
         }
         if let Some(dec) = timed!("json_base64",try_json_encoded_values(&cur)) {
@@ -775,4 +1135,31 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             "data_b64": if data.len() <= 2 * 1024 * 1024 { Some(base64::engine::general_purpose::STANDARD.encode(&data)) } else { None },
         })
     })
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn wav16(samples:&[i16],rate:u32)->Vec<u8>{
+        let data=samples.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let mut out=b"RIFF".to_vec();out.extend_from_slice(&(36+data.len() as u32).to_le_bytes());out.extend_from_slice(b"WAVEfmt ");out.extend_from_slice(&16u32.to_le_bytes());out.extend_from_slice(&1u16.to_le_bytes());out.extend_from_slice(&1u16.to_le_bytes());out.extend_from_slice(&rate.to_le_bytes());out.extend_from_slice(&(rate*2).to_le_bytes());out.extend_from_slice(&2u16.to_le_bytes());out.extend_from_slice(&16u16.to_le_bytes());out.extend_from_slice(b"data");out.extend_from_slice(&(data.len() as u32).to_le_bytes());out.extend_from_slice(&data);out
+    }
+    #[test]
+    fn decodes_morse_userid(){
+        let table=[('U',"..-"),('S',"..."),('E',"."),('R',".-."),('I',".."),('D',"-..")];
+        let mut samples=Vec::new();let unit=80usize;let rate=8000u32;
+        for (_ch,code) in table{
+            for sym in code.bytes(){
+                let n=if sym==b'.'{unit}else{unit*3};
+                for i in 0..n{samples.push((7000.0*(2.0*std::f64::consts::PI*700.0*i as f64/rate as f64).sin()) as i16)}
+                samples.extend(std::iter::repeat(0).take(unit));
+            }
+            samples.extend(std::iter::repeat(0).take(unit*2));
+        }
+        let wav=wav16(&samples,rate);
+        let segs=wav_activity_segments(&samples,rate,100);
+        eprintln!("segs {:?}",segs.iter().take(12).collect::<Vec<_>>());
+        eprintln!("direct {:?}",try_wav_morse(&wav));
+        assert_eq!(try_wav_morse(&wav),Some(b"USERID".to_vec()));
+    }
 }

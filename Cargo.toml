@@ -40,6 +40,7 @@ sha1 = "0.10"
 pbkdf2 = "0.12"
 base64 = "0.22"
 regex = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 evtx = "0.17"
 aes = "0.8"
 aes-gcm = "0.10"

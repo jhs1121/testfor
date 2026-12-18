@@ -60,8 +60,10 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
                     }
                 }
                 if body.len()>=16{
-                    let ext=extension_for_mime(&mime);let name=format!("http_stream{}_{}.{}",sid,idx,ext);
-                    if let Ok(stored)=db.store_file_artifact(session_id,"http_object",&name,Some(&mime),&body,json!({"stream_id":sid,"object_index":idx,"transforms":transforms})){objects.push(stored)}
+                    let ext=extension_for_mime(&mime);
+                    let basename=reqpath.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("");
+                    let name=if !basename.is_empty()&&basename.len()<=4&&basename.bytes().all(|c|c.is_ascii_digit()){basename.to_string()}else{format!("http_stream{}_{}.{}",sid,idx,ext)};
+                    if let Ok(stored)=db.store_file_artifact(session_id,"http_object",&name,Some(&mime),&body,json!({"stream_id":sid,"object_index":idx,"request_path":reqpath,"transforms":transforms})){objects.push(stored)}
                 }
                 if end<=pos{break}pos=end;
             }
@@ -142,13 +144,36 @@ fn crc32_ieee_simple(data:&[u8])->u32{
     }
     !crc
 }
+fn decode_dns_joined_payload(joined:&str)->Option<(Vec<u8>,serde_json::Value)>{
+    let hexonly:String=joined.chars().filter(|c|c.is_ascii_hexdigit()).collect();
+    if hexonly.len()>=16&&hexonly.len()%2==0&&hexonly.len()*100>=joined.len()*80{
+        if let Ok(bytes)=hex::decode(&hexonly){return Some((bytes,json!("hex")))}
+    }
+    if joined.len()>=16&&joined.chars().all(|c|c.is_ascii_alphanumeric()||c=='='){
+        let b32ish=joined.chars().filter(|c|matches!(c,'a'..='z'|'A'..='Z'|'2'..='7')).count()*100>=joined.len()*92;
+        if b32ish{
+            if let Some(bytes)=base32_decode(joined){
+                let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
+                let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||bytes.starts_with(b"\x7fELF")||pr>0.6;
+                if magic{return Some((bytes,json!("base32")))}
+            }
+        }
+        if let Some(bytes)=base64url_decode(joined){
+            let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
+            let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||pr>0.6;
+            if magic{return Some((bytes,json!("base64")))}
+        }
+    }
+    None
+}
+
 pub struct TunnelAnalyzer;
 impl PcapAnalyzer for TunnelAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"tunnel",name:"隧道检测",group:AnalyzerGroup::Files,description:"IPIP/GRE/VXLAN/DNS 隧道、IPv6 FlowLabel 传输和 TCP 时序隐写重组",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='udp' AND (sport=53 OR dport=53) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-        let mut suspicious=Vec::new();let mut groups=std::collections::BTreeMap::<String,Vec<String>>::new();let mut artifacts=Vec::new();
+        let mut suspicious=Vec::new();let mut groups=std::collections::BTreeMap::<String,Vec<String>>::new();let mut ordered_groups=std::collections::BTreeMap::<String,Vec<(usize,String,usize)>>::new();let mut artifacts=Vec::new();
         for row in rows{
             let (packet_no,sport,dport,payload)=row.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             if sport==Some(53){continue}
@@ -157,8 +182,21 @@ impl PcapAnalyzer for TunnelAnalyzer{
                     let name=q["name"].as_str().unwrap_or("").to_ascii_lowercase();let labels=name.split('.').filter(|x|!x.is_empty()).map(|x|x.to_string()).collect::<Vec<_>>();
                     if labels.len()>=3{
                         let suffix=if labels.len()>=2{labels[labels.len()-2..].join(".")}else{name.clone()};
-                        let data_labels=labels[..labels.len().saturating_sub(2)].iter().filter(|l|l.len()>=10).cloned().collect::<Vec<_>>();
-                        let encoded=if data_labels.is_empty(){labels[..labels.len().saturating_sub(2)].concat()}else{data_labels.concat()};
+                        let raw_labels=labels[..labels.len().saturating_sub(2)].to_vec();
+                        let data_labels=raw_labels.iter().filter(|l|l.len()>=10).cloned().collect::<Vec<_>>();
+                        let encoded=if data_labels.is_empty(){raw_labels.concat()}else{data_labels.concat()};
+                        if raw_labels.len()>=2{
+                            let first=raw_labels[0].as_str();
+                            let ordinal=if first.len()<=6&&first.bytes().all(|c|c.is_ascii_digit()){first.parse::<usize>().ok()}
+                            else if first.len()>=2&&first.bytes().all(|c|c.is_ascii_hexdigit())&&first.bytes().any(|c|c.is_ascii_alphabetic()){usize::from_str_radix(first,16).ok()}
+                            else if first.len()>=2&&(first.starts_with('p')||first.starts_with('c'))&&first[1..].bytes().all(|c|c.is_ascii_digit()){first[1..].parse::<usize>().ok()}
+                            else{None};
+                            if let Some(idx)=ordinal{
+                                let payload_labels=raw_labels[1..].iter().filter(|l|l.len()>=8).cloned().collect::<Vec<_>>();
+                                let chunk=if payload_labels.is_empty(){raw_labels[1..].concat()}else{payload_labels.concat()};
+                                if !chunk.is_empty(){ordered_groups.entry(suffix.clone()).or_default().push((idx,chunk,packet_no as usize))}
+                            }
+                        }
                         let long_label=labels.iter().map(|x|x.len()).max().unwrap_or(0)>=24;
                         let hexchars=encoded.chars().filter(|c|c.is_ascii_hexdigit()).count();let encoded_hexish=encoded.len()>=16&&hexchars*100>=encoded.len()*90;
                         let encoded_b32ish=encoded.len()>=16&&encoded.chars().all(|c|matches!(c,'a'..='z'|'A'..='Z'|'2'..='7'|'='));
@@ -174,35 +212,25 @@ impl PcapAnalyzer for TunnelAnalyzer{
         let mut reconstructions=Vec::new();
         for (suffix,parts) in groups{
             let joined=parts.concat();
-            let mut decoded=None;let mut encoding=json!(null);
-            let hexonly:String=joined.chars().filter(|c|c.is_ascii_hexdigit()).collect();
-            if hexonly.len()>=16&&hexonly.len()%2==0&&hexonly.len()*100>=joined.len()*80{
-                if let Ok(bytes)=hex::decode(&hexonly){decoded=Some(bytes);encoding=json!("hex")}
-            }
-            if decoded.is_none()&&joined.len()>=16&&joined.chars().all(|c|c.is_ascii_alphanumeric()||c=='='){
-                let b32ish=joined.chars().filter(|c|matches!(c,'a'..='z'|'A'..='Z'|'2'..='7')).count()*100>=joined.len()*92;
-                if b32ish{
-                    if let Some(bytes)=base32_decode(&joined){
-                        // sanity: decoded should be shorter than encoded and have some printable or known magic
-                        let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
-                        let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||bytes.starts_with(b"ELF")||pr>0.6;
-                        if magic{decoded=Some(bytes);encoding=json!("base32")}
-                    }
-                }
-                if decoded.is_none(){
-                    if let Some(bytes)=base64url_decode(&joined){
-                        let pr=bytes.iter().filter(|b|b.is_ascii_graphic()||**b==b' ').count() as f64/bytes.len().max(1) as f64;
-                        let magic=bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(b"flag")||bytes.starts_with(b"CTF")||pr>0.6;
-                        if magic{decoded=Some(bytes);encoding=json!("base64")}
-                    }
-                }
-            }
-            if let Some(bytes)=decoded{
+            if let Some((bytes,encoding))=decode_dns_joined_payload(&joined){
                 let printable=String::from_utf8_lossy(&bytes).chars().filter(|c|c.is_ascii_graphic()||*c==' ').collect::<String>();
                 let name=format!("dns_tunnel_{}.bin",suffix.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>());
                 let artifact=db.store_file_artifact(session_id,"dns_tunnel",&name,None,&bytes,json!({"suffix":suffix,"encoding":encoding,"parts":parts.len()})).ok();
                 if let Some(a)=artifact.clone(){artifacts.push(a)}
                 reconstructions.push(json!({"suffix":suffix,"encoding":encoding,"parts":parts.len(),"bytes":bytes.len(),"printable":printable,"artifact":artifact}))
+            }
+        }
+        for (suffix,mut parts) in ordered_groups{
+            if parts.len()<2{continue}
+            parts.sort_by_key(|(idx,_,_)|*idx);
+            let indices=parts.iter().map(|x|x.0).collect::<Vec<_>>();
+            let joined=parts.iter().map(|x|x.1.as_str()).collect::<Vec<_>>().concat();
+            if let Some((bytes,encoding))=decode_dns_joined_payload(&joined){
+                let printable=String::from_utf8_lossy(&bytes).chars().filter(|c|c.is_ascii_graphic()||*c==' ').collect::<String>();
+                let name=format!("dns_ordered_{}.bin",suffix.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>());
+                let artifact=db.store_file_artifact(session_id,"dns_ordered_tunnel",&name,None,&bytes,json!({"suffix":suffix,"encoding":encoding,"indices":indices,"parts":parts.len()})).ok();
+                if let Some(a)=artifact.clone(){artifacts.push(a)}
+                reconstructions.push(json!({"suffix":suffix,"encoding":encoding,"parts":parts.len(),"bytes":bytes.len(),"printable":printable,"artifact":artifact,"ordered":true,"indices":indices}))
             }
         }
         // TCP timing covert channels: some challenges encode one bit per small application
@@ -705,6 +733,309 @@ impl PcapAnalyzer for SuricataAdapterAnalyzer{
     }
 }
 
+fn archive_password_candidates(db:&SessionDb,session_id:&str,artifact_rows:&[(String,Vec<u8>)])->Vec<String>{
+    let mut out=Vec::<String>::new();let mut seen=std::collections::BTreeSet::new();
+    let mut push=|s:&str|{
+        let s=s.trim().trim_matches(['"', '\'']).to_string();
+        if s.len()>=3&&s.len()<=80&&seen.insert(s.clone()){out.push(s)}
+    };
+    let pass_re=regex::Regex::new(r#"(?i)(?:pass(?:word)?|pwd|key|token|secret|zipkey|archivekey)\s*(?:is|was|=|:|：)?\s*[\"']?([A-Za-z0-9!@#$%^&*_?.,+-]{3,80})"#).unwrap();
+    let mask_re=regex::Regex::new(r"[A-Za-z0-9!@#$%^&_?.,+-]{2,48}\*{1,4}").unwrap();
+    let mut texts=Vec::new();
+    for (name,data) in artifact_rows.iter().take(500){
+        if data.len()>256*1024{continue}
+        let printable=data.iter().take(2048).filter(|c|c.is_ascii_graphic()||matches!(**c,b' '|b'\n'|b'\r'|b'\t')).count() as f64/data.len().min(2048).max(1) as f64;
+        if printable>0.65||name.ends_with(".txt")||name.ends_with(".json")||data.len()<=64*1024{texts.push(String::from_utf8_lossy(&data[..data.len().min(256*1024)]).to_string())}
+    }
+    if let Ok(mut stmt)=db.conn.prepare("SELECT payload FROM packets WHERE session_id=?1 AND length(payload)<65536 LIMIT 20000"){
+        if let Ok(rows)=stmt.query_map(rusqlite::params![session_id],|r|r.get::<_,Vec<u8>>(0)){
+            for row in rows.flatten().take(20000){
+                let printable=row.iter().take(512).filter(|c|c.is_ascii_graphic()||matches!(**c,b' '|b'\n'|b'\r'|b'\t')).count() as f64/row.len().min(512).max(1) as f64;
+                if printable>0.7||row.len()<=4096{texts.push(String::from_utf8_lossy(&row).to_string())}
+                if texts.len()>1500{break}
+            }
+        }
+    }
+    for text in &texts{
+        for cap in pass_re.captures_iter(text).take(100){push(&cap[1])}
+        for cap in mask_re.find_iter(text).take(100){push(cap.as_str())}
+    }
+    for word in ["password","123456","12345678","123456789","1234567890","1234","0000","1111","admin","flag","ctf","zip","secret","qwerty","letmein","passw0rd","P@ssw0rd","iloveyou"]{push(word)}
+    let base=out.clone();let mut expanded=Vec::new();
+    for cand in base.iter().take(200){
+        let stars=cand.bytes().filter(|b|*b==b'*').count();
+        if stars==0||stars>4{continue}
+        let total=10usize.pow(stars as u32);
+        if total>10000{continue}
+        for n in 0..total{
+            let digits=format!("{:0width$}",n,width=stars);
+            let mut s=cand.clone();
+            for d in digits.bytes(){if let Some(pos)=s.find('*'){s.replace_range(pos..pos+1,std::str::from_utf8(&[d]).unwrap_or("0"))}}
+            if seen.insert(s.clone()){expanded.push(s)}
+        }
+    }
+    out.extend(expanded);
+    out.truncate(12000);
+    out
+}
+
+fn split_first_zip_prefix(data:&[u8])->Option<(Vec<u8>,usize)>{
+    if !data.starts_with(b"PK\x03\x04"){return None}
+    let pos=data.windows(4).position(|w|w==b"PK\x05\x06")?;
+    if pos+22>data.len(){return None}
+    let comment=u16::from_le_bytes([data[pos+20],data[pos+21]]) as usize;
+    let end=pos+22+comment;
+    if end<=data.len()&&end<data.len(){Some((data[..end].to_vec(),end))}else{None}
+}
+
+fn zip_header_repairs(data:&[u8])->Vec<(&'static str,Vec<u8>)>{
+    let mut out=Vec::new();
+    if data.len()>=4&&!data.starts_with(b"PK\x03\x04"){
+        if data.starts_with(b"\x03\x04"){
+            let mut fixed=b"PK".to_vec();fixed.extend_from_slice(data);out.push(("prepend_PK",fixed));
+        }else if data.starts_with(b"PK")&&!data[2..].starts_with(b"\x03\x04"){
+            let mut fixed=b"PK\x03\x04".to_vec();fixed.extend_from_slice(&data[2..]);out.push(("insert_local_sig",fixed));
+        }
+        if let Some(pos)=data[..data.len().min(64)].windows(4).position(|w|w==b"PK\x03\x04"){
+            if pos>0{out.push(("trim_prefix",data[pos..].to_vec()))}
+        }
+    }
+    out.retain(|(_,v)|zip::ZipArchive::new(std::io::Cursor::new(v.clone())).is_ok());
+    out
+}
+
+fn strip_zip_encryption_bits(data:&[u8])->Vec<u8>{
+    let mut out=data.to_vec();
+    for sig in [b"PK\x03\x04".as_slice(),b"PK\x01\x02".as_slice()]{
+        let mut pos=0usize;
+        while pos+10<out.len(){
+            let Some(rel)=out[pos..].windows(4).position(|w|w==sig) else{break};
+            let at=pos+rel;
+            let flagoff=at+if sig==b"PK\x03\x04"{6}else{8};
+            if flagoff+1<out.len(){out[flagoff]&=0xfe}
+            pos=at+4;
+        }
+    }
+    out
+}
+
+fn extract_zip_bytes(db:&SessionDb,session_id:&str,archive_name:&str,data:&[u8],candidates:&[String],variant:&str)->Result<Vec<serde_json::Value>>{
+    use std::io::Read;
+    let mut out=Vec::new();
+    let cursor=std::io::Cursor::new(data.to_vec());
+    let Ok(mut archive)=zip::ZipArchive::new(cursor) else{return Ok(out)};
+    for idx in 0..archive.len().min(100){
+        let (name,encrypted,compressed_size,size)=match archive.by_index_raw(idx){
+            Ok(f)=>(f.name().to_string(),f.encrypted(),f.compressed_size(),f.size()),
+            Err(_)=>continue,
+        };
+        if name.ends_with('/'){continue}
+        if size>32*1024*1024{out.push(json!({"entry":name,"status":"skipped_large","size":size}));continue}
+        let mut extracted=None;let mut password_used=None;let mut error=None;
+        if !encrypted{
+            match archive.by_index(idx){
+                Ok(mut f)=>{let mut buf=Vec::new();match f.read_to_end(&mut buf){Ok(_)=>extracted=Some(buf),Err(e)=>error=Some(e.to_string())}},
+                Err(e)=>error=Some(e.to_string()),
+            }
+        }else{
+            for pw in candidates{
+                match archive.by_index_decrypt(idx,pw.as_bytes()){
+                    Ok(mut f)=>{
+                        let mut buf=Vec::new();
+                        if f.read_to_end(&mut buf).is_ok(){extracted=Some(buf);password_used=Some(pw.clone());break}
+                    }
+                    Err(_)=>{}
+                }
+            }
+            if extracted.is_none(){error=Some(if candidates.is_empty(){"no candidates".into()}else{"password not recovered".into()})}
+        }
+        if let Some(bytes)=extracted{
+            let clean=name.rsplit(['/', '\\']).next().unwrap_or("entry").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+            let outname=format!("zipentry_{}_{}_{}",variant,archive_name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(40).collect::<String>(),clean);
+            let artifact=db.store_file_artifact(session_id,"zip_entry",&outname,None,&bytes,json!({"archive":archive_name,"entry":name,"variant":variant,"password":password_used,"encrypted":encrypted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            out.push(json!({"entry":name,"status":"extracted","encrypted":encrypted,"password":password_used,"size":bytes.len(),"compressed_size":compressed_size,"artifact":artifact}));
+        }else{
+            out.push(json!({"entry":name,"status":"failed","encrypted":encrypted,"size":size,"compressed_size":compressed_size,"error":error}));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_7z_entries(data:&[u8],password:Option<&str>)->Option<Vec<(String,Vec<u8>,u64)>>{
+    use std::io::Read;
+    let pw=password.map(sevenz_rust2::Password::new).unwrap_or_else(sevenz_rust2::Password::empty);
+    let cursor=std::io::Cursor::new(data.to_vec());
+    let mut reader=sevenz_rust2::ArchiveReader::new(cursor,pw).ok()?;
+    let mut entries=Vec::new();
+    let result=reader.for_each_entries(&mut |entry:&sevenz_rust2::ArchiveEntry,input:&mut dyn std::io::Read|{
+        if entry.is_directory||!entry.has_stream{return Ok(true)}
+        if entry.size>32*1024*1024{return Ok(true)}
+        let mut buf=Vec::new();
+        input.read_to_end(&mut buf).map_err(sevenz_rust2::Error::from)?;
+        entries.push((entry.name.clone(),buf,entry.size));
+        Ok(entries.len()<100)
+    });
+    if result.is_ok(){Some(entries)}else{None}
+}
+
+fn extract_rar_entries(data:&[u8],password:Option<&str>)->Option<Vec<(String,Vec<u8>,u64,bool)>>{
+    let cursor=std::io::Cursor::new(data.to_vec());
+    let mut archive=match password{
+        Some(pw)=>unrar_rs::RarArchive::open_with_password(cursor,pw).ok()?,
+        None=>unrar_rs::RarArchive::open(cursor).ok()?,
+    };
+    if let Some(pw)=password{archive.set_password(pw)}
+    let infos=archive.entries().take(100).collect::<Vec<_>>();
+    let mut out=Vec::new();
+    for (idx,info) in infos.into_iter().enumerate(){
+        if info.is_directory{continue}
+        if info.unpacked_size.unwrap_or(0)>32*1024*1024{continue}
+        let options=match password{
+            Some(pw)=>unrar_rs::ExtractOptions::default().with_password(pw),
+            None=>unrar_rs::ExtractOptions::default(),
+        };
+        #[allow(deprecated)]
+        if let Ok(extracted)=archive.extract_member(idx,&options,None){
+            if let Ok(bytes)=extracted.into_bytes(){out.push((info.name.clone(),bytes,info.unpacked_size.unwrap_or(0),info.is_encrypted))}
+        }
+    }
+    Some(out)
+}
+
+fn preexpand_container_artifact(db:&SessionDb,session_id:&str,rows:&mut Vec<(String,Vec<u8>)>,name:&str,data:&[u8]){
+    if let Some((prefix,end))=split_first_zip_prefix(data){
+        let outname=format!("zipprefix_{}.zip",name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(48).collect::<String>());
+        let _=db.store_file_artifact(session_id,"zip_concatenated_prefix",&outname,Some("application/zip"),&prefix,json!({"source_artifact":name,"bytes":end}));
+        rows.push((outname,prefix));
+    }
+    if let Some((off,ext,mime))=crate::find_embedded_file_magic(data){
+        let (carved,complete)=crate::trim_file_end(ext,data,off);
+        if carved.len()>=16{
+            let outname=format!("embedded_{off:x}_{}.{}",name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(48).collect::<String>(),ext);
+            let _=db.store_file_artifact(session_id,"embedded_file",&outname,Some(mime),&carved,json!({"source_artifact":name,"offset":off,"complete":complete}));
+            rows.push((outname,carved));
+        }
+    }
+}
+
+pub struct ArchiveRecoveryAnalyzer;
+impl PcapAnalyzer for ArchiveRecoveryAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"archive_recovery",name:"压缩包恢复",group:AnalyzerGroup::Files,description:"ZIP/伪加密识别、流量密码线索爆破、条目提取；RAR/7z 输出结构化线索",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut rows=db.list_artifacts_for_flags(session_id).unwrap_or_default();
+        // Pre-expand containers hidden inside other artifacts and numeric fragment sets in
+        // this same analyzer pass; otherwise a zip stitched from files 1/2/3 would only be
+        // visible on a second manual run.
+        let original=rows.clone();
+        for (name,data) in original.iter().take(500){
+            if data.len()>50*1024*1024{continue}
+            preexpand_container_artifact(db,session_id,&mut rows,name,data);
+        }
+        let mut numeric=original.iter().filter_map(|(name,data)|{
+            let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(name);
+            if !stem.is_empty()&&stem.len()<=4&&stem.bytes().all(|c|c.is_ascii_digit()){stem.parse::<usize>().ok().map(|n|(n,name.clone(),data.clone()))}else{None}
+        }).collect::<Vec<_>>();
+        numeric.sort_by_key(|x|x.0);numeric.dedup_by_key(|x|x.0);
+        if numeric.len()>=2&&numeric.len()<=100{
+            let total=numeric.iter().map(|x|x.2.len()).sum::<usize>();
+            if total>0&&total<=100*1024*1024{
+                let mut combined=Vec::with_capacity(total);
+                for (_,_,data) in &numeric{combined.extend_from_slice(data)}
+                let lo=numeric.first().map(|x|x.0).unwrap_or(0);let hi=numeric.last().map(|x|x.0).unwrap_or(0);
+                if let Some((off,ext,mime))=crate::detect_file_magic_pub(&combined).filter(|x|x.0==0){
+                    let outname=format!("concat_numeric_{lo}_{hi}.{ext}");
+                    let _=db.store_file_artifact(session_id,"concatenated_fragments",&outname,Some(mime),&combined,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len()}));
+                    preexpand_container_artifact(db,session_id,&mut rows,&outname,&combined);
+                    rows.push((outname,combined));
+                }else{
+                    let outname=format!("concat_numeric_{lo}_{hi}.bin");
+                    let _=db.store_file_artifact(session_id,"concatenated_fragments",&outname,Some("application/octet-stream"),&combined,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len(),"magic_repaired":false}));
+                    for (repair,fixed) in zip_header_repairs(&combined){
+                        let fixedname=format!("concat_numeric_repaired_{repair}_{lo}_{hi}.zip");
+                        let _=db.store_file_artifact(session_id,"concatenated_fragments",&fixedname,Some("application/zip"),&fixed,json!({"parts":numeric.iter().map(|x|x.1.clone()).collect::<Vec<_>>() ,"count":numeric.len(),"repair":repair}));
+                        preexpand_container_artifact(db,session_id,&mut rows,&fixedname,&fixed);
+                        rows.push((fixedname,fixed));
+                    }
+                }
+            }
+        }
+        let candidates=archive_password_candidates(db,session_id,&rows);
+        let mut archives=Vec::new();let mut artifacts=Vec::new();let mut extracted_count=0usize;
+        for (name,data) in rows.iter().take(500){
+            if data.len()>100*1024*1024{continue}
+            if let Some((off,"zip",_))=crate::detect_file_magic_pub(data).filter(|x|x.1=="zip"){
+                if off>4096{continue}
+                let zipdata=&data[off..];
+                let mut entries=extract_zip_bytes(db,session_id,&name,zipdata,&candidates,"normal")?;
+                let failed_encrypted=entries.iter().any(|e|e["status"].as_str()==Some("failed")&&e["encrypted"].as_bool()==Some(true));
+                let mut fake_stripped=None;
+                if failed_encrypted{
+                    let stripped=strip_zip_encryption_bits(zipdata);
+                    let sentries=extract_zip_bytes(db,session_id,&name,&stripped,&candidates,"fakeenc_stripped")?;
+                    if sentries.iter().any(|e|e["status"].as_str()==Some("extracted")){
+                        let clean=format!("zip_fakeenc_stripped_{}",name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(60).collect::<String>());
+                        if let Ok(a)=db.store_file_artifact(session_id,"zip_fake_encryption_stripped",&clean,Some("application/zip"),&stripped,json!({"source_artifact":name})){fake_stripped=a["name"].as_str().map(|s|s.to_string());artifacts.push(a)}
+                        entries.extend(sentries);
+                    }
+                }
+                extracted_count+=entries.iter().filter(|e|e["status"].as_str()==Some("extracted")).count();
+                let failed=entries.iter().filter(|e|e["status"].as_str()==Some("failed")&&e["encrypted"].as_bool()==Some(true)).cloned().collect::<Vec<_>>();
+                let mut workflow_artifact=None;
+                if !failed.is_empty(){
+                    let workflow=json!({
+                        "source_archive_artifact":name,
+                        "status":"encrypted entries remain; use recovered password candidates first, or ZIP known-plaintext attack when at least 12 plaintext bytes are known",
+                        "encrypted_entries":failed,
+                        "password_candidates":candidates.iter().take(100).collect::<Vec<_>>(),
+                        "bkcrack_command_template":"bkcrack -C <encrypted.zip> -c <entry-name> -p <known_plaintext.bin> -x 0 <plaintext-prefix-hex-if-known>",
+                        "required_output_hint":"bkcrack recovers ZipCrypto keys; use bkcrack -D or zipcrypto-inflate tooling afterwards to produce a clean decrypted zip/entry"
+                    });
+                    let wfname=format!("zip_known_plaintext_workflow_{}.json",name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(56).collect::<String>());
+                    workflow_artifact=db.store_file_artifact(session_id,"zip_known_plaintext_workflow",&wfname,Some("application/json"),workflow.to_string().as_bytes(),json!({"source_artifact":name})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                }
+                archives.push(json!({"artifact":name,"type":"zip","offset":off,"entries":entries,"candidates_tried":candidates.len(),"fake_encryption_stripped":fake_stripped,"known_plaintext_workflow":workflow_artifact}));
+            }else if let Some((off,ext,_))=crate::detect_file_magic_pub(data).filter(|x|matches!(x.1,"rar"|"7z")){
+                if off>4096{continue}
+                let blob=&data[off..];
+                let mut password_used=None;
+                let mut extracted:Vec<(String,Vec<u8>,u64,bool)>=Vec::new();
+                if ext=="7z"{
+                    if let Some(xs)=extract_7z_entries(blob,None).filter(|x|!x.is_empty()){
+                        extracted=xs.into_iter().map(|(n,b,s)|(n,b,s,false)).collect();
+                    }else{
+                        for pw in candidates.iter().take(500){
+                            if let Some(xs)=extract_7z_entries(blob,Some(pw)).filter(|x|!x.is_empty()){
+                                password_used=Some(pw.clone());extracted=xs.into_iter().map(|(n,b,s)|(n,b,s,true)).collect();break
+                            }
+                        }
+                    }
+                }else{
+                    if let Some(xs)=extract_rar_entries(blob,None).filter(|x|!x.is_empty()){
+                        extracted=xs;
+                    }else{
+                        for pw in candidates.iter().take(500){
+                            if let Some(xs)=extract_rar_entries(blob,Some(pw)).filter(|x|!x.is_empty()){
+                                password_used=Some(pw.clone());extracted=xs;break
+                            }
+                        }
+                    }
+                }
+                let mut entries=Vec::new();
+                for (entry,bytes,size,encrypted) in extracted{
+                    let clean=entry.rsplit(['/', '\\']).next().unwrap_or("entry").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                    let outname=format!("{}entry_{}_{}",ext,name.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(40).collect::<String>(),clean);
+                    let artifact=db.store_file_artifact(session_id,&format!("{ext}_entry"),&outname,None,&bytes,json!({"archive":name,"entry":entry,"password":password_used,"encrypted":encrypted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                    entries.push(json!({"entry":entry,"status":"extracted","size":bytes.len(),"declared_size":size,"artifact":artifact}));
+                    extracted_count+=1;
+                }
+                let status=if entries.is_empty(){"detected_not_extracted"}else{"extracted"};
+                archives.push(json!({"artifact":name,"type":ext,"offset":off,"status":status,"entries":entries,"password":password_used,"candidates_tried":candidates.len().min(500),"note":if entries.is_empty(){"not extracted: unsupported layout, corrupt/truncated archive, or password not in candidates"}else{""}}));
+            }
+        }
+        Ok(result("archive_recovery",json!({"archives":archives.len(),"extracted_entries":extracted_count,"password_candidates":candidates.len()}),json!({"archives":archives,"password_candidates_preview":candidates.iter().take(50).collect::<Vec<_>>(),"artifacts":artifacts})))
+    }
+}
+
 pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
         Box::new(WiresharkAdapterAnalyzer),Box::new(HttpObjectsAnalyzer),Box::new(PortInventoryAnalyzer{id:"network_services",name:"网络服务",desc:"端口到服务映射和流量统计",include_control:false}),Box::new(PortInventoryAnalyzer{id:"network_facts",name:"网络设备取证",desc:"网络服务/设备角色线索统计",include_control:true}),Box::new(CrsAnalyzer),Box::new(ThreatIntelAnalyzer),Box::new(SuricataAdapterAnalyzer),
@@ -713,7 +1044,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
