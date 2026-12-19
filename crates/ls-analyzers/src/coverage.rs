@@ -291,6 +291,19 @@ fn smb2_frames(data:&[u8])->Vec<&[u8]>{
     out
 }
 
+fn hmac_md5_local(key:&[u8],data:&[u8])->Vec<u8>{
+    let mut k=key.to_vec();
+    let md5raw=|d:&[u8]|->Vec<u8>{md5::compute(d).to_vec()};
+    if k.len()>64{k=md5raw(&k)}
+    k.resize(64,0);
+    let ipad=k.iter().map(|b|b^0x36).collect::<Vec<_>>();
+    let opad=k.iter().map(|b|b^0x5c).collect::<Vec<_>>();
+    let mut inner=ipad;inner.extend_from_slice(data);
+    let ih=md5raw(&inner);
+    let mut outer=opad;outer.extend_from_slice(&ih);
+    md5raw(&outer)
+}
+
 pub struct NtlmAnalyzer;
 impl PcapAnalyzer for NtlmAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ntlm",name:"NTLM",group:AnalyzerGroup::Threat,description:"NTLMSSP 协商/挑战/认证字段、用户域名主机和响应哈希提取",default_enabled:true,heavy:false}}
@@ -319,7 +332,104 @@ impl PcapAnalyzer for NtlmAnalyzer{
                 search=pos+8;
             }
         }
-        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len(),"hashcat_lines":hashcat_lines.len()}),json!({"messages":hits,"credentials":credentials,"hashcat_netntlmv2":hashcat_lines,"hashcat_mode":5600})))
+        // Offline first-pass NetNTLMv2 dictionary crack: verify proof =
+        // HMAC-MD5(response_key_nt(user,domain,MD4(utf16(pw))), server_challenge||blob).
+        let weak_ntlm=["password","123456","password123","12345678","qwerty","letmein","welcome","admin","administrator","p@ssw0rd","Passw0rd","Password1","Password123","passw0rd","secret","changeme","Winter2020","Summer2021","Spring2022","Autumn2021","Winter2021","Summer2020","Welcome1","Welcome123","login","test","user","guest","master","monkey","dragon","football","sunshine","princess","starwars","trustno1","hunter2","corona","covid19","hackthebox","cybrics","HTB{not_a_flag}"];
+        let mut cracks=Vec::new();
+        for line in &hashcat_lines{
+            let parts=line.split(':').collect::<Vec<_>>();
+            if parts.len()<6{continue}
+            let user=parts[0];let domain=parts[2];
+            let challenge=hex::decode(parts[3]).unwrap_or_default();let proof=hex::decode(parts[4]).unwrap_or_default();let blob=hex::decode(parts[5..].concat()).unwrap_or_default();
+            if challenge.len()!=8||proof.len()!=16||blob.is_empty(){continue}
+            for pw in weak_ntlm{
+                let nth=ls_crypto::ntlm_hash(pw);
+                let rknt=ls_crypto::response_key_nt(user,domain,&nth);
+                let mut msg=challenge.clone();msg.extend_from_slice(&blob);
+                let calc=hmac_md5_local(&rknt,&msg);
+                if calc==proof{
+                    cracks.push(json!({"user":user,"domain":domain,"password":pw,"hashcat_netntlmv2":line}));
+                    break
+                }
+            }
+        }
+        for c in cracks.iter(){
+            for cred in credentials.iter_mut(){
+                if cred["user"].as_str()==c["user"].as_str(){cred["cracked_password"]=json!(c["password"])}
+            }
+        }
+        // Full chain: cracked NetNTLMv2 -> NTLMv2 session key -> SMB3 transform decryption.
+        // Derives SMB 3.0/3.1.1 AES-128-CCM keys per direction and decrypts any
+        // fdSMB transform packets, then reassembles transferred files by offset.
+        let mut smb3_decrypted=0usize;let mut smb3_failed=0usize;let mut smb3_files=Vec::new();let mut smb3_msgs=Vec::new();
+        if !cracks.is_empty(){
+            let mut keymap=std::collections::BTreeMap::<String,Vec<u8>>::new();
+            for c in &cracks{
+                let line=c["hashcat_netntlmv2"].as_str().unwrap_or("");
+                let parts=line.split(':').collect::<Vec<_>>();
+                if parts.len()<6{continue}
+                let cred=credentials.iter().find(|x|x["user"].as_str()==c["user"].as_str());
+                let esk=cred.and_then(|x|x["session_key"].as_str()).unwrap_or("");
+                if let Ok(keys)=ls_crypto::smb3_keys_from_password(c["password"].as_str().unwrap_or(""),c["user"].as_str().unwrap_or(""),c["domain"].as_str().unwrap_or(""),parts[4],esk){
+                    for v in ["smb311","smb30"]{
+                        for dir in ["server_to_client_key","client_to_server_key"]{
+                            if let Some(k)=keys[v][dir].as_str(){if let Ok(kk)=hex::decode(k){keymap.insert(format!("{v}/{dir}"),kk);}}
+                        }
+                    }
+                }
+            }
+            if !keymap.is_empty(){
+                if let Ok(mut st)=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=445 OR dport=445) ORDER BY packet_no"){
+                    if let Ok(rows)=st.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))){
+                        let mut file_data=std::collections::BTreeMap::<String,Vec<(u64,Vec<u8>)>>::new();
+                        let mut fid_names=std::collections::BTreeMap::<String,String>::new();let mut last_create=String::new();
+                        for r in rows.flatten(){
+                            let (pn,payload)=r;
+                            if !ls_crypto::smb2_is_transform(&payload){continue}
+                            for (variant,key) in &keymap{
+                                if let Some((_sid,plain))=ls_crypto::smb2_decrypt_transform(&payload,key){
+                                    smb3_decrypted+=1;
+                                    let mut starts=Vec::new();let mut scan=0usize;
+                                    while scan+4<=plain.len(){if plain[scan..scan+4]==[0xfe,0x53,0x4d,0x42]{starts.push(scan);scan+=64}else{scan+=1}}
+                                    for (mi,&pos) in starts.iter().enumerate(){
+                                        let end=starts.get(mi+1).copied().map(|e|e.saturating_sub(4)).unwrap_or(plain.len()).min(plain.len());
+                                        if end<=pos{continue}
+                                        if let Some(v)=ls_crypto::smb2_parse_message(&plain[pos..end]){
+                                            let mut v=v;v["packet_no"]=json!(pn);v["key_variant"]=json!(variant);
+                                            if v["command"]=="create"&&v["is_response"]==false{if let Some(n)=v["file_name"].as_str(){last_create=n.to_string()}}
+                                            if v["command"]=="create"&&v["is_response"]==true{if let Some(fid)=v["file_id"].as_str(){fid_names.insert(fid.to_string(),last_create.clone());}}
+                                            if let Some(dh)=v["data_hex"].as_str(){
+                                                let data=hex::decode(dh).unwrap_or_default();let off=v["file_offset"].as_u64().unwrap_or(0);
+                                                let key2=v["file_id"].as_str().map(|f|f.to_string()).unwrap_or_else(||last_create.clone());
+                                                if !data.is_empty(){file_data.entry(key2).or_default().push((off,data))}
+                                            }
+                                            if smb3_msgs.len()<500{smb3_msgs.push(v)}
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        for (key,chunks) in &file_data{
+                            let mut sorted=chunks.clone();sorted.sort_by_key(|c|c.0);sorted.dedup_by_key(|c|c.0);
+                            let mut buf=Vec::new();
+                            for (off,data) in sorted{
+                                if off as usize>buf.len(){buf.resize(off as usize,0)}
+                                if off as usize+data.len()>buf.len(){buf.resize(off as usize+data.len(),0)}
+                                buf[off as usize..off as usize+data.len()].copy_from_slice(&data);
+                            }
+                            if buf.len()<4{continue}
+                            let name=fid_names.get(key).cloned().unwrap_or_else(||if key.contains('/')||key.contains('.')||key.contains('\\'){key.clone()}else{format!("file_{}",&key[..key.len().min(16)])});
+                            let safe=name.rsplit(['\\','/']).next().unwrap_or("smb_file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'-'|'_'){c}else{'_'}).collect::<String>();
+                            if db.store_file_artifact(session_id,"smb2_decrypted",&format!("smb2_decrypted_{safe}"),None,&buf,json!({"file_name":name})).is_ok(){
+                                smb3_files.push(json!({"file_name":name,"artifact":format!("smb2_decrypted_{safe}"),"size":buf.len()}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len(),"hashcat_lines":hashcat_lines.len(),"cracked":cracks.len(),"smb3_decrypted":smb3_decrypted,"smb3_files":smb3_files.len()}),json!({"messages":hits,"credentials":credentials,"hashcat_netntlmv2":hashcat_lines,"hashcat_mode":5600,"cracked_passwords":cracks,"smb3_decrypted_packets":smb3_decrypted,"smb3_failed":smb3_failed,"smb3_files":smb3_files,"smb3_messages":smb3_msgs,"note":"NetNTLMv2 弱口令自动爆破；成功密码可用于 SMB3 会话密钥推导，完整爆破用 hashcat 5600"})))
     }
 }
 
