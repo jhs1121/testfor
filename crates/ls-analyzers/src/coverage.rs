@@ -60,19 +60,36 @@ impl PcapAnalyzer for MqttAnalyzer{
             let port_a=st["port_a"].as_i64().unwrap_or(0);let port_b=st["port_b"].as_i64().unwrap_or(0);
             if ![1883,8883].contains(&(port_a as u16))&&![1883,8883].contains(&(port_b as u16)){continue}
             let sid=st["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
+            let mut topic_streams=std::collections::BTreeMap::<String,Vec<u8>>::new();
             for (dir,data) in merge_direction_chunks(&chunks){
+                let mut idx=0usize;
                 for msg in parse_mqtt_packets(&data){
                     let typ=msg["type"].as_u64().unwrap_or(0);
                     if messages.len()<500{let mut row=msg.clone();row["stream_id"]=json!(sid);row["direction"]=json!(dir);messages.push(row)}
                     if typ==3{
                         if let Some(payload_hex)=msg["payload_hex"].as_str(){
                             if let Ok(bytes)=hex::decode(payload_hex){
-                                let name=format!("mqtt_{}_{}_{}.bin",sid,dir,msg["topic"].as_str().unwrap_or("unknown").chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>());
+                                idx+=1;
+                                let topic=msg["topic"].as_str().unwrap_or("unknown");
+                                let tname=topic.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
+                                let name=format!("mqtt_{}_{}_{}_{}.bin",sid,dir,tname,idx);
                                 if let Ok(artifact)=db.store_file_artifact(session_id,"mqtt",&name,None,&bytes,json!({"stream_id":sid,"topic":msg["topic"]})){
                                     publishes.push(artifact)
                                 }
+                                topic_streams.entry(format!("{}_{}_{}",sid,dir,tname)).or_default().extend_from_slice(&bytes);
                             }
                         }
+                    }
+                }
+            }
+            // CTF pattern: flag split byte-by-byte across many PUBLISH packets on one topic —
+            // the concatenated per-topic stream is the artifact that reassembles it.
+            for (key,concat) in topic_streams{
+                let count=concat.len();
+                if count>=8{
+                    let name=format!("mqtt_topicstream_{}.bin",key);
+                    if let Ok(artifact)=db.store_file_artifact(session_id,"mqtt_concat",&name,None,&concat,json!({"stream_id":sid,"reassembled":true})){
+                        publishes.push(artifact)
                     }
                 }
             }
