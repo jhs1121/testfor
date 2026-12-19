@@ -365,11 +365,24 @@ CREATE TABLE IF NOT EXISTS settings(
                 // excluding other bulky transfers from the generic flag-scan corpus.
                 let head=std::fs::File::open(&sp).ok().and_then(|mut f|{
                     use std::io::Read;
-                    let mut head=[0u8;1082];let n=f.read(&mut head).ok()?;
+                    let mut head=[0u8;34*2048+6];let n=f.read(&mut head).ok()?;
                     Some((head,n))
                 });
                 let is_wav=head.as_ref().map(|(h,n)|*n>=12&&&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
-                let is_disk=head.as_ref().map(|(h,n)|*n>=512&&(&h[3..11]==b"EXFAT   "||&h[3..11]==b"NTFS    "||(*n>=1082&&h[1080]==0x53&&h[1081]==0xef)||(h[510]==0x55&&h[511]==0xaa))).unwrap_or(false);
+                let is_disk=head.as_ref().map(|(h,n)|{
+                    let iso=*n>=32774&&&h[32769..32774]==b"CD001";
+                    let mut udf=false;
+                    if *n>=16*2048+6{
+                        for lba in 16usize..32{
+                            let off=lba*2048+1;
+                            if off+5>*n{break}
+                            let id=&h[off..off+5];
+                            if id==b"NSR02"||id==b"NSR03"{udf=true;break}
+                            if id==b"TEA01"{break}
+                        }
+                    }
+                    *n>=512&&(&h[3..11]==b"EXFAT   "||&h[3..11]==b"NTFS    "||(*n>=1082&&h[1080]==0x53&&h[1081]==0xef)||iso||udf||(h[510]==0x55&&h[511]==0xaa))
+                }).unwrap_or(false);
                 if !is_wav&&!is_disk{continue}
             }
             if let Ok(data)=std::fs::read(&sp){out.push((name,data))}

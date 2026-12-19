@@ -1913,6 +1913,161 @@ pub(crate) fn extract_ext4_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec
     direct
 }
 
+
+#[derive(Clone,Debug)]
+struct IsoRecord{extent:u64,size:u64,flags:u8,extattr:u64,name:String}
+
+fn iso_both_endian_u32(data:&[u8],off:usize)->u32{
+    data.get(off..off+4).and_then(|x|x.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0)
+}
+
+fn parse_iso_dir_record(dir:&[u8],pos:usize,joliet:bool)->Option<(IsoRecord,usize)>{
+    let len=*dir.get(pos)?as usize;
+    if len==0{return None}
+    if len<34||pos+len>dir.len(){return None}
+    let rec=&dir[pos..pos+len];
+    let extent=iso_both_endian_u32(rec,2)as u64;
+    let size=iso_both_endian_u32(rec,10)as u64;
+    let flags=rec[25];
+    let name_len=rec[32]as usize;
+    if 33+name_len>rec.len(){return None}
+    let raw=&rec[33..33+name_len];
+    let mut name=if name_len==1&&raw[0]==0{".".to_string()}else if name_len==1&&raw[0]==1{"..".to_string()}else if joliet{
+        let units=raw.chunks_exact(2).map(|c|u16::from_be_bytes([c[0],c[1]])).collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    }else{
+        String::from_utf8_lossy(raw).to_string()
+    };
+    if !joliet&&name_len>1{
+        if let Some(idx)=name.rfind(';'){if name[idx+1..].chars().all(|c|c.is_ascii_digit()){name.truncate(idx)}}
+        if name.ends_with('.')&&name.len()>1{name.pop();}
+    }
+    // Rock Ridge NM entries live in the system-use area after the padded file
+    // identifier.  Continuation entries are concatenated before use.
+    let sua_start=33+name_len+(name_len%2==0)as usize;
+    let mut rr=Vec::new();
+    if sua_start+4<=rec.len(){
+        let mut p=sua_start;
+        while p+4<=rec.len(){
+            let elen=rec[p+2]as usize;
+            if elen<4||p+elen>rec.len(){break}
+            if &rec[p..p+2]==b"NM"&&elen>5{rr.extend_from_slice(&rec[p+5..p+elen])}
+            p+=elen;
+        }
+    }
+    if !rr.is_empty()&&rr.iter().all(|b|*b>=0x20||*b==b'/'){
+        if let Ok(s)=String::from_utf8(rr){if !s.is_empty(){name=s}}
+    }
+    Some((IsoRecord{extent,size,flags,extattr:rec[1]as u64,name},pos+len))
+}
+
+fn parse_iso_directory(img:&[u8],sector_size:usize,extent:u64,size:u64,joliet:bool,prefix:&str,depth:usize,seen:&mut std::collections::BTreeSet<u64>,files:&mut Vec<(String,Vec<u8>,u64,bool)>,notes:&mut Vec<serde_json::Value>){
+    if depth>16||files.len()>=256||size==0||size>64*1024*1024||!seen.insert(extent){return}
+    let start=(extent as usize).saturating_mul(sector_size);
+    let end=start.saturating_add(size as usize);
+    if start>=img.len(){return}
+    let dir=&img[start..end.min(img.len())];
+    let mut pos=0usize;
+    while pos<dir.len()&&files.len()<256{
+        if dir[pos]==0{
+            pos=((pos/sector_size)+1)*sector_size;
+            if pos>=dir.len(){break}
+            continue
+        }
+        let Some((rec,next))=parse_iso_dir_record(dir,pos,joliet)else{break};
+        pos=next;
+        if rec.name=="."||rec.name==".."{continue}
+        let path=if prefix.is_empty(){rec.name.clone()}else{format!("{prefix}/{}",rec.name)};
+        if rec.flags&2!=0{
+            parse_iso_directory(img,sector_size,rec.extent,rec.size,joliet,&path,depth+1,seen,files,notes);
+        }else if rec.size>0&&rec.size<=32*1024*1024{
+            let fstart=((rec.extent+rec.extattr)as usize).saturating_mul(sector_size);
+            let fend=fstart.saturating_add(rec.size as usize);
+            if fstart<img.len(){
+                let data=img[fstart..fend.min(img.len())].to_vec();
+                files.push((path,data,rec.size,false));
+            }else{
+                notes.push(json!({"name":path,"size":rec.size,"extent":rec.extent,"status":"extent_outside_capture"}));
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_iso9660_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    if img.len()<17*2048{return (files,notes)}
+    let mut primary=None;let mut joliet=None;
+    for sector in 16..72{
+        let off=sector*2048;
+        if off+2048>img.len(){break}
+        let vd=&img[off..off+2048];
+        if vd.get(1..6)!=Some(b"CD001")||vd[6]!=1{continue}
+        match vd[0]{
+            255=>break,
+            1=>{if primary.is_none(){primary=Some((vd.to_vec(),false))}}
+            2=>{
+                let esc=&vd[88..120];
+                if esc.starts_with(b"%/@")||esc.starts_with(b"%/C")||esc.starts_with(b"%/E"){joliet=Some((vd.to_vec(),true))}
+            }
+            _=>{}
+        }
+    }
+    let Some((vd,joliet_mode))=joliet.or(primary)else{return (files,notes)};
+    let sector_size=vd.get(128..130).and_then(|x|x.try_into().ok()).map(u16::from_le_bytes).unwrap_or(2048)as usize;
+    if !(512..=4096).contains(&sector_size)||!sector_size.is_power_of_two(){return (files,notes)}
+    let Some((root,_))=parse_iso_dir_record(&vd,156,joliet_mode)else{return (files,notes)};
+    notes.push(json!({"status":"iso9660_mounted","sector_size":sector_size,"joliet":joliet_mode,"root_extent":root.extent,"root_size":root.size}));
+    let mut seen=std::collections::BTreeSet::new();
+    parse_iso_directory(img,sector_size,root.extent,root.size,joliet_mode,"",0,&mut seen,&mut files,&mut notes);
+    (files,notes)
+}
+
+
+pub(crate) fn is_udf_image(img:&[u8])->bool{
+    for lba in 16usize..32{
+        let off=lba*2048+1;
+        let Some(id)=img.get(off..off+5)else{break};
+        if id==b"NSR02"||id==b"NSR03"{return true}
+        if id==b"TEA01"{break}
+    }
+    false
+}
+
+fn walk_udf_directory(reader:&mut std::io::Cursor<&[u8]>,block_size:u32,partition_start:u32,fe_lba:u32,prefix:&str,depth:usize,seen:&mut std::collections::BTreeSet<u32>,files:&mut Vec<(String,Vec<u8>,u64,bool)>,notes:&mut Vec<serde_json::Value>){
+    if depth>16||files.len()>=256||!seen.insert(fe_lba){return}
+    let Some(entries)=udf_core::read_dir_at_lba(reader,block_size,partition_start,fe_lba)else{
+        notes.push(json!({"name":prefix,"fe_lba":fe_lba,"status":"udf_directory_unreadable"}));return
+    };
+    for entry in entries{
+        if files.len()>=256{break}
+        let path=if prefix.is_empty(){entry.name.clone()}else{format!("{prefix}/{}",entry.name)};
+        if entry.is_dir{
+            walk_udf_directory(reader,block_size,partition_start,entry.fe_lba,&path,depth+1,seen,files,notes);
+        }else if entry.size>0&&entry.size<=32*1024*1024{
+            if let Some(data)=udf_core::read_fe_data(reader,block_size,partition_start,entry.fe_lba){
+                files.push((path,data,entry.size,false));
+            }else{
+                notes.push(json!({"name":path,"fe_lba":entry.fe_lba,"size":entry.size,"status":"udf_file_unreadable"}));
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_udf_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    if !is_udf_image(img){return (files,notes)}
+    let mut reader=std::io::Cursor::new(img);
+    let Some(state)=udf_core::parse_udf_state(&mut reader)else{return (files,notes)};
+    notes.push(json!({"status":"udf_mounted","block_size":state.block_size,"partition_start":state.partition_start,"partition_kind":format!("{:?}",state.partition_kind),"partition_maps":state.partition_map_count}));
+    if state.partition_kind!=udf_core::UdfPartitionKind::Physical{
+        notes.push(json!({"status":"udf_partition_map_unsupported","partition_kind":format!("{:?}",state.partition_kind)}));
+        return (files,notes)
+    }
+    let mut seen=std::collections::BTreeSet::new();
+    walk_udf_directory(&mut reader,state.block_size,state.partition_start,state.root_fe_lba,"",0,&mut seen,&mut files,&mut notes);
+    (files,notes)
+}
+
 fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
     let sigs:&[(&[u8],&str,&str)]=&[
         (b"PK\x03\x04","zip","application/zip"),(b"%PDF-","pdf","application/pdf"),(b"\x89PNG\r\n\x1a\n","png","image/png"),(b"\xff\xd8\xff","jpg","image/jpeg"),(b"\x1f\x8b\x08","gz","application/gzip"),(b"7z\xbc\xaf\x27\x1c","7z","application/x-7z-compressed"),(b"Rar!\x1a\x07","rar","application/vnd.rar"),(b"MZ","exe","application/vnd.microsoft.portable-executable"),
@@ -1938,7 +2093,7 @@ fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
 
 struct UsbMassStorageAnalyzer;
 impl PcapAnalyzer for UsbMassStorageAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT/ext4 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT/ext4/NTFS/ISO9660/UDF 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -2125,6 +2280,26 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"ntfs","artifact":artifact}));
             }
             for note in nnotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            let (ifiles,inotes)=extract_iso9660_files(&img);
+            for (name,data,size,deleted) in ifiles.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\', ':']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_iso_bus{bus}_dev{device}_{clean}");
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_iso_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"iso9660","artifact":artifact}));
+            }
+            for note in inotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            let (uf,unotes)=extract_udf_files(&img);
+            for (name,data,size,deleted) in uf.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\', ':']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_udf_bus{bus}_dev{device}_{clean}");
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_udf_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"udf","artifact":artifact}));
+            }
+            for note in unotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
             // Raw carving across the reconstructed sectors.  ZIP/PNG/JPEG/PDF endings are trimmed;
             // other formats remain useful as contiguous-prefix artifacts for the recursive decoder.
             let scan_limit=img.len().saturating_sub(4).min(16*1024*1024);
@@ -2144,7 +2319,7 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 pos+=1;
             }
         }
-        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32、exFAT、ext2/3/4 与 NTFS 目录/删除项/ADS，同时支持捕获截断时的不完整数据"})))
+        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32、exFAT、ext2/3/4、NTFS 目录/删除项/ADS 与 ISO9660/Joliet/Rock Ridge 与 UDF 文件，同时支持捕获截断时的不完整数据"})))
     }
 }
 
@@ -2473,6 +2648,24 @@ mod usb_mass_storage_tests {
         let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
     }
 
+    fn iso_fixture()->Vec<u8>{
+        use std::io::Read;
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/iso9660_flag.iso.gz")[..]);
+        let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
+    }
+
+    #[test]
+    fn extracts_iso9660_joliet_and_rockridge_files() {
+        let img=iso_fixture();
+        assert_eq!(&img[32769..32774],b"CD001");
+        let (files,notes)=extract_iso9660_files(&img);
+        assert!(notes.iter().any(|x|x["status"]=="iso9660_mounted"),"{notes:?}");
+        assert!(files.iter().any(|(n,d,_,_)|(n=="flag.txt"||n=="FLAG.TXT")&&d==b"flag{iso9660_ok}\n"),"files {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
+        let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin"||n=="SUB/INNER.BIN").unwrap_or_else(||panic!("missing inner: {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>()));
+        assert_eq!(inner.1.len(),768);
+        assert_eq!(&inner.1[..16],&(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
     #[test]
     fn extracts_ext4_files_from_real_mkfs_image() {
         let img=ext4_fixture();
@@ -2482,6 +2675,37 @@ mod usb_mass_storage_tests {
         let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin").expect("inner.bin");
         assert_eq!(inner.1.len(),768);
         assert_eq!(inner.1[..16],(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    fn udf_fixture()->Vec<u8>{
+        use std::io::Read;
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/udf_flag.iso.gz")[..]);
+        let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
+    }
+
+    #[test]
+    fn extracts_udf_files_from_physical_partition_image() {
+        let img=udf_fixture();
+        assert!(is_udf_image(&img));
+        let (files,notes)=extract_udf_files(&img);
+        assert!(notes.iter().any(|x|x["status"]=="udf_mounted"),"{notes:?}");
+        assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{iso9660_ok}\n"),"files {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
+        let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin").unwrap_or_else(||panic!("missing inner: {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>()));
+        assert_eq!(inner.1.len(),768);
+        assert_eq!(&inner.1[..16],&(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn extracts_plain_and_rockridge_iso_names() {
+        use std::io::Read;
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/iso9660_plain.iso.gz")[..]);
+        let mut plain=Vec::new();d.read_to_end(&mut plain).unwrap();
+        let (files,_)=extract_iso9660_files(&plain);
+        assert!(files.iter().any(|(n,d,_,_)|n=="FLAG.TXT"&&d==b"flag{iso9660_ok}\n"),"plain {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/iso9660_rr.iso.gz")[..]);
+        let mut rr=Vec::new();d.read_to_end(&mut rr).unwrap();
+        let (files,_)=extract_iso9660_files(&rr);
+        assert!(files.iter().any(|(n,d,_,_)|n=="lower-flag-name.txt"&&d==b"flag{iso9660_ok}\n"),"rr {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
     }
 
     #[test]

@@ -36,6 +36,7 @@ byteorder.workspace = true
 aes-gcm.workspace = true
 rsa.workspace = true
 p12.workspace = true
+udf-core.workspace = true
 rc4.workspace = true
 image.workspace = true
 rqrr.workspace = true
