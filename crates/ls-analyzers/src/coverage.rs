@@ -716,13 +716,16 @@ impl PcapAnalyzer for KerberosAnalyzer{
             let roast=extract_kerberoast(&payload);
             if packets.len()<100{packets.push(json!({"packet_no":pn,"origin":origin,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>() ,"kerberoast":roast}))}
         }
-        let mut hashcat=Vec::new();
+        let mut hashcat=Vec::new();let mut roast_blobs=Vec::<(String,Vec<u8>,Vec<u8>,String,String)>::new();
         for pk in &packets{
             if let Some(r)=pk.get("kerberoast").and_then(|x|if x.is_null(){None}else{Some(x)}){
                 let realm=realms.iter().next().cloned().unwrap_or_default();
                 let user=principals.iter().find(|x|!x.ends_with('$')&&!x.contains('/')).cloned().unwrap_or_default();
                 let spn=principals.iter().find(|x|x.contains('/')).cloned().unwrap_or_else(||"krbtgt".to_string());
                 if r["etype"].as_i64()==Some(23){
+                    let csum_b=hex::decode(r["checksum16"].as_str().unwrap_or("")).unwrap_or_default();
+                    let edata_b=hex::decode(r["edata"].as_str().unwrap_or("")).unwrap_or_default();
+                    if csum_b.len()==16&&!edata_b.is_empty(){roast_blobs.push((r["kind"].as_str().unwrap_or("").to_string(),csum_b,edata_b,user.clone(),realm.clone()))}
                     if r["kind"].as_str()==Some("TGS-REP"){
                         hashcat.push(format!("$krb5tgs$23$*{}${}${}*${}${}",user,realm,spn,r["checksum16"].as_str().unwrap_or(""),r["edata"].as_str().unwrap_or("")))
                     }else{
@@ -731,7 +734,27 @@ impl PcapAnalyzer for KerberosAnalyzer{
                 }
             }
         }
-        Ok(result("kerberos",json!({"packets":packets.len(),"stream_messages":stream_hits,"realms":realms.len(),"principals":principals.len(),"roastable":hashcat.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set,"hashcat_lines":hashcat,"hashcat_modes":{"krb5tgs":13100,"krb5asrep":18200},"note":"etype23 RC4-HMAC 可直接爆破；AES etype 17/18 格式为 19900/19700 需完整 principal；TCP 88 流已按 4 字节长度前缀跨分片重组"})))
+
+        // offline rc4-hmac (etype 23) roast crack: K1=HMAC(MD4(utf16le(pw)),usage),
+        // K3=HMAC(K1,checksum), plaintext=RC4(K3,edata), verify HMAC(K1,plain)==checksum
+        let mut krb_cracked=Vec::new();
+        for (kind,csum,edata,user,realm) in &roast_blobs{
+            let usage:u32=if kind=="TGS-REP"{8}else{3};
+            let mut wordlist:Vec<String>=["password","123456","admin","test","secret","Password1","password123","Passw0rd","P@ssw0rd","qwerty","letmein","changeme","Summer2020","Winter2021"].iter().map(|x|x.to_string()).collect();
+            wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+            for pw in &wordlist{
+                let key=ls_crypto::ntlm_hash(pw);
+                let k1=hmac_md5_local(&key,&usage.to_le_bytes());
+                let k3=hmac_md5_local(&k1,csum);
+                let plain=ls_crypto::rc4_crypt(&k3,edata);
+                let verify=hmac_md5_local(&k1,&plain);
+                if verify[..16]==csum[..]{
+                    krb_cracked.push(json!({"kind":kind,"user":user,"realm":realm,"password":pw}));
+                    break
+                }
+            }
+        }
+        Ok(result("kerberos",json!({"packets":packets.len(),"stream_messages":stream_hits,"realms":realms.len(),"principals":principals.len(),"roastable":hashcat.len(),"cracked":krb_cracked.len()}),json!({"packets":packets,"msg_type_counts":msg_counts,"realms":realms,"principals":principals,"encryption_types":etype_set,"hashcat_lines":hashcat,"cracked_passwords":krb_cracked,"hashcat_modes":{"krb5tgs":13100,"krb5asrep":18200},"note":"etype23 RC4-HMAC 可直接爆破；AES etype 17/18 格式为 19900/19700 需完整 principal；TCP 88 流已按 4 字节长度前缀跨分片重组"})))
     }
 }
 
