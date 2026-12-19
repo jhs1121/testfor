@@ -432,6 +432,14 @@
   "heavy": false
  },
  {
+  "id": "rdp_clipboard",
+  "name": "RDP 剪贴板文件",
+  "group": "files",
+  "description": "解密后的 RDP TPKT/MCS/cliprdr 虚拟通道重组，恢复剪贴板文本和 FileContents 文件",
+  "default_enabled": true,
+  "heavy": false
+ },
+ {
   "id": "rmcp",
   "name": "RMCP+ / IPMI",
   "group": "remote",

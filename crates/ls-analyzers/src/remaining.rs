@@ -995,7 +995,7 @@ fn archive_password_candidates(db:&SessionDb,session_id:&str,artifact_rows:&[(St
         // Reconstructed keyboard input is often exactly the archive password in
         // USB forensics challenges (HackTM StrangePCAP style), without any
         // "password=" label.  Treat short printable lines/tokens as candidates.
-        if lname.contains("keyboard")||lname.contains("decoded_keys"){
+        if lname.contains("keyboard")||lname.contains("decoded_keys")||lname.contains("clipboard"){
             let text=String::from_utf8_lossy(&data[..data.len().min(8192)]);
             for tok in text.split_whitespace().take(100){
                 if tok.len()>=6&&tok.len()<=80&&tok.chars().all(|c|c.is_ascii_graphic()){push(tok)}

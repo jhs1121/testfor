@@ -51,21 +51,37 @@ struct TlsRecord {
 }
 
 fn parse_records(data: &[u8]) -> Vec<TlsRecord> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 5 <= data.len() {
-        let len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
-        if len > 18432 || pos + 5 + len > data.len() { break }
-        let ctype = data[pos];
-        if ![20, 21, 22, 23].contains(&ctype) { break }
-        out.push(TlsRecord {
-            ctype,
-            header: data[pos..pos + 5].try_into().unwrap(),
-            body: data[pos + 5..pos + 5 + len].to_vec(),
-        });
-        pos += 5 + len;
+    // TLS is often embedded after a protocol-specific prelude. RDP uses an
+    // X.224 negotiation/cookie exchange before starting TLS, while databases
+    // and proxies can have their own small setup bytes. Find the first record
+    // that looks like a TLS handshake, then parse contiguously from there.
+    let scan_limit=data.len().saturating_sub(5).min(4096);
+    let mut best=Vec::new();
+    for start in 0..=scan_limit{
+        if data[start]!=22||data.get(start+1)!=Some(&3){continue}
+        if !matches!(data.get(start+2),Some(0..=4)){continue}
+        let len=u16::from_be_bytes([data[start+3],data[start+4]])as usize;
+        if len<4||len>18432||start+5+len>data.len(){continue}
+        let hs_type=data[start+5];
+        if !matches!(hs_type,1|2|11|12|13|14|15|16){continue}
+        let mut out=Vec::new();
+        let mut pos=start;
+        while pos+5<=data.len(){
+            let len=u16::from_be_bytes([data[pos+3],data[pos+4]])as usize;
+            if len>18432||pos+5+len>data.len(){break}
+            let ctype=data[pos];
+            if ![20,21,22,23].contains(&ctype){break}
+            out.push(TlsRecord{
+                ctype,
+                header:data[pos..pos+5].try_into().unwrap(),
+                body:data[pos+5..pos+5+len].to_vec(),
+            });
+            pos+=5+len;
+        }
+        if out.len()>best.len(){best=out}
+        if !best.is_empty()&&start==0{break}
     }
-    out
+    best
 }
 
 fn handshake_messages(records: &[TlsRecord]) -> Vec<(u8, Vec<u8>)> {
@@ -287,12 +303,60 @@ fn scan_der_private_keys(source: &str, data: &[u8], keys: &mut BTreeMap<Vec<u8>,
     }
 }
 
+fn der_object_end(data: &[u8], start: usize) -> Option<usize> {
+    if data.get(start)!=Some(&0x30)||data.get(start+1).is_none(){return None}
+    let b1=data[start+1];
+    let (hdr,len)=if b1<0x80{(2usize,b1 as usize)}else{
+        let n=(b1&0x7f)as usize;
+        if n==0||n>4||start+2+n>data.len(){return None}
+        let mut len=0usize;
+        for b in &data[start+2..start+2+n]{len=(len<<8)|(*b as usize)}
+        (2+n,len)
+    };
+    let end=start+hdr+len;
+    if len>=32&&end<=data.len(){Some(end)}else{None}
+}
+
+fn scan_pkcs12_private_keys(source: &str, data: &[u8], keys: &mut BTreeMap<Vec<u8>, (String, rsa::RsaPrivateKey)>) {
+    use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
+    // PKCS#12/PFX files are DER sequences whose inner version is normally 3.
+    // Scan for that compact marker rather than assuming the artifact starts at
+    // the object boundary: HTTP responses and copied diagnostic bundles often
+    // prepend headers before the transferred PFX. Windows/mimikatz exports use
+    // legacy RC2/3DES PBE handled by the pure-Rust p12 crate.
+    if data.len()<32||data.len()>8*1024*1024{return}
+    let mut parsed_starts=std::collections::BTreeSet::<usize>::new();
+    for pos in data.windows(4).enumerate().filter_map(|(i,w)|(w==[0x02,0x01,0x03,0x30]).then_some(i)){
+        for start in (pos.saturating_sub(6)..pos).rev(){
+            if parsed_starts.contains(&start){continue}
+            let Some(end)=der_object_end(data,start)else{continue};
+            if end-start<64{continue}
+            let blob=&data[start..end];
+            let Ok(pfx)=p12::PFX::parse(blob)else{continue};
+            parsed_starts.insert(start);
+            if std::env::var("LS_DEBUG_PFX").is_ok(){eprintln!("pfx candidate {source} at {start} len {}",blob.len())}
+            for password in ["mimikatz","","password","123456","admin","test"]{
+                if !pfx.verify_mac(password){continue}
+                if std::env::var("LS_DEBUG_PFX").is_ok(){eprintln!("pfx mac ok {source} passlen {}",password.len())}
+                if let Ok(key_bags)=pfx.key_bags(password){
+                    for der in key_bags{
+                        if let Ok(key)=rsa::RsaPrivateKey::from_pkcs8_der(&der).or_else(|_|rsa::RsaPrivateKey::from_pkcs1_der(&der)){
+                            insert_rsa_private_key(keys,&format!("{source}.pfx"),key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn scan_private_key_blob(name: &str, data: &[u8], depth: usize, keys: &mut BTreeMap<Vec<u8>, (String, rsa::RsaPrivateKey)>) {
     if depth > 3 || data.len() > 64 * 1024 * 1024 { return }
     if data.len() <= 8 * 1024 * 1024 {
         let text = String::from_utf8_lossy(data);
         if text.contains("PRIVATE KEY") { try_parse_rsa_private_key_text(name, &text, keys) }
     }
+    scan_pkcs12_private_keys(name, data, keys);
     scan_der_private_keys(name, data, keys);
     if data.starts_with(b"\x1f\x8b") {
         use std::io::Read;
