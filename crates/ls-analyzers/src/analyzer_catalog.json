@@ -1059,7 +1059,7 @@
   "id": "usb_mass_storage",
   "name": "USB 大容量存储",
   "group": "files",
-  "description": "USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT 目录并雕刻嵌入文件",
+  "description": "USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT/ext4 目录并雕刻嵌入文件",
   "default_enabled": true,
   "heavy": false
  },

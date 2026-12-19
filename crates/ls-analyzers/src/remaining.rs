@@ -1443,6 +1443,111 @@ pub(crate) fn extract_exfat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Ve
     direct
 }
 
+
+fn ext4_magic_at(img:&[u8],off:usize)->bool{
+    off.checked_add(1082).map(|end|end<=img.len()&&img[off+1080]==0x53&&img[off+1081]==0xef).unwrap_or(false)
+}
+
+fn read_ext4_file_partial(fs:&ext4_view::Ext4,path:&ext4_view::PathBuf,max_bytes:usize)->Option<(Vec<u8>,u64)>{
+    let mut file=fs.open(path).ok()?;
+    let declared=file.metadata().len();
+    if declared==0||declared>32*1024*1024{return None}
+    let wanted=(declared as usize).min(max_bytes);
+    let mut data=Vec::with_capacity(wanted.min(1024*1024));
+    while data.len()<wanted{
+        let take=(wanted-data.len()).min(64*1024);
+        let start=data.len();
+        data.resize(start+take,0);
+        match file.read_bytes(&mut data[start..]){
+            Ok(0)=>{data.truncate(start);break}
+            Ok(n)=>{data.truncate(start+n)}
+            Err(_)=>{data.truncate(start);break}
+        }
+    }
+    Some((data,declared))
+}
+
+fn parse_ext4_dirs(fs:&ext4_view::Ext4,path:&ext4_view::PathBuf,depth:usize,out:&mut Vec<serde_json::Value>,files:&mut Vec<(String,Vec<u8>,u64,bool)>){
+    if depth>8||files.len()>=128{return}
+    let entries=match fs.read_dir(path){Ok(x)=>x,Err(e)=>{out.push(json!({"path":path.display().to_string(),"status":"ext4_readdir_error","error":e.to_string()}));return}};
+    for entry in entries{
+        let Ok(entry)=entry else{continue};
+        let name_bytes=entry.file_name();
+        if name_bytes==b"."||name_bytes==b".."{continue}
+        let pbuf=entry.path();
+        let display=pbuf.display().to_string().trim_start_matches('/').to_string();
+        let ty=match entry.file_type(){Ok(x)=>x,Err(_)=>continue};
+        if ty.is_dir(){
+            parse_ext4_dirs(fs,&pbuf,depth+1,out,files);
+        }else if ty.is_regular_file()||ty.is_symlink(){
+            // Ext4::open follows symlinks; looped or dangling links simply fail
+            // and are skipped like unreadable regular files.
+            let Some((data,declared))=read_ext4_file_partial(fs,&pbuf,32*1024*1024)else{continue};
+            if !data.is_empty(){
+                files.push((display,data,declared,false));
+            }else{
+                out.push(json!({"name":display,"status":"ext4_empty_or_unreadable"}));
+            }
+        }
+        if files.len()>=128{break}
+    }
+}
+
+fn extract_ext4_files_at(img:&[u8],base:usize)->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    if base>=img.len()||!ext4_magic_at(img,base){return (files,notes)}
+    let part=&img[base..];
+    let fs=match ext4_view::Ext4::load(Box::new(part.to_vec())){
+        Ok(x)=>x,
+        Err(e)=>{notes.push(json!({"status":"ext4_load_error","offset":base,"error":e.to_string()}));return (files,notes)}
+    };
+    notes.push(json!({"status":"ext4_mounted","offset":base,"label":fs.label().display().to_string()}));
+    let root=ext4_view::PathBuf::new(&"/");
+    parse_ext4_dirs(&fs,&root,0,&mut notes,&mut files);
+    (files,notes)
+}
+
+pub(crate) fn extract_ext4_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let direct=extract_ext4_files_at(img,0);
+    if !direct.0.is_empty(){return direct}
+    let mut candidates=Vec::<usize>::new();
+    if img.len()>=512&&img[510]==0x55&&img[511]==0xaa{
+        for i in 0..4{
+            let ent=446+i*16;
+            if img[ent+4]==0x83{
+                let lba=u32::from_le_bytes([img[ent+8],img[ent+9],img[ent+10],img[ent+11]])as usize;
+                let off=lba.saturating_mul(512);
+                if lba>0&&off+2048<=img.len(){candidates.push(off)}
+            }
+        }
+        // GPT Linux data partitions are common on modern removable media.  Do
+        // not depend on the exact partition-type GUID here: probing the ext
+        // superblock magic is both simpler and more tolerant of type mistakes.
+        if img.get(512..520)==Some(b"EFI PART"){
+            let entry_lba=u64::from_le_bytes(img[512+72..512+80].try_into().unwrap_or([0;8]));
+            let count=u32::from_le_bytes(img[512+80..512+84].try_into().unwrap_or([0;4])).min(128);
+            let esz=u32::from_le_bytes(img[512+84..512+88].try_into().unwrap_or([0;4])) as usize;
+            if (128..=1024).contains(&esz){
+                for i in 0..count as u64{
+                    let Some(pos)=entry_lba.checked_mul(512).and_then(|x|x.checked_add(i.checked_mul(esz as u64).unwrap_or(0))).and_then(|x|usize::try_from(x).ok()) else{continue};
+                    if pos+48>img.len(){continue}
+                    if img[pos..pos+16].iter().all(|x|*x==0){continue}
+                    let first=u64::from_le_bytes(img[pos+32..pos+40].try_into().unwrap_or([0;8]));
+                    if let Some(off)=first.checked_mul(512).and_then(|x|usize::try_from(x).ok()){
+                        if off+2048<=img.len()&&ext4_magic_at(img,off){candidates.push(off)}
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();candidates.dedup();
+    for off in candidates{
+        let part=extract_ext4_files_at(img,off);
+        if !part.0.is_empty(){return part}
+    }
+    direct
+}
+
 fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
     let sigs:&[(&[u8],&str,&str)]=&[
         (b"PK\x03\x04","zip","application/zip"),(b"%PDF-","pdf","application/pdf"),(b"\x89PNG\r\n\x1a\n","png","image/png"),(b"\xff\xd8\xff","jpg","image/jpeg"),(b"\x1f\x8b\x08","gz","application/gzip"),(b"7z\xbc\xaf\x27\x1c","7z","application/x-7z-compressed"),(b"Rar!\x1a\x07","rar","application/vnd.rar"),(b"MZ","exe","application/vnd.microsoft.portable-executable"),
@@ -1468,7 +1573,7 @@ fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
 
 struct UsbMassStorageAnalyzer;
 impl PcapAnalyzer for UsbMassStorageAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT/ext4 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -1635,6 +1740,16 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"exfat","artifact":artifact}));
             }
             for note in xnotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            let (ef,enotes)=extract_ext4_files(&img);
+            for (name,data,size,deleted) in ef.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_ext4_bus{bus}_dev{device}_{clean}");
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_ext4_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"ext4","artifact":artifact}));
+            }
+            for note in enotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
             // Raw carving across the reconstructed sectors.  ZIP/PNG/JPEG/PDF endings are trimmed;
             // other formats remain useful as contiguous-prefix artifacts for the recursive decoder.
             let scan_limit=img.len().saturating_sub(4).min(16*1024*1024);
@@ -1654,7 +1769,7 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 pos+=1;
             }
         }
-        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32 与 exFAT 目录/删除项，同时支持捕获截断时的不完整数据"})))
+        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32、exFAT 与 ext2/3/4 目录/删除项，同时支持捕获截断时的不完整数据"})))
     }
 }
 
@@ -1938,6 +2053,49 @@ mod usb_mass_storage_tests {
         let deleted=files.iter().find(|(n,_,_,_)|n=="dir/very_long_flag_file_name.txt").expect("deleted file");
         assert!(deleted.3);
         assert_eq!(&deleted.1,b"flag{long_exfat_name_ok}");
+    }
+
+    fn ext4_fixture()->Vec<u8>{
+        use std::io::Read;
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/ext4_flag.img.gz")[..]);
+        let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
+    }
+
+    #[test]
+    fn extracts_ext4_files_from_real_mkfs_image() {
+        let img=ext4_fixture();
+        let (files,notes)=extract_ext4_files(&img);
+        assert!(notes.iter().any(|n|n["status"]=="ext4_mounted"),"{notes:?}");
+        assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{ext4_ok}\n"),"{files:?}");
+        let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin").expect("inner.bin");
+        assert_eq!(inner.1.len(),768);
+        assert_eq!(inner.1[..16],(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn follows_mbr_and_gpt_to_ext4_volume() {
+        let volume=ext4_fixture();
+        for gpt in [false,true]{
+            let mut disk=vec![0u8;2048*512+volume.len()];
+            disk[510]=0x55;disk[511]=0xaa;
+            if gpt{
+                disk[512..520].copy_from_slice(b"EFI PART");
+                disk[512+72..512+80].copy_from_slice(&2u64.to_le_bytes());
+                disk[512+80..512+84].copy_from_slice(&1u32.to_le_bytes());
+                disk[512+84..512+88].copy_from_slice(&128u32.to_le_bytes());
+                let ent=1024;
+                disk[ent..ent+16].copy_from_slice(&[0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4]);
+                disk[ent+32..ent+40].copy_from_slice(&2048u64.to_le_bytes());
+                disk[ent+40..ent+48].copy_from_slice(&(2048u64+volume.len()as u64/512).to_le_bytes());
+            }else{
+                disk[446+4]=0x83;
+                disk[446+8..446+12].copy_from_slice(&2048u32.to_le_bytes());
+                disk[446+12..446+16].copy_from_slice(&(volume.len()as u32/512).to_le_bytes());
+            }
+            disk[2048*512..].copy_from_slice(&volume);
+            let (files,_notes)=extract_ext4_files(&disk);
+            assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{ext4_ok}\n"),"gpt {gpt} {files:?}");
+        }
     }
 
 }
