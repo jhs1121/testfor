@@ -827,7 +827,7 @@
   "id": "flags",
   "name": "Flag 检测",
   "group": "threat",
-  "description": "CTF Flag 明文/多编码/递归 artifact 检测，含压缩包、图片/音频隐写、RTTY/PSK31/modem 解码结果",
+  "description": "CTF Flag 明文/多编码/递归 artifact 检测，含压缩包、图片/音频隐写、RTTY/PSK31/modem/SSTV 解码结果",
   "default_enabled": true,
   "heavy": false
  },

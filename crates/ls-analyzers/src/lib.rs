@@ -145,6 +145,13 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                         }
                                     }
                                 }
+                                if let Some(decoded)=crate::decode::try_wav_sstv(&data){
+                                    let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name);
+                                    let outname=format!("sstv_image_{stem}.png");
+                                    if db.store_file_artifact(session_id,"sstv_image",&outname,Some("image/png"),&decoded,json!({"source_artifact":name,"hint":"SSTV decoded image"})).is_ok()&&rows.len()<800{
+                                        rows.push((outname,decoded));
+                                    }
+                                }
                             }
                             continue
                         }

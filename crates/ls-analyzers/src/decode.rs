@@ -986,6 +986,256 @@ pub fn try_wav_psk31(b:&[u8])->Option<Vec<u8>>{
     Some(format!("[{mode} {carrier:.0}Hz]\n{text}").into_bytes())
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum SstvMode{Robot36,Robot8Bw,Robot24Bw,MartinM1,MartinM2,ScottieS1,ScottieS2,ScottieDx}
+
+fn sstv_frequency_track(samples:&[i16],rate:u32)->Option<(Vec<f32>,Vec<f64>)>{
+    use num_complex::Complex32 as C32;
+    if rate<6000||samples.len()<rate as usize/2{return None}
+    // Build the analytic signal with a Hilbert transform.  Unlike a narrow
+    // quadrature low-pass, this has no frequency-dependent group delay; that
+    // matters because SSTV uses the 1100/1200 Hz VIS/sync tones as the timing
+    // reference for scan tones spanning 1500..2300 Hz.
+    let mut iq:Vec<C32>=samples.iter().map(|x|C32::new(*x as f32/32768.0,0.0)).collect();
+    let n=iq.len();
+    let mut planner=rustfft::FftPlanner::<f32>::new();
+    let fft=planner.plan_fft_forward(n);
+    let ifft=planner.plan_fft_inverse(n);
+    fft.process(&mut iq);
+    for k in 0..n{
+        if 2*k<n&&k!=0{iq[k]*=2.0}else if 2*k>n{iq[k]=C32::new(0.0,0.0)}
+    }
+    ifft.process(&mut iq);
+    let inv=1.0/n as f32;
+    for x in &mut iq{*x*=inv}
+    let fs=rate as f32;
+    let mut freq=Vec::with_capacity(n.saturating_sub(1));
+    for w in iq.windows(2){
+        let cross=w[1]*w[0].conj();
+        let mut hz=cross.arg()*fs/(2.0*std::f32::consts::PI);
+        if !hz.is_finite(){hz=0.0}
+        freq.push(hz.clamp(0.0,fs/2.0));
+    }
+    if freq.len()<rate as usize/2{return None}
+    // Only a very small moving average is needed for numerical noise.  Long
+    // filtering would smear the short chroma pixels used by Robot modes.
+    let smooth=(rate as usize/5000).max(1); // about 0.2 ms
+    let mut sm=vec![0f32;freq.len()];
+    let mut acc=0f32;
+    for i in 0..freq.len(){
+        acc+=freq[i];
+        if i>=smooth{acc-=freq[i-smooth]}
+        let n=(i+1).min(smooth) as f32;
+        sm[i]=acc/n;
+    }
+    let mut prefix=Vec::with_capacity(sm.len()+1);prefix.push(0f64);
+    for x in sm{prefix.push(prefix.last().unwrap()+x as f64)}
+    Some((freq,prefix))
+}
+
+fn freq_avg(prefix:&[f64],start:f64,end:f64)->f64{
+    if end<=start||start<0.0{return 0.0}
+    let a=start.floor().max(0.0) as usize;
+    let b=end.ceil().max(a as f64+1.0) as usize;
+    if a+1>=prefix.len(){return 0.0}
+    let b=b.min(prefix.len()-1);
+    if b<=a{return 0.0}
+    (prefix[b]-prefix[a])/(b-a) as f64
+}
+
+fn decode_sstv_vis(prefix:&[f64],rate:u32)->Option<(SstvMode,usize)>{
+    let fs=rate as f64;
+    let max_start=((prefix.len() as f64)-15.0*fs).max(0.0).min(20.0*fs);
+    if max_start<fs{return None}
+    let step=(fs*0.002).max(1.0) as usize;
+    let avg=|pos:f64,ms0:f64,ms1:f64|freq_avg(prefix,pos+ms0*fs/1000.0,pos+ms1*fs/1000.0);
+    let mut best:Option<(f64,SstvMode,usize,u8)>=None;
+    let mut posi=0usize;
+    while (posi as f64)<max_start{
+        let pos=posi as f64;
+        let l1=avg(pos,80.0,240.0);
+        if (l1-1900.0).abs()<130.0{
+            let sync=avg(pos,301.0,308.0);
+            let l2=avg(pos,360.0,560.0);
+            let start=avg(pos,613.0,636.0);
+            let stop=avg(pos,883.0,906.0);
+            if (sync-1200.0).abs()<130.0&&(l2-1900.0).abs()<130.0&&(start-1200.0).abs()<130.0&&(stop-1200.0).abs()<130.0{
+                let mut vis=0u8;let mut ones=0u8;let mut biterr=0f64;
+                for bit in 0..7{
+                    let off=640.0+bit as f64*30.0;
+                    let f=avg(pos,off+6.0,off+24.0);
+                    let one=f<1210.0;
+                    if one{vis|=1<<bit;ones+=1}
+                    biterr+=(f-if one{1100.0}else{1300.0}).abs()/100.0;
+                }
+                let pf=avg(pos,856.0,874.0);
+                let parity_one=pf<1210.0;
+                let parity_err=if parity_one as u8!=ones&1{1.5}else{0.0};
+                let mode=match vis{
+                    0x08=>Some(SstvMode::Robot36),
+                    0x02=>Some(SstvMode::Robot8Bw),
+                    0x0a=>Some(SstvMode::Robot24Bw),
+                    0x2c=>Some(SstvMode::MartinM1),
+                    0x28=>Some(SstvMode::MartinM2),
+                    0x3c=>Some(SstvMode::ScottieS1),
+                    0x38=>Some(SstvMode::ScottieS2),
+                    0x4c=>Some(SstvMode::ScottieDx),
+                    _=>None,
+                };
+                if let Some(mode)=mode{
+                    let score=(l1-1900.0).abs()/100.0+(sync-1200.0).abs()/100.0+(l2-1900.0).abs()/100.0+(start-1200.0).abs()/100.0+(stop-1200.0).abs()/100.0+biterr+parity_err;
+                    if best.as_ref().map(|(s,_,_,_)|score<*s).unwrap_or(true){
+                        let image_start=posi+(0.910*fs) as usize;
+                        best=Some((score,mode,image_start,vis));
+                    }
+                }
+            }
+        }
+        posi+=step;
+    }
+    let (score,mode,start,_)=best?;
+    if score>9.0||start>=prefix.len().saturating_sub(2){None}else{Some((mode,start))}
+}
+
+fn sstv_sample_channel(prefix:&[f64],rate:u32,start:f64,scan_ms:f64,width:usize,shift_ms:f64)->Vec<u8>{
+    let fs=rate as f64;
+    let pix=scan_ms*fs/1000.0/width as f64;
+    let start=start+shift_ms*fs/1000.0;
+    let mut out=vec![0u8;width];
+    for (x,v) in out.iter_mut().enumerate(){
+        let a=start+x as f64*pix+pix*0.22;
+        let b=start+(x+1) as f64*pix-pix*0.18;
+        let hz=freq_avg(prefix,a,b);
+        *v=((hz-1500.0)*255.0/800.0).round().clamp(0.0,255.0) as u8;
+    }
+    out
+}
+
+fn png_rgb(width:usize,height:usize,pixels:&[u8])->Option<Vec<u8>>{
+    if pixels.len()<width*height*3{return None}
+    let img=image::RgbImage::from_raw(width as u32,height as u32,pixels[..width*height*3].to_vec())?;
+    let mut cur=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut cur,image::ImageFormat::Png).ok()?;
+    Some(cur.into_inner())
+}
+
+fn png_gray(width:usize,height:usize,pixels:&[u8])->Option<Vec<u8>>{
+    if pixels.len()<width*height{return None}
+    let img=image::GrayImage::from_raw(width as u32,height as u32,pixels[..width*height].to_vec())?;
+    let mut cur=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(img).write_to(&mut cur,image::ImageFormat::Png).ok()?;
+    Some(cur.into_inner())
+}
+
+fn decode_robot36(prefix:&[f64],rate:u32,start:usize)->Option<Vec<u8>>{
+    let fs=rate as f64;let width=320usize;let height=240usize;
+    let line=150.0*fs/1000.0;
+    if start as f64+line*height as f64>prefix.len() as f64+fs*0.03{return None}
+    let mut ys=Vec::with_capacity(height);let mut chroma=Vec::with_capacity(height);
+    for y in 0..height{
+        let line_start=start as f64+y as f64*line;
+        ys.push(sstv_sample_channel(prefix,rate,line_start+12.0*fs/1000.0,88.0,width,0.0));
+        chroma.push(sstv_sample_channel(prefix,rate,line_start+106.0*fs/1000.0,44.0,width,-0.75));
+    }
+    let mut rgb=vec![0u8;width*height*3];
+    for y in 0..height{
+        let cr_line=if y%2==0{y}else{y.saturating_sub(1)};
+        let cb_line=if y%2==1{y}else{(y+1).min(height-1)};
+        for x in 0..width{
+            let yy=ys[y][x] as f32;
+            let cb=chroma[cb_line][x] as f32-128.0;
+            let cr=chroma[cr_line][x] as f32-128.0;
+            let r=(yy+1.402*cr).round().clamp(0.0,255.0) as u8;
+            let g=(yy-0.344136*cb-0.714136*cr).round().clamp(0.0,255.0) as u8;
+            let b=(yy+1.772*cb).round().clamp(0.0,255.0) as u8;
+            let p=(y*width+x)*3;rgb[p]=r;rgb[p+1]=g;rgb[p+2]=b;
+        }
+    }
+    png_rgb(width,height,&rgb)
+}
+
+fn decode_martin(prefix:&[f64],rate:u32,start:usize,wide:bool)->Option<Vec<u8>>{
+    let fs=rate as f64;
+    let width=if wide{320usize}else{160usize};
+    let height=256usize;
+    let scan=if wide{146.432}else{73.216};
+    let sync=4.862f64;let gap=0.572f64;
+    let line=(sync+4.0*gap+3.0*scan)*fs/1000.0;
+    if start as f64+line*height as f64>prefix.len() as f64+fs*0.03{return None}
+    let mut rgb=vec![0u8;width*height*3];
+    for y in 0..height{
+        let line_start=start as f64+y as f64*line;
+        let green_start=line_start+(sync+gap)*fs/1000.0;
+        let blue_start=green_start+(scan+gap)*fs/1000.0;
+        let red_start=blue_start+(scan+gap)*fs/1000.0;
+        let green=sstv_sample_channel(prefix,rate,green_start,scan,width,0.0);
+        let blue=sstv_sample_channel(prefix,rate,blue_start,scan,width,0.0);
+        let red=sstv_sample_channel(prefix,rate,red_start,scan,width,0.0);
+        for x in 0..width{
+            let p=(y*width+x)*3;rgb[p]=red[x];rgb[p+1]=green[x];rgb[p+2]=blue[x];
+        }
+    }
+    png_rgb(width,height,&rgb)
+}
+
+fn decode_scottie(prefix:&[f64],rate:u32,start:usize,width:usize,scan_ms:f64)->Option<Vec<u8>>{
+    let fs=rate as f64;let height=256usize;let sync=9.0f64;let gap=1.5f64;
+    // Scottie places the horizontal sync immediately before the red channel
+    // rather than at the start of the line.  PySSTV-compatible timing has a
+    // black separator both after one channel and before the next.
+    let line=(sync+6.0*gap+3.0*scan_ms)*fs/1000.0;
+    if start as f64+line*height as f64>prefix.len() as f64+fs*0.03{return None}
+    let mut rgb=vec![0u8;width*height*3];
+    for y in 0..height{
+        let line_start=start as f64+y as f64*line;
+        let green_start=line_start+gap*fs/1000.0;
+        let blue_start=green_start+(scan_ms+2.0*gap)*fs/1000.0;
+        let red_start=blue_start+(scan_ms+sync+2.0*gap)*fs/1000.0;
+        let green=sstv_sample_channel(prefix,rate,green_start,scan_ms,width,0.0);
+        let blue=sstv_sample_channel(prefix,rate,blue_start,scan_ms,width,0.0);
+        let red=sstv_sample_channel(prefix,rate,red_start,scan_ms,width,0.0);
+        for x in 0..width{
+            let p=(y*width+x)*3;rgb[p]=red[x];rgb[p+1]=green[x];rgb[p+2]=blue[x];
+        }
+    }
+    png_rgb(width,height,&rgb)
+}
+
+fn decode_robot_gray(prefix:&[f64],rate:u32,start:usize,width:usize,height:usize,scan_ms:f64)->Option<Vec<u8>>{
+    let fs=rate as f64;let sync=7.0f64;
+    let line=(sync+scan_ms)*fs/1000.0;
+    if start as f64+line*height as f64>prefix.len() as f64+fs*0.03{return None}
+    let mut gray=vec![0u8;width*height];
+    for y in 0..height{
+        let line_start=start as f64+y as f64*line;
+        let row=sstv_sample_channel(prefix,rate,line_start+sync*fs/1000.0,scan_ms,width,0.0);
+        gray[y*width..(y+1)*width].copy_from_slice(&row);
+    }
+    png_gray(width,height,&gray)
+}
+
+
+pub fn try_wav_sstv(b:&[u8])->Option<Vec<u8>>{
+    let (rate,samples)=decode_wav_pcm(b)?;
+    if rate<8000||samples.len()<rate as usize*5{return None}
+    // SSTV modes used in CTFs are normally below three minutes.  Keeping a
+    // generous cap prevents pathological multi-hour audio from causing very
+    // large allocations while still covering Martin/Scottie-length images.
+    let cap=samples.len().min(rate as usize*130);
+    let (_freq,prefix)=sstv_frequency_track(&samples[..cap],rate)?;
+    let (mode,start)=decode_sstv_vis(&prefix,rate)?;
+    match mode{
+        SstvMode::Robot36=>decode_robot36(&prefix,rate,start),
+        SstvMode::Robot8Bw=>decode_robot_gray(&prefix,rate,start,160,120,60.0),
+        SstvMode::Robot24Bw=>decode_robot_gray(&prefix,rate,start,320,240,93.0),
+        SstvMode::MartinM1=>decode_martin(&prefix,rate,start,true),
+        SstvMode::MartinM2=>decode_martin(&prefix,rate,start,false),
+        SstvMode::ScottieS1=>decode_scottie(&prefix,rate,start,320,136.74),
+        SstvMode::ScottieS2=>decode_scottie(&prefix,rate,start,160,86.564),
+        SstvMode::ScottieDx=>decode_scottie(&prefix,rate,start,320,344.1),
+    }
+}
+
 pub fn try_image_qr(b:&[u8])->Option<Vec<u8>>{
     if !(b.starts_with(b"\x89PNG\r\n\x1a\n")||b.starts_with(b"\xff\xd8\xff")||b.starts_with(b"BM")){return None}
     let img=image::load_from_memory(b).ok()?;
@@ -1552,6 +1802,10 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             let mut c = chain.clone(); c.push("wav_psk31".into());
             stack.push((dec, c, depth + 1));
         }
+        if let Some(dec) = timed!("wav_sstv",try_wav_sstv(&cur)) {
+            let mut c = chain.clone(); c.push("wav_sstv".into());
+            stack.push((dec, c, depth + 1));
+        }
         if let Some(dec) = timed!("ffsk_modem",try_ffsk_modem(&cur)) {
             let mut c = chain.clone(); c.push("ffsk_modem".into());
             stack.push((dec, c, depth + 1));
@@ -1765,4 +2019,54 @@ mod tests{
         let text=String::from_utf8_lossy(&out);
         assert!(text.contains("flag{qpsk31_ok}"),"{text}");
     }
+    fn sstv_synth_segments(segments:&[(f64,f64)],rate:u32)->Vec<i16>{
+        let spms=rate as f64/1000.0;
+        let mut out=Vec::new();let mut emitted=0usize;let mut target=0f64;let mut phase=0f64;
+        for &(freq,ms) in segments{
+            target+=ms*spms;
+            let end=target.floor() as usize;
+            while emitted<end{
+                phase+=2.0*std::f64::consts::PI*freq/rate as f64;
+                out.push((phase.sin()*14000.0) as i16);
+                emitted+=1;
+            }
+        }
+        out
+    }
+
+    fn robot36_test_wav(rate:u32)->Vec<u8>{
+        let mut segs=vec![(1900.0,300.0),(1200.0,10.0),(1900.0,300.0),(1200.0,30.0)];
+        let vis=0x08u8;let mut ones=0u8;
+        for bit in 0..7{
+            let one=(vis>>bit)&1!=0;if one{ones+=1}
+            segs.push((if one{1100.0}else{1300.0},30.0));
+        }
+        segs.push((if ones&1!=0{1100.0}else{1300.0},30.0));
+        segs.push((1200.0,30.0));
+        for y in 0..240usize{
+            segs.push((1200.0,9.0));segs.push((1500.0,3.0));
+            for x in 0..320usize{
+                let v=(x*255/319) as f64;
+                segs.push((1500.0+800.0*v/255.0,88.0/320.0));
+            }
+            segs.push((if y%2==0{1500.0}else{2300.0},4.5));segs.push((1900.0,1.5));
+            for _x in 0..320usize{segs.push((1500.0+800.0*128.0/255.0,44.0/320.0))}
+        }
+        let mut samples=vec![0i16;rate as usize/5];
+        samples.extend(sstv_synth_segments(&segs,rate));
+        wav16(&samples,rate)
+    }
+
+    #[test]
+    fn decodes_robot36_sstv_image(){
+        let wav=robot36_test_wav(11025);
+        let png=try_wav_sstv(&wav).expect("sstv decode");
+        let img=image::load_from_memory(&png).expect("png").to_rgb8();
+        assert_eq!((img.width(),img.height()),(320,240));
+        let dark=img.get_pixel(8,20);
+        let bright=img.get_pixel(312,20);
+        assert!(dark[0]<80&&dark[1]<80&&dark[2]<80,"dark {dark:?}");
+        assert!(bright[0]>170&&bright[1]>170&&bright[2]>170,"bright {bright:?}");
+    }
+
 }
