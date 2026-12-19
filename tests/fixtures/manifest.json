@@ -122,5 +122,9 @@
  "ppp_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{pap_creds_ok}"
+ },
+ "gtc_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{eap_gtc_ok}"
  }
 }
