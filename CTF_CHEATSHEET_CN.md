@@ -35,7 +35,7 @@ target\release\lovelyspark-clone-app.exe
 | LTE/EPS Diameter 位置 | `diameter_location` 模块：滑窗识别 Diameter message，递归解析 `EPS-Location-Information(1496)` / `MME-Location-Information(1600)`，提取 `E-UTRAN-Cell-Global-Identity(1602)`、TAI/CGI；输出原始 hex、lower/upper hex text MD5、raw bytes MD5，覆盖网鼎杯青龙 misc01；公开题解的“MD5 加密”实际是 lowercase hex 字符串的 MD5 |
 | WiFi 握手 | `wifi` 模块自动识别 M1-M4、内置弱口令首轮爆破并解密 CCMP/TKIP 数据帧；`crack_wpa` op 可传字典，`export_wifi_handshake` 可导 hashcat；真实 picoCTF WPA-ing Out 自动破解 `mickeymouse` 并解密 172 帧 |
 | 加密压缩包 | `archive_recovery`/`crack_zip`：收割 FTP PASS/HTTP 表单/文件名/注释/`pass****` 掩码候选，四位数字掩码最多 10k 自动爆破；ZIP 伪加密 bit 自动清除，RAR/7z 密码提取；残留 ZipCrypto 导出 bkcrack known-plaintext 工作流 JSON |
-| USB 键盘/大容量存储 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声；`usb_mass_storage`：BOT CBW/CSW 与 UAS tag/sense 配对，SCSI READ/WRITE 6/10/12/16 按 LBA 重组磁盘镜像，FAT12/16/32 文件提取 + ZIP/PNG/JPEG/PDF/压缩包 carving；HackTM StrangePCAP 类“磁盘镜像+键盘密码”题型可自动串联到加密 ZIP 条目和混合前缀 flag |
+| USB 键盘/大容量存储 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声；`usb_mass_storage`：BOT CBW/CSW 与 UAS tag/sense 配对，SCSI READ/WRITE 6/10/12/16 按 LBA 重组磁盘镜像，FAT12/16/32 + exFAT（UTF-16 长文件名、目录递归、FAT-chain/contiguous、删除项）文件提取 + ZIP/PNG/JPEG/PDF/压缩包 carving；TFTP/HTTP/压缩包传出的磁盘镜像也会递归提取；HackTM StrangePCAP 类“磁盘镜像+键盘密码”题型可自动串联到加密 ZIP 条目和混合前缀 flag |
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
 | USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |

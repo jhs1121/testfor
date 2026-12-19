@@ -107,6 +107,22 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                     let mut rowidx=0usize;
                     while rowidx<rows.len(){
                         let (name,data)=rows[rowidx].clone();rowidx+=1;
+                        let diskish=data.len()>=512&&data.len()<=64*1024*1024&&(data.get(3..11)==Some(b"EXFAT   ")||(data[510]==0x55&&data[511]==0xaa));
+                        if diskish&&!name.starts_with("usb_mass_storage_"){
+                            for (fs,files) in [("fat",crate::remaining::extract_fat_files(&data).0),("exfat",crate::remaining::extract_exfat_files(&data).0)]{
+                                for (fname,fdata,size,deleted) in files.into_iter().take(40){
+                                    if fdata.is_empty()||fdata.len()>32*1024*1024{continue}
+                                    let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name).chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(32).collect::<String>();
+                                    let clean=fname.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>();
+                                    let outname=format!("diskfs_{fs}_{stem}_{clean}");
+                                    let captured_size=fdata.len();
+                                    let complete=captured_size as u64>=size;
+                                    if db.store_file_artifact(session_id,"disk_image_file",&outname,None,&fdata,json!({"source_artifact":name,"name":fname,"filesystem":fs,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).is_ok()&&rows.len()<800{
+                                        rows.push((outname,fdata));
+                                    }
+                                }
+                            }
+                        }
                         if data.len()>512*1024{
                             // Modem WAV payloads are often multi-megabyte.  Unlike the generic recursive
                             // decoder, the FFSK chain is linear in the audio length, so run this targeted

@@ -1284,7 +1284,7 @@ fn extract_fat_files_direct(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serd
     (files,notes)
 }
 
-fn extract_fat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+pub(crate) fn extract_fat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
     let direct=extract_fat_files_direct(img);
     if !direct.0.is_empty(){return direct}
     // Real USB disk dumps often have an MBR before the FAT volume.  Follow the
@@ -1299,6 +1299,143 @@ fn extract_fat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json:
             let off=lba.saturating_mul(512);
             if lba>0&&off+512<=img.len(){
                 let part=extract_fat_files_direct(&img[off..]);
+                if !part.0.is_empty(){return part}
+            }
+        }
+    }
+    direct
+}
+
+#[derive(Clone,Copy)]
+struct ExfatLayout{bytes_per_cluster:usize,fat_start:usize,heap_start:usize,root_cluster:u32}
+
+fn exfat_layout(img:&[u8])->Option<ExfatLayout>{
+    if img.len()<512||img.get(3..11)!=Some(b"EXFAT   ")||img[510]!=0x55||img[511]!=0xaa{return None}
+    if img[108]>12||img[109]>8{return None}
+    let bps=1usize<<img[108];
+    let bpc=bps.checked_mul(1usize<<img[109])?;
+    let fat_off=u32::from_le_bytes(img[80..84].try_into().ok()?)as usize;
+    let fat_len=u32::from_le_bytes(img[84..88].try_into().ok()?)as usize;
+    let heap_off=u32::from_le_bytes(img[88..92].try_into().ok()?)as usize;
+    let root_cluster=u32::from_le_bytes(img[96..100].try_into().ok()?);
+    if bps<512||bpc<bps||fat_len==0||root_cluster<2{return None}
+    let fat_start=fat_off.checked_mul(bps)?;
+    let heap_start=heap_off.checked_mul(bps)?;
+    if fat_start>=img.len()||heap_start>=img.len(){return None}
+    Some(ExfatLayout{bytes_per_cluster:bpc,fat_start,heap_start,root_cluster})
+}
+
+fn exfat_cluster_offset(l:ExfatLayout,cluster:u32)->Option<usize>{
+    if cluster<2{return None}
+    l.heap_start.checked_add((cluster as usize-2).checked_mul(l.bytes_per_cluster)?)
+}
+
+fn exfat_fat_entry(img:&[u8],l:ExfatLayout,cluster:u32)->u32{
+    let Some(pos)=l.fat_start.checked_add(cluster as usize*4)else{return 0xfffffff8};
+    let Some(b)=img.get(pos..pos+4)else{return 0xfffffff8};
+    u32::from_le_bytes(b.try_into().unwrap_or([0xff;4]))
+}
+
+fn exfat_read_allocation(img:&[u8],l:ExfatLayout,start_cluster:u32,length:u64,contiguous:bool,max_bytes:usize)->Vec<u8>{
+    let wanted=(length as usize).min(max_bytes);
+    if start_cluster<2||wanted==0{return Vec::new()}
+    if contiguous{
+        let Some(off)=exfat_cluster_offset(l,start_cluster)else{return Vec::new()};
+        if off>=img.len(){return Vec::new()}
+        let end=off.saturating_add(wanted).min(img.len());
+        return img[off..end].to_vec()
+    }
+    let mut out=Vec::new();let mut cl=start_cluster;let mut seen=std::collections::BTreeSet::new();
+    while cl>=2&&cl<0xfffffff8&&seen.insert(cl)&&out.len()<wanted{
+        let Some(off)=exfat_cluster_offset(l,cl)else{break};
+        if off>=img.len(){break}
+        let take=(wanted-out.len()).min(l.bytes_per_cluster);
+        let end=off.saturating_add(take).min(img.len());
+        out.extend_from_slice(&img[off..end]);
+        let next=exfat_fat_entry(img,l,cl);
+        if next==cl{break}
+        cl=next;
+    }
+    out.truncate(wanted);
+    out
+}
+
+fn exfat_filename_units(entry:&[u8])->Vec<u16>{
+    let mut out=Vec::new();
+    for pos in (2..32).step_by(2){
+        if pos+1>=entry.len(){break}
+        let u=u16::from_le_bytes([entry[pos],entry[pos+1]]);
+        if u!=0{out.push(u)}
+    }
+    out
+}
+
+fn parse_exfat_dirs(img:&[u8],l:ExfatLayout,dir:&[u8],prefix:&str,depth:usize,visited:&mut std::collections::BTreeSet<u32>,out:&mut Vec<serde_json::Value>,files:&mut Vec<(String,Vec<u8>,u64,bool)>){
+    if depth>6||files.len()>=128{return}
+    for pos in (0..dir.len().saturating_sub(31)).step_by(32){
+        let first=dir[pos];
+        if first==0{break}
+        if first&0x7f!=0x05{continue}
+        let deleted=first&0x80==0;
+        let attr=u16::from_le_bytes([dir[pos+4],dir[pos+5]]);
+        let sp=pos+32;
+        if sp+32>dir.len()||dir[sp]&0x7f!=0x40{continue}
+        let stream=&dir[sp..sp+32];
+        let flags=stream[1];
+        let name_len=(stream[3]as usize).min(255);
+        let valid_len=u64::from_le_bytes(stream[8..16].try_into().unwrap_or([0;8]));
+        let cluster=u32::from_le_bytes(stream[20..24].try_into().unwrap_or([0;4]));
+        let declared_len=u64::from_le_bytes(stream[24..32].try_into().unwrap_or([0;8]));
+        let data_len=if valid_len>0{declared_len.min(valid_len)}else{declared_len};
+        let mut units=Vec::new();
+        let mut np=pos+64;
+        while units.len()<name_len&&np+32<=dir.len()&&dir[np]&0x7f==0x41{
+            units.extend(exfat_filename_units(&dir[np..np+32]));
+            np+=32;
+        }
+        if units.len()<name_len{continue}
+        let name=String::from_utf16(&units[..name_len]).unwrap_or_else(|_|String::from_utf16_lossy(&units[..name_len]));
+        if name.is_empty()||name=="."||name==".."{continue}
+        let path=if prefix.is_empty(){name.clone()}else{format!("{prefix}/{name}")};
+        if attr&0x10!=0{
+            if cluster>=2&&data_len>0&&data_len<=16*1024*1024&&visited.insert(cluster){
+                let sub=exfat_read_allocation(img,l,cluster,data_len,flags&2!=0,2*1024*1024);
+                parse_exfat_dirs(img,l,&sub,&path,depth+1,visited,out,files);
+            }
+            continue
+        }
+        if cluster<2||data_len==0||data_len>32*1024*1024{continue}
+        let data=exfat_read_allocation(img,l,cluster,data_len,flags&2!=0,data_len as usize);
+        if data.len()>=((data_len as usize).min(16)){
+            files.push((path,data,data_len,deleted));
+        }else{
+            out.push(json!({"name":path,"size":data_len,"cluster":cluster,"status":"truncated_or_missing","deleted":deleted,"filesystem":"exfat"}));
+        }
+    }
+}
+
+fn extract_exfat_files_direct(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    let Some(l)=exfat_layout(img)else{return (files,notes)};
+    let root=exfat_read_allocation(img,l,l.root_cluster,2*1024*1024,false,2*1024*1024);
+    if root.is_empty(){notes.push(json!({"status":"exfat_root_missing"}));return (files,notes)}
+    let mut visited=std::collections::BTreeSet::new();
+    visited.insert(l.root_cluster);
+    parse_exfat_dirs(img,l,&root,"",0,&mut visited,&mut notes,&mut files);
+    (files,notes)
+}
+
+pub(crate) fn extract_exfat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let direct=extract_exfat_files_direct(img);
+    if !direct.0.is_empty(){return direct}
+    if img.len()>=512&&img[510]==0x55&&img[511]==0xaa{
+        for i in 0..4{
+            let ent=446+i*16;
+            if img[ent+4]!=0x07{continue}
+            let lba=u32::from_le_bytes([img[ent+8],img[ent+9],img[ent+10],img[ent+11]])as usize;
+            let off=lba.saturating_mul(512);
+            if lba>0&&off+512<=img.len(){
+                let part=extract_exfat_files_direct(&img[off..]);
                 if !part.0.is_empty(){return part}
             }
         }
@@ -1331,7 +1468,7 @@ fn usb_file_sig_at(data:&[u8],i:usize)->Option<(&'static str,&'static str)>{
 
 struct UsbMassStorageAnalyzer;
 impl PcapAnalyzer for UsbMassStorageAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"usb_mass_storage",name:"USB 大容量存储",group:AnalyzerGroup::Files,description:"USB Mass Storage BOT/SCSI READ/WRITE 重组磁盘镜像，解析 FAT/exFAT 目录并雕刻嵌入文件",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -1482,10 +1619,22 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
             for (name,data,size,deleted) in ff.into_iter().take(100){
                 let clean=name.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
                 let outname=format!("usb_fat_bus{bus}_dev{device}_{clean}");
-                let artifact=db.store_file_artifact(session_id,"usb_fat_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
-                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"deleted":deleted,"artifact":artifact}));
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_fat_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"fat","artifact":artifact}));
             }
             for note in notes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            let (xf,xnotes)=extract_exfat_files(&img);
+            for (name,data,size,deleted) in xf.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_exfat_bus{bus}_dev{device}_{clean}");
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_exfat_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"exfat","artifact":artifact}));
+            }
+            for note in xnotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
             // Raw carving across the reconstructed sectors.  ZIP/PNG/JPEG/PDF endings are trimmed;
             // other formats remain useful as contiguous-prefix artifacts for the recursive decoder.
             let scan_limit=img.len().saturating_sub(4).min(16*1024*1024);
@@ -1505,7 +1654,7 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 pos+=1;
             }
         }
-        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；同时支持捕获截断时的不完整数据"})))
+        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32 与 exFAT 目录/删除项，同时支持捕获截断时的不完整数据"})))
     }
 }
 
@@ -1697,4 +1846,98 @@ mod usb_mass_storage_tests {
         assert_eq!(files.len(),1);
         assert_eq!(&files[0].1,b"test");
     }
+    fn put_exfat_file_entry(dir:&mut [u8],pos:usize,name:&str,attr:u16,flags:u8,cluster:u32,data_len:u64){
+        let units=name.encode_utf16().collect::<Vec<_>>();
+        let name_entries=(units.len()+14)/15;
+        dir[pos]=0x85;
+        dir[pos+1]=(1+name_entries) as u8;
+        dir[pos+4..pos+6].copy_from_slice(&attr.to_le_bytes());
+        let stream=pos+32;
+        dir[stream]=0xc0;
+        dir[stream+1]=flags;
+        dir[stream+3]=units.len() as u8;
+        dir[stream+8..stream+16].copy_from_slice(&data_len.to_le_bytes());
+        dir[stream+20..stream+24].copy_from_slice(&cluster.to_le_bytes());
+        dir[stream+24..stream+32].copy_from_slice(&data_len.to_le_bytes());
+        for entry_idx in 0..name_entries{
+            let fname=pos+64+entry_idx*32;
+            dir[fname]=0xc1;
+            for (i,u) in units.iter().skip(entry_idx*15).take(15).enumerate(){
+                dir[fname+2+i*2..fname+4+i*2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+    }
+
+    fn simple_exfat_image()->Vec<u8>{
+        let mut img=vec![0u8;16*512];
+        img[0..3].copy_from_slice(&[0xeb,0x76,0x90]);
+        img[3..11].copy_from_slice(b"EXFAT   ");
+        img[80..84].copy_from_slice(&1u32.to_le_bytes());
+        img[84..88].copy_from_slice(&1u32.to_le_bytes());
+        img[88..92].copy_from_slice(&4u32.to_le_bytes());
+        img[92..96].copy_from_slice(&8u32.to_le_bytes());
+        img[96..100].copy_from_slice(&2u32.to_le_bytes());
+        img[108]=9;
+        img[109]=0;
+        img[110]=1;
+        img[510]=0x55;img[511]=0xaa;
+        for cl in [2u32,3,4]{img[512+cl as usize*4..516+cl as usize*4].copy_from_slice(&0xffffffffu32.to_le_bytes())}
+        img[512+5*4..516+5*4].copy_from_slice(&6u32.to_le_bytes());
+        img[512+6*4..516+6*4].copy_from_slice(&0xffffffffu32.to_le_bytes());
+        img[512+7*4..516+7*4].copy_from_slice(&0xffffffffu32.to_le_bytes());
+        img[512+8*4..516+8*4].copy_from_slice(&0xffffffffu32.to_le_bytes());
+        let root=2048;
+        put_exfat_file_entry(&mut img[root..root+512],0,"flag.txt",0x20,3,3,14);
+        put_exfat_file_entry(&mut img[root..root+512],96,"dir",0x10,3,4,512);
+        img[2560..2574].copy_from_slice(b"flag{exfat_ok}");
+        let dir=3072;
+        put_exfat_file_entry(&mut img[dir..dir+512],0,"inner.bin",0x20,1,5,600);
+        put_exfat_file_entry(&mut img[dir..dir+512],96,"very_long_flag_file_name.txt",0x20,3,7,24);
+        put_exfat_file_entry(&mut img[dir..dir+512],224,"flag😀name超出十五个字符.txt",0x20,3,8,21);
+        img[4608..4632].copy_from_slice(b"flag{long_exfat_name_ok}");
+        img[5120..5141].copy_from_slice(b"flag{unicode_name_ok}");
+        img[3584..4096].copy_from_slice(&vec![b'a';512]);
+        img[4096..4184].copy_from_slice(&vec![b'b';88]);
+        img
+    }
+
+    #[test]
+    fn extracts_exfat_contiguous_and_chain_files() {
+        let img=simple_exfat_image();
+        let (files,_notes)=extract_exfat_files(&img);
+        assert_eq!(files.len(),4);
+        assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{exfat_ok}"));
+        assert!(files.iter().any(|(n,d,_,_)|n=="dir/very_long_flag_file_name.txt"&&d==b"flag{long_exfat_name_ok}"));
+        assert!(files.iter().any(|(n,d,_,_)|n=="dir/flag😀name超出十五个字符.txt"&&d==b"flag{unicode_name_ok}"));
+        let inner=files.iter().find(|(n,_,_,_)|n=="dir/inner.bin").expect("inner file");
+        assert_eq!(inner.1.len(),600);
+        assert!(inner.1[..512].iter().all(|b|*b==b'a'));
+        assert!(inner.1[512..].iter().all(|b|*b==b'b'));
+    }
+
+    #[test]
+    fn follows_mbr_partition_to_exfat_volume() {
+        let volume=simple_exfat_image();
+        let mut disk=vec![0u8;2048*512+volume.len()];
+        disk[446+4]=0x07;
+        disk[446+8..446+12].copy_from_slice(&2048u32.to_le_bytes());
+        disk[446+12..446+16].copy_from_slice(&16u32.to_le_bytes());
+        disk[510]=0x55;disk[511]=0xaa;
+        disk[2048*512..].copy_from_slice(&volume);
+        let (files,_notes)=extract_exfat_files(&disk);
+        assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{exfat_ok}"));
+    }
+
+
+    #[test]
+    fn extracts_deleted_exfat_entry_when_set_survives() {
+        let mut img=simple_exfat_image();
+        let base=3072+96;
+        for off in [base,base+32,base+64,base+96]{img[off]&=0x7f}
+        let (files,_notes)=extract_exfat_files(&img);
+        let deleted=files.iter().find(|(n,_,_,_)|n=="dir/very_long_flag_file_name.txt").expect("deleted file");
+        assert!(deleted.3);
+        assert_eq!(&deleted.1,b"flag{long_exfat_name_ok}");
+    }
+
 }

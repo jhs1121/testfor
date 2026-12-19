@@ -363,11 +363,14 @@ CREATE TABLE IF NOT EXISTS settings(
                 // Multi-megabyte modem/audio attachments are legitimate CTF inputs.  Keep
                 // RIFF/WAVE artifacts available to targeted media decoders while still
                 // excluding other bulky transfers from the generic flag-scan corpus.
-                let is_wav=std::fs::File::open(&sp).ok().and_then(|mut f|{
+                let head=std::fs::File::open(&sp).ok().and_then(|mut f|{
                     use std::io::Read;
-                    let mut head=[0u8;12];f.read_exact(&mut head).ok().map(|_|head)
-                }).map(|h|&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
-                if !is_wav{continue}
+                    let mut head=[0u8;512];let n=f.read(&mut head).ok()?;
+                    Some((head,n))
+                });
+                let is_wav=head.as_ref().map(|(h,n)|*n>=12&&&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
+                let is_disk=head.as_ref().map(|(h,n)|*n>=512&&(&h[3..11]==b"EXFAT   "||(h[510]==0x55&&h[511]==0xaa))).unwrap_or(false);
+                if !is_wav&&!is_disk{continue}
             }
             if let Ok(data)=std::fs::read(&sp){out.push((name,data))}
         }
