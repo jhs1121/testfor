@@ -134,7 +134,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             }
                         }
                         let imageish=data.starts_with(b"\x89PNG\r\n\x1a\n")||data.starts_with(b"\xff\xd8\xff")||data.starts_with(b"BM");
-                        let secondary_generated_track=(name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track"))&&!name.contains("north_up");
+                        let secondary_generated_track=(name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track")||name.starts_with("gnss_track"))&&!name.contains("north_up");
                         if imageish&&!secondary_generated_track&&ocr_done<24{
                             use sha2::Digest;
                             let sha=hex::encode(sha2::Sha256::digest(&data));
@@ -220,7 +220,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                 let _=db.store_file_artifact(session_id,"png_dimension_fixed",&outname,Some("image/png"),&png,json!({"source_artifact":name,"width":w,"height":h,"hint":"dimension-bruteforced candidate; inspect visually"}));
                             }
                         }
-                        if !name.starts_with("usb_mouse_trace")&&!name.starts_with("mavlink_track")&&!name.starts_with("mavlink_mission_track")&&(data.starts_with(b"\x89PNG\r\n\x1a\n")||data.starts_with(b"\xff\xd8\xff")||data.starts_with(b"BM"))&&data.len()<=12*1024*1024{
+                        if !name.starts_with("usb_mouse_trace")&&!name.starts_with("mavlink_track")&&!name.starts_with("mavlink_mission_track")&&!name.starts_with("gnss_track")&&(data.starts_with(b"\x89PNG\r\n\x1a\n")||data.starts_with(b"\xff\xd8\xff")||data.starts_with(b"BM"))&&data.len()<=12*1024*1024{
                             if let Ok(img)=image::load_from_memory(&data){
                                 if img.width()as u64*img.height()as u64<=16_000_000{
                                     let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name);
@@ -258,7 +258,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             }
                         }
                         let decode_start=std::time::Instant::now();
-                        let decoded_chain=if name.starts_with("usb_mouse_trace")||name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track")||name.starts_with("vnc_screen"){None}else{crate::decode::decode_chain(&data,4)};
+                        let decoded_chain=if name.starts_with("usb_mouse_trace")||name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track")||name.starts_with("gnss_track")||name.starts_with("vnc_screen"){None}else{crate::decode::decode_chain(&data,4)};
                         let decode_ms=decode_start.elapsed().as_millis();
                         if decode_ms>20{eprintln!("postpass artifact {name} {} bytes decode_chain {decode_ms}ms",data.len())}
                         if let Some(dd)=decoded_chain{

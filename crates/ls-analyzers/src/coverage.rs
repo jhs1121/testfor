@@ -1487,9 +1487,89 @@ impl PcapAnalyzer for MavlinkAnalyzer{
     }
 }
 
+pub struct GnssAnalyzer;
+fn nmea_checksum_ok(sentence:&str)->bool{
+    let body=sentence.strip_prefix('$').unwrap_or(sentence);
+    if let Some((data,ck))=body.split_once('*'){
+        let mut x=0u8;for b in data.bytes(){x^=b}
+        if let Ok(v)=u8::from_str_radix(ck.get(..2).unwrap_or(""),16){return v==x}
+        return false
+    }
+    true // no checksum present: accept, CTF generators often omit it
+}
+fn nmea_coord(raw:&str,hemi:&str,lon:bool)->Option<f64>{
+    if raw.len()<4{return None}
+    let v=raw.parse::<f64>().ok()?;
+    let degdigits=if lon{3}else{2};
+    let deg=(v/100.0).trunc();
+    let min=v-deg*100.0;
+    let mut out=deg+min/60.0;
+    if (deg as i32)>if lon{180}else{90}{return None}
+    let _=degdigits;
+    if hemi=="S"||hemi=="W"{out=-out}
+    if out.abs()>180.0{return None}
+    Some(out)
+}
+impl PcapAnalyzer for GnssAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"gnss_track",name:"GNSS 轨迹",group:AnalyzerGroup::IcsIot,description:"NMEA-0183 GGA/RMC/GLL 位置提取：CSV 与朝北航迹 PNG、原始语句落盘",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND protocol IN ('tcp','udp') AND length(payload)<8192 ORDER BY packet_no LIMIT 200000").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut points=Vec::<(i64,f64,f64,f64,String)>::new();let mut sentences=Vec::<String>::new();let mut type_counts=std::collections::BTreeMap::<String,u64>::new();
+        for r in rows{
+            let (pn,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            if !payload.windows(3).any(|w|w==b"$GP"||w==b"$GN"||w==b"$GL"||w==b"$BD"||w==b"$GA"){continue}
+            let text=String::from_utf8_lossy(&payload);
+            for line in text.split(['\r','\n']){
+                let line=line.trim_matches(|c: char|!c.is_ascii_graphic()&&c!='*'&&c!=','&&c!='$'&&c!='.');
+                if !line.starts_with('$')||line.len()<10||line.len()>512{continue}
+                let body=line.split('*').next().unwrap_or(line);
+                if !(body.starts_with("$GP")||body.starts_with("$GN")||body.starts_with("$GL")||body.starts_with("$BD")||body.starts_with("$GA")){continue}
+                if !nmea_checksum_ok(line){continue}
+                let fields=body.split(',').collect::<Vec<_>>();
+                let stype=fields.first().map(|x|&x[3..]).unwrap_or("");
+                *type_counts.entry(stype.to_string()).or_insert(0)+=1;
+                if sentences.len()<20000{sentences.push(format!("{pn}: {line}"))}
+                let mut parsed=None::<(f64,f64,f64)>;
+                match stype{
+                    "GGA"=>{
+                        if fields.len()>9{parsed=nmea_coord(fields[2],fields[3],false).zip(nmea_coord(fields[4],fields[5],true)).map(|(la,lo)|(la,lo,fields[9].parse::<f64>().unwrap_or(0.0)))}
+                    },
+                    "RMC"=>{
+                        if fields.len()>6&&fields[2]=="A"{parsed=nmea_coord(fields[3],fields[4],false).zip(nmea_coord(fields[5],fields[6],true)).map(|(la,lo)|(la,lo,0.0))}
+                    },
+                    "GLL"=>{
+                        if fields.len()>5{parsed=nmea_coord(fields[1],fields[2],false).zip(nmea_coord(fields[3],fields[4],true)).map(|(la,lo)|(la,lo,0.0))}
+                    },
+                    _=>{}
+                }
+                if let Some((la,lo,alt))=parsed{points.push((pn,la,lo,alt,stype.to_string()))}
+            }
+        }
+        let mut artifacts=Vec::new();let mut paths=Vec::new();
+        if !sentences.is_empty(){
+            if let Ok(a)=db.store_file_artifact(session_id,"gnss","gnss_sentences.txt",Some("text/plain"),sentences.join("\n").as_bytes(),json!({"lines":sentences.len()})){artifacts.push(a)}
+        }
+        if points.len()>=2{
+            let mut csv=String::from("packet,lat,lon,alt_m,type\n");
+            for (pn,la,lo,alt,t) in &points{csv.push_str(&format!("{pn},{la:.8},{lo:.8},{alt:.1},{t}\n"))}
+            if let Ok(a)=db.store_file_artifact(session_id,"gnss","gnss_track.csv",Some("text/csv"),csv.as_bytes(),json!({"points":points.len()})){artifacts.push(a)}
+            let xy=points.iter().map(|p|(p.1,p.2,p.3)).collect::<Vec<_>>();
+            for flip in [true]{
+                if let Some((png,w,h))=render_mavlink_path(&xy,flip){
+                    if let Ok(a)=db.store_file_artifact(session_id,"gnss_track","gnss_track_north_up.png",Some("image/png"),&png,json!({"points":points.len(),"width":w,"height":h,"north_up":true})){
+                        artifacts.push(a.clone());paths.push(json!({"artifact":a["name"],"width":w,"height":h}));
+                    }
+                }
+            }
+        }
+        Ok(result("gnss_track",json!({"sentences":sentences.len(),"points":points.len()}),json!({"type_counts":type_counts,"points":points.len(),"first":points.first().map(|p|json!({"lat":p.1,"lon":p.2,"alt_m":p.3})).unwrap_or(json!(null)),"last":points.last().map(|p|json!({"lat":p.1,"lon":p.2,"alt_m":p.3})).unwrap_or(json!(null)),"path_images":paths,"artifacts":artifacts.into_iter().map(|a|a["name"].clone()).collect::<Vec<_>>() ,"note":"NMEA GGA/RMC/GLL 校验和验证后提取位置；gnss_sentences.txt 保留全部原始语句供 flag/线索扫描"})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
@@ -1498,7 +1578,7 @@ pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         ("quic","QUIC",AnalyzerGroup::Webapp,&[443,8443],&[]),("grpc","gRPC",AnalyzerGroup::Webapp,&[50051],&["grpc"]),("rtsp","RTSP",AnalyzerGroup::Webapp,&[554,8554],&["RTSP/"]),("rtmp","RTMP",AnalyzerGroup::Webapp,&[1935],&[]),("sip","SIP",AnalyzerGroup::Webapp,&[5060,5061],&["INVITE sip:","REGISTER sip:"]),("coap","CoAP",AnalyzerGroup::Webapp,&[5683,5684],&[]),("irc","IRC",AnalyzerGroup::Webapp,&[6667,6697],&["NICK ","JOIN #","PRIVMSG"]),("wechat","微信流量线索",AnalyzerGroup::Webapp,&[80,443],&["weixin","wechat","micromessenger"]),("qq","QQ 流量线索",AnalyzerGroup::Webapp,&[80,443,8080],&["tencent","qq.com"]),("cms","CMS 识别",AnalyzerGroup::Webapp,&[80,8080],&["wp-content","wp-login","dedecms","phpcms","thinkphp"]),
         ("rdp","RDP",AnalyzerGroup::Remote,&[3389],&["mstshash","Cookie:"]),("rmcp","RMCP/IPMI",AnalyzerGroup::Remote,&[623],&[]),
         ("radius","RADIUS",AnalyzerGroup::Network,&[1812,1813],&[]),("ike","IKE/IPsec",AnalyzerGroup::Network,&[500,4500],&[]),("ssdp","SSDP",AnalyzerGroup::Network,&[1900],&["M-SEARCH","NOTIFY * HTTP"]),("stun","STUN",AnalyzerGroup::Network,&[3478,5349],&[]),("wireguard","WireGuard",AnalyzerGroup::Network,&[51820],&[]),("zabbix","Zabbix",AnalyzerGroup::Network,&[10050,10051],&["ZBXD"]),("loopback","Loopback",AnalyzerGroup::Network,&[],&["localhost","127.0.0.1"]),
-        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
+        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
         ("ldap","LDAP",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("ldap_seal","LDAP Seal",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("smb3","SMB3",AnalyzerGroup::Threat,&[445],&[]),("winrm","WinRM",AnalyzerGroup::Threat,&[5985,5986],&["wsman","wsman.xsd"]),("k8s","Kubernetes",AnalyzerGroup::Threat,&[6443,10250,2379,2380],&["kubernetes","/api/v1/"]),("ad_domain","AD 域名线索",AnalyzerGroup::Threat,&[88,389,445],&["_ldap._tcp","_kerberos._tcp"]),
     ];
     for (id,name,group,ports,keys) in specs{out.push(Box::new(PortTextAnalyzer{id,name,group:*group,ports,keywords:keys}))}
