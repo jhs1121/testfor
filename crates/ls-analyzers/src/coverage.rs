@@ -830,6 +830,7 @@ impl PcapAnalyzer for WiFiAnalyzer{
         // Small offline first-pass dictionary.  This intentionally is not a full
         // rockyou clone; it covers common WPA training/CTF passwords and leaves
         // larger offline cracking to hashcat/aircrack workflows.
+        const WPA_WORDLIST:&str=include_str!("wpa_wordlist.txt");
         let weak=[
             "Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000",
             "password123","qwertyuiop","football","baseball","welcome1","monkey","dragon","master","sunshine","princess","starwars","superman","batman","mickeymouse",
@@ -892,27 +893,79 @@ impl PcapAnalyzer for WiFiAnalyzer{
                 if eapol.len()>=97{for i in 81..97{eapol[i]=0}}
                 let aa=macb(ap);let sa=macb(client);
                 if aa.len()!=6||sa.len()!=6{continue}
-                for pw in &weak{
-                    if ls_crypto::wpa_try_password(pw,&essid,&aa,&sa,&m1.nonce,&m2.nonce,&eapol,&m2.mic){
-                        let pmk=ls_crypto::wpa_pmk(pw,&essid);
+                let wordlist:Vec<String>=weak.iter().map(|x|x.to_string()).chain(WPA_WORDLIST.lines().map(|x|x.to_string())).collect();
+                let found=std::sync::Mutex::new(None::<String>);
+                let nthreads=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(4).min(8);
+                let essid_r=&essid;let aa_r=&aa;let sa_r=&sa;let m1n_r=&m1.nonce;let m2n_r=&m2.nonce;let eapol_r=&eapol;let mic_r=&m2.mic;
+                std::thread::scope(|scope|{
+                    let chunk=(wordlist.len()+nthreads-1)/nthreads;
+                    let mut handles=Vec::new();
+                    for part in wordlist.chunks(chunk.max(1)){
+                        let found=&found;let essid=essid_r;let aa=aa_r;let sa=sa_r;let m1n=m1n_r;let m2n=m2n_r;let eapol=eapol_r;let mic=mic_r;
+                        handles.push(scope.spawn(move||{
+                            for pw in part{
+                                if found.lock().unwrap().is_some(){return}
+                                if ls_crypto::wpa_try_password(pw,essid,aa,sa,m1n,m2n,eapol,mic){
+                                    *found.lock().unwrap()=Some(pw.clone());return
+                                }
+                            }
+                        }));
+                    }
+                    for h in handles{let _=h.join();}
+                });
+                if let Some(pw)=found.into_inner().unwrap(){
+                        let pmk=ls_crypto::wpa_pmk(&pw,&essid);
                         let ptk=ls_crypto::wpa_ptk(&pmk,&aa,&sa,&m1.nonce,&m2.nonce);
                         let tk=ptk[32..48].to_vec();
                         let mut decrypted_count=0usize;let mut dec_bytes=Vec::new();let mut hits=Vec::new();
+                        let mut tcp_flows=std::collections::BTreeMap::<(Vec<u8>,Vec<u8>,u16,u16),(Vec<u8>,u32)>::new();
                         for (_pn,frame) in &data_payloads{
                             if let Some((dec,_etype))=ls_crypto::wpa_ccmp_decrypt(frame,&tk).or_else(||ls_crypto::wpa_tkip_decrypt(frame,&tk)){
                                 decrypted_count+=1;
                                 if let Some(m)=flagre.find(&dec){hits.push(String::from_utf8_lossy(m.as_bytes()).to_string())}
                                 if dec_bytes.len()<1024*1024{dec_bytes.extend_from_slice(&dec)}
+                                // re-parse decrypted MSDU: LLC SNAP (aa aa 03 00 00 00 + ethertype)
+                                // -> IPv4 TCP -> payload, reassemble per-flow for file carving/flags.
+                                if dec.len()>8+20+20&&dec[..3]==[0xaa,0xaa,0x03]{
+                                    let etype=u16::from_be_bytes([dec[6],dec[7]]);
+                                    if etype==0x0800{
+                                        let ip=&dec[8..];
+                                        let ihl=((ip[0]&0x0f) as usize)*4;
+                                        if ihl>=20&&ip.len()>=ihl&&ip[9]==6{
+                                            let src=ip[12..16].to_vec();let dst=ip[16..20].to_vec();
+                                            let tcp=&ip[ihl..];
+                                            if tcp.len()>=20{
+                                                let sport=u16::from_be_bytes([tcp[0],tcp[1]]);let dport=u16::from_be_bytes([tcp[2],tcp[3]]);
+                                                let seq=u32::from_be_bytes([tcp[4],tcp[5],tcp[6],tcp[7]]);
+                                                let doff=((tcp[12]>>4) as usize)*4;
+                                                if tcp.len()>doff{
+                                                    let plen=tcp.len()-doff;
+                                                    if plen>0{
+                                                        let e=tcp_flows.entry((src,dst,sport,dport)).or_insert((Vec::new(),seq));
+                                                        if seq>=e.1{e.0.extend_from_slice(&tcp[doff..]);e.1=seq+plen as u32}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         let mut artifact=None;
                         if decrypted_count>0&&dec_bytes.len()>=32{
                             artifact=db.store_file_artifact(session_id,"wpa_decrypted","wpa_decrypted_stream.bin",Some("application/octet-stream"),&dec_bytes,serde_json::json!({"essid":essid,"password":pw})).ok();
                         }
+                        // per-flow TCP payload reassembly artifacts (decrypted captures carry
+                        // fragmented transfers whose file only exists across frames)
+                        for ((src,dst,sport,dport),(blob,_)) in &tcp_flows{
+                            if blob.len()<64||blob.len()>64*1024*1024{continue}
+                            for m in flagre.find_iter(blob){hits.push(String::from_utf8_lossy(m.as_bytes()).to_string())}
+                            let name=format!("wpa_tcp_{}_{}_{}_{}.bin",src.iter().map(|b|format!("{:02x}",b)).collect::<String>(),dst.iter().map(|b|format!("{:02x}",b)).collect::<String>(),sport,dport);
+                            let _=db.store_file_artifact(session_id,"wpa_decrypted_tcp",&name,Some("application/octet-stream"),blob,serde_json::json!({"essid":essid,"reassembled":true}));
+                        }
                         wpa_auto=json!({"cracked_password":pw,"essid":essid,"decrypted_frames":decrypted_count,"total_data_frames":data_payloads.len(),"flags":hits,"artifact":artifact,"note":"decrypt_wpa op 可导出完整 pcap"});
                         break 'outer;
                     }
-                }
             }
         }
         let mut wep_auto=serde_json::Value::Null;

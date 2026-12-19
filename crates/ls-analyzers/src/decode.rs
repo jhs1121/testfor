@@ -538,6 +538,117 @@ fn try_git_pack(b:&[u8])->Option<Vec<u8>>{
     if out.len()>=8{Some(out)}else{None}
 }
 
+
+fn try_pdf_text(b:&[u8])->Option<Vec<u8>>{
+    // minimal PDF text extraction. Each font carries its own ToUnicode cmap
+    // with overlapping glyph codes, so merged decoding is impossible; instead
+    // decode the extracted string bytes once per cmap and emit every variant -
+    // any consistent-font hidden text (white-on-white flags) survives intact.
+    if b.len()<64||b.len()>64*1024*1024{return None}
+    if !b.starts_with(b"%PDF-"){return None}
+    use std::io::Read;
+    let mut streams=Vec::<Vec<u8>>::new();
+    let mut pos=0usize;
+    while pos+6<b.len(){
+        let Some(sp)=b[pos..].windows(6).position(|w|w==b"stream") else{break};
+        let start=pos+sp+6;
+        let skip=if b[start..].starts_with(b"\r\n"){2}else if b[start..].starts_with(b"\n")||b[start..].starts_with(b"\r"){1}else{0};
+        let sstart=start+skip;
+        let Some(ep)=b[sstart..].windows(9).position(|w|w==b"endstream") else{break};
+        let raw=&b[sstart..sstart+ep];
+        let trimmed=raw.strip_suffix(b"\r\n").or_else(||raw.strip_suffix(b"\n")).unwrap_or(raw);
+        let mut dec=Vec::new();
+        if flate2::read::ZlibDecoder::new(trimmed).read_to_end(&mut dec).is_ok()&&dec.len()>=8{streams.push(dec)}
+        else{streams.push(trimmed.to_vec())}
+        pos=sstart+ep+9;
+    }
+    if streams.is_empty(){return None}
+    // per-font cmaps: list of byte->char maps (1-byte keys; 2-byte rarely used)
+    let mut cmaps=Vec::<std::collections::HashMap<u16,char>>::new();
+    let pair_re=regex::bytes::Regex::new(r"<([0-9A-Fa-f]{2,4})>\s*<([0-9A-Fa-f]{4,8})>").unwrap();
+    let range_re=regex::bytes::Regex::new(r"<([0-9A-Fa-f]{2,4})>\s*<([0-9A-Fa-f]{2,4})>\s*<([0-9A-Fa-f]{4,8})>").unwrap();
+    for st in &streams{
+        if !(st.windows(11).any(|w|w==b"beginbfchar")||st.windows(12).any(|w|w==b"beginbfrange")){continue}
+        let mut m=std::collections::HashMap::<u16,char>::new();
+        let txt=st.clone();
+        // bfrange must be parsed first and its lines removed to avoid double-counting
+        let mut consumed=vec![false;txt.len()];
+        for cm in range_re.captures_iter(&txt){
+            let lo=u32::from_str_radix(&String::from_utf8_lossy(cm.get(1).unwrap().as_bytes()),16).unwrap_or(0);
+            let hi=u32::from_str_radix(&String::from_utf8_lossy(cm.get(2).unwrap().as_bytes()),16).unwrap_or(0);
+            let base=u32::from_str_radix(&String::from_utf8_lossy(cm.get(3).unwrap().as_bytes()),16).unwrap_or(0);
+            if hi>=lo&&hi-lo<512{
+                for k in lo..=hi{
+                    if let Some(ch)=char::from_u32(base+(k-lo)){m.insert(k as u16,ch);}
+                }
+            }
+            for i in cm.get(0).unwrap().start()..cm.get(0).unwrap().end(){if i<consumed.len(){consumed[i]=true}}
+        }
+        for cm in pair_re.captures_iter(&txt){
+            if consumed[cm.get(0).unwrap().start()]{continue}
+            let src=u32::from_str_radix(&String::from_utf8_lossy(cm.get(1).unwrap().as_bytes()),16).unwrap_or(0);
+            let dh=cm.get(2).unwrap().as_bytes();
+            let cp=if dh.len()<=4{u32::from_str_radix(&String::from_utf8_lossy(dh),16).unwrap_or(0)}else{u32::from_str_radix(&String::from_utf8_lossy(&dh[dh.len()-4..]),16).unwrap_or(0)};
+            if let Some(ch)=char::from_u32(cp){m.insert(src as u16,ch);}
+        }
+        if !m.is_empty(){cmaps.push(m)}
+    }
+    if cmaps.is_empty(){return None}
+    // literal-string tokenizer with PDF unescaping (octal \NNN glyph codes)
+    fn pdf_literals(st:&[u8])->Vec<Vec<u8>>{
+        let mut out=Vec::new();
+        let mut i=0usize;
+        while i<st.len(){
+            if st[i]==b'('{
+                let mut depth=1usize;let mut j=i+1;let mut cur=Vec::new();
+                while j<st.len()&&depth>0{
+                    let c=st[j];
+                    if c==b'\\'&&j+1<st.len(){
+                        let n=st[j+1];
+                        if n>=b'0'&&n<=b'7'{
+                            let mut v=0u32;let mut cnt=0;
+                            while cnt<3&&j+1<st.len()&&st[j+1]>=b'0'&&st[j+1]<=b'7'{v=v*8+(st[j+1]-b'0') as u32;j+=1;cnt+=1}
+                            cur.push((v&0xff) as u8);j+=1;
+                        }else{
+                            let mapped=match n{b'n'=>b'\n',b'r'=>b'\r',b't'=>b'\t',b'('=>b'(',b')'=>b')',b'\\'=>b'\\',x=>x};
+                            cur.push(mapped);j+=2;
+                        }
+                    }else if c==b'('{depth+=1;cur.push(c);j+=1}
+                    else if c==b')'{depth-=1;if depth>0{cur.push(c)}j+=1}
+                    else{cur.push(c);j+=1}
+                }
+                if cur.len()>=2{out.push(cur)}
+                i=j;
+            }else{i+=1}
+        }
+        out
+    }
+    let mut textbytes=Vec::<Vec<u8>>::new();
+    for st in &streams{
+        if !st.windows(2).any(|w|w==b"BT"){continue}
+        for lit in pdf_literals(st){textbytes.push(lit)}
+    }
+    if textbytes.is_empty(){return None}
+    let decode_with=|m:&std::collections::HashMap<u16,char>|->String{
+        let mut r=String::new();
+        for bs in &textbytes{
+            let mut line=String::new();
+            for &x in bs{
+                if let Some(c)=m.get(&(x as u16)){line.push(*c)}
+                else if x.is_ascii_graphic()||x==b' '{line.push(x as char)}
+            }
+            let t=line.trim();
+            if !t.is_empty(){r.push_str(t);r.push('\n')}
+        }
+        r
+    };
+    let mut out=String::new();
+    for m in &cmaps{out.push_str(&decode_with(m));out.push('\n')}
+    let trimmed=out.trim();
+    if trimmed.len()<6{return None}
+    Some(trimmed.as_bytes().to_vec())
+}
+
 fn try_mime_parts(b:&[u8])->Option<Vec<u8>>{
     // MIME multipart attachments (pop3/imap/smtp .eml artifacts): decode
     // base64/quoted-printable parts, prefer file-magic binary payloads, fall
@@ -2015,6 +2126,10 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         }
         if let Some(dec) = timed!("git_pack",try_git_pack(&cur)) {
             let mut c = chain.clone(); c.push("git_pack".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("pdf_text",try_pdf_text(&cur)) {
+            let mut c = chain.clone(); c.push("pdf_text".into());
             stack.push((dec, c, depth + 1));
         }
         let zr=timed!("zip",try_zip_entries(&cur));
