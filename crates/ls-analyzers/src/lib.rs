@@ -801,7 +801,7 @@ fn store_rtp_audio_dtmf(db:&SessionDb,session_id:&str,wav:&[u8],ssrc:u32,src:&st
 
 struct RtpAnalyzer;
 impl PcapAnalyzer for RtpAnalyzer {
-    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、TLS1.2/1.3 keylog 解密、SDES SRTP、G.711/G.722 WAV、RFC2833/音频 DTMF、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
+    fn meta(&self) -> AnalyzerMeta { AnalyzerMeta { id:"rtp", name:"RTP/VoIP", group:AnalyzerGroup::Media, description:"RTP 音视频流识别、TLS1.0–1.3 keylog/RSA 私钥解密、SDES SRTP、G.711/G.722 WAV、RFC2833/音频 DTMF、Bell103 FSK 文本和 XOR 密钥链自动恢复", default_enabled:true, heavy:false } }
     fn analyze(&self, db: &SessionDb, session_id: &str) -> Result<ModuleResult> {
         let mut stmt = db.conn.prepare("SELECT packet_no,src,dst,sport,dport,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='udp' ORDER BY packet_no").map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
         let rows = stmt.query_map(rusqlite::params![session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e| ls_core::CoreError::Database(e.to_string()))?;
@@ -830,7 +830,7 @@ impl PcapAnalyzer for RtpAnalyzer {
         for plain in &sdes_material.tls13.plaintexts{
             if !plain.data.is_empty(){
                 let name=format!("tls_stream_{}_dir{}.txt",plain.stream_id,plain.direction);
-                let _=db.store_file_artifact(session_id,"tls_plaintext",&name,Some("text/plain"),&plain.data,serde_json::json!({"stream_id":plain.stream_id,"direction":plain.direction,"records_decrypted":plain.records_decrypted,"note":"TLS 1.2/1.3 application data decrypted with SSLKEYLOGFILE evidence; may contain signaling keys or other capture-local secrets"}));
+                let _=db.store_file_artifact(session_id,"tls_plaintext",&name,Some("text/plain"),&plain.data,serde_json::json!({"stream_id":plain.stream_id,"direction":plain.direction,"records_decrypted":plain.records_decrypted,"note":"TLS 1.0–1.3 application data decrypted with SSLKEYLOGFILE evidence or a captured RSA private key; may contain signaling keys or other capture-local secrets"}));
             }
         }
         let savp_media_ports=&sdes_material.media_ports;
@@ -998,9 +998,10 @@ impl PcapAnalyzer for RtpAnalyzer {
         }
         let (sdes_key_count,srtp_packets,srtp_failed,srtp_streams)=srtp_decryptor.as_ref().map(|d|(d.key_count(),d.decrypted_packets,d.failed_packets,d.stream_count())).unwrap_or((0,0,0,0));
         let tls13_keylog_entries=sdes_material.tls13.keylog_entries;
+        let tls_rsa_private_keys=sdes_material.tls13.rsa_private_keys;
         let tls13_streams_decrypted=sdes_material.tls13.streams_decrypted;
         let tls13_records_decrypted=sdes_material.tls13.records_decrypted;
-        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams,"tls_streams_decrypted":tls13_streams_decrypted,"tls13_streams_decrypted":tls13_streams_decrypted}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams,"tls_keylog_entries":tls13_keylog_entries,"tls_streams_decrypted":tls13_streams_decrypted,"tls_records_decrypted":tls13_records_decrypted,"tls13_keylog_entries":tls13_keylog_entries,"tls13_streams_decrypted":tls13_streams_decrypted,"tls13_records_decrypted":tls13_records_decrypted})))
+        Ok(result("rtp", serde_json::json!({"streams":streams_out.len(),"artifacts_saved":saved,"telephone_event_sequences":telephone_events.len(),"fsk_decodes":fsk_results.len(),"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_streams":srtp_streams,"tls_streams_decrypted":tls13_streams_decrypted,"tls13_streams_decrypted":tls13_streams_decrypted}), serde_json::json!({"streams":streams_out,"artifacts_saved":saved,"telephone_events":telephone_events,"telephone_digits":telephone_digits,"sip_numbers":sip_numbers,"fsk_decodes":fsk_results,"sdes_keys":sdes_key_count,"srtp_packets":srtp_packets,"srtp_failed_packets":srtp_failed,"srtp_streams":srtp_streams,"tls_keylog_entries":tls13_keylog_entries,"tls_rsa_private_keys":tls_rsa_private_keys,"tls_streams_decrypted":tls13_streams_decrypted,"tls_records_decrypted":tls13_records_decrypted,"tls13_keylog_entries":tls13_keylog_entries,"tls13_streams_decrypted":tls13_streams_decrypted,"tls13_records_decrypted":tls13_records_decrypted})))
     }
 }
 
