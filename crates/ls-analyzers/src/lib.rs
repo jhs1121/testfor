@@ -1300,8 +1300,83 @@ impl PcapAnalyzer for DnsAnalyzer {
             }
             indexed_txt.push(json!({"owner":owner,"total":total,"parts":chunks.len(),"joined_len":joined.len(),"decoded_len":decoded_len,"artifact":artifact,"preview":joined.chars().take(200).collect::<String>()}));
         }
-        Ok(result("dns", json!({"queries":queries.len(),"indexed_txt":indexed_txt.len()}), json!({"queries":queries,"indexed_txt":indexed_txt})))
+        // Subdomain exfiltration reassembly: clients hide chunks in the
+        // leftmost labels of query names (hex/base32/base64).  Group by the
+        // registrable suffix, drop consecutive retransmission duplicates, then
+        // try strict decoders and expose recovered payloads as artifacts.
+        use std::collections::BTreeMap;
+        let mut groups2=BTreeMap::<String,Vec<(i64,String)>>::new();
+        for q in &queries{
+            if q["response"].as_bool()!=Some(false){continue}
+            let Some(name)=q["name"].as_str() else{continue};
+            let labels=name.split('.').filter(|x|!x.is_empty()).collect::<Vec<_>>();
+            if labels.len()<3{continue}
+            let suffix=labels[labels.len()-2..].join(".");
+            let data_labels=labels[..labels.len()-2].join("");
+            if data_labels.len()<6||data_labels.len()>512{continue}
+            if !data_labels.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'||c=='='){continue}
+            groups2.entry(suffix).or_default().push((q["packet_no"].as_i64().unwrap_or(0),data_labels));
+        }
+        let mut exfil=Vec::new();
+        let hexset=|t:&str|t.chars().all(|c|c.is_ascii_hexdigit());
+        let b32set=|t:&str|t.chars().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c=='=');
+        let b64set=|t:&str|t.chars().all(|c|c.is_ascii_alphanumeric()||"+/-_=".contains(c));
+        for (suffix,mut items) in groups2{
+            items.sort();
+            if items.len()<4{continue}
+            let mut joined=String::new();let mut last="";
+            for (_,lbl) in items.iter(){
+                if lbl==last{continue}
+                joined.push_str(lbl);last=lbl;
+            }
+            if joined.len()<16{continue}
+            let joined_clean=joined.trim_end_matches('=');
+            let mut recovered=None::<(&str,Vec<u8>)>;
+            if hexset(&joined)&&joined.len()%2==0{
+                if let Ok(d)=ls_crypto::decode_bytes(&joined,"hex"){recovered=Some(("hex",d))}
+            }
+            if recovered.is_none()&&b32set(&joined_clean){
+                use base64::Engine;
+                let mut t=joined_clean.to_string();
+                while t.len()%8!=0{t.push('=')}
+                if let Ok(d)=base64::engine::general_purpose::STANDARD.decode(&t).or_else(|_|base64::engine::general_purpose::STANDARD_NO_PAD.decode(joined_clean)){
+                    recovered=Some(("base32ish",d));
+                }
+                if recovered.is_none(){
+                    if let Ok(d)=base32_decode(joined_clean){recovered=Some(("base32",d))}
+                }
+            }
+            if recovered.is_none()&&b64set(&joined){
+                use base64::Engine;
+                let t=joined.replace('-',"+").replace('_',"/");
+                if let Ok(d)=base64::engine::general_purpose::STANDARD.decode(&t).or_else(|_|base64::engine::general_purpose::STANDARD_NO_PAD.decode(&t)){
+                    recovered=Some(("base64",d));
+                }
+            }
+            let Some((encoding,decoded))=recovered else{continue};
+            if decoded.len()<8{continue}
+            let printable=decoded.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/decoded.len() as f64;
+            let magic=decoded.starts_with(b"PK\x03\x04")||decoded.starts_with(&[0x1f,0x8b])||decoded.starts_with(b"\x89PNG")||decoded.starts_with(b"%PDF")||decoded.starts_with(b"\xff\xd8\xff")||printable>0.75;
+            if !magic{continue}
+            let clean_suffix=suffix.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(48).collect::<String>();
+            let name=format!("dns_exfil_{clean_suffix}.bin");
+            let artifact=db.store_file_artifact(session_id,"dns_exfil",&name,Some("application/octet-stream"),&decoded,serde_json::json!({"suffix":suffix,"queries":items.len(),"encoding":encoding})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            exfil.push(json!({"suffix":suffix,"queries":items.len(),"encoding":encoding,"decoded_len":decoded.len(),"artifact":artifact,"preview":String::from_utf8_lossy(&decoded[..decoded.len().min(120)]).to_string()}));
+        }
+        Ok(result("dns", json!({"queries":queries.len(),"indexed_txt":indexed_txt.len(),"subdomain_exfil":exfil.len()}), json!({"queries":queries,"indexed_txt":indexed_txt,"subdomain_exfil":exfil})))
     }
+}
+
+fn base32_decode(input:&str)->std::result::Result<Vec<u8>,()>{
+    let table=b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut bits=0u32;let mut nbits=0u32;let mut out=Vec::new();
+    for c in input.chars(){
+        if c=='='{break}
+        let Some(v)=table.iter().position(|x|*x==c.to_ascii_uppercase() as u8) else{return Err(())};
+        bits=(bits<<5)|(v as u32);nbits+=5;
+        if nbits>=8{nbits-=8;out.push((bits>>nbits)as u8);bits&=(1<<nbits)-1}
+    }
+    if out.is_empty(){Err(())}else{Ok(out)}
 }
 
 fn dns_query_name(p: &[u8]) -> Option<String> {

@@ -1,5 +1,7 @@
 # CTF 流量题速查手册（lovelyspark-clone）
 
+- DNS 子域外带：`<hex/base32/base64 分片>.evil.com` 查询自动按后缀聚合、去重传、重组解码。
+
 ## 开工三板斧
 ```bat
 :: 1. 全量分析（几秒到几分钟，大文件用 release）
