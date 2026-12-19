@@ -1146,9 +1146,244 @@ impl PcapAnalyzer for Iec104Analyzer{
     }
 }
 
+
+#[derive(Clone,Debug)]
+struct MavlinkFrame{version:u8,seq:u8,sysid:u8,compid:u8,msgid:u32,payload:Vec<u8>}
+
+fn parse_mavlink_datagram(data:&[u8])->Vec<MavlinkFrame>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+8<data.len(){
+        let magic=data[pos];
+        if magic!=0xfe&&magic!=0xfd{pos+=1;continue}
+        let payload_len=data[pos+1] as usize;
+        let header_len=if magic==0xfe{6usize}else{10usize};
+        let signed=magic==0xfd&&data.get(pos+2).copied().unwrap_or(0)&1!=0;
+        let total=header_len+payload_len+2+if signed{13}else{0};
+        if payload_len>255||pos+total>data.len(){pos+=1;continue}
+        let (seq,sysid,compid,msgid,payload_start)=if magic==0xfe{
+            (data[pos+2],data[pos+3],data[pos+4],data[pos+5] as u32,pos+6)
+        }else{
+            (data[pos+4],data[pos+5],data[pos+6],(data[pos+7] as u32)|((data[pos+8] as u32)<<8)|((data[pos+9] as u32)<<16),pos+10)
+        };
+        out.push(MavlinkFrame{version:if magic==0xfe{1}else{2},seq,sysid,compid,msgid,payload:data[payload_start..payload_start+payload_len].to_vec()});
+        pos+=total;
+    }
+    out
+}
+
+fn mav_f32(p:&[u8],pos:usize)->Option<f32>{p.get(pos..pos+4).map(|x|f32::from_le_bytes([x[0],x[1],x[2],x[3]]))}
+fn mav_u16(p:&[u8],pos:usize)->Option<u16>{p.get(pos..pos+2).map(|x|u16::from_le_bytes([x[0],x[1]]))}
+fn mav_i32(p:&[u8],pos:usize)->Option<i32>{p.get(pos..pos+4).map(|x|i32::from_le_bytes([x[0],x[1],x[2],x[3]]))}
+
+fn mavlink_text(p:&[u8])->String{
+    let end=p.iter().position(|x|*x==0).unwrap_or(p.len());
+    String::from_utf8_lossy(&p[..end]).trim().to_string()
+}
+
+fn draw_path_line(pix:&mut [u8],width:usize,x0:i64,y0:i64,x1:i64,y1:i64){
+    let dx=x1-x0;let dy=y1-y0;let steps=dx.abs().max(dy.abs()).max(1);let height=pix.len()/width.max(1);
+    for i in 0..=steps{
+        let x=x0+dx*i/steps;let y=y0+dy*i/steps;
+        if x>=0&&y>=0&&(x as usize)<width&&(y as usize)<height{
+            let idx=y as usize*width+x as usize;
+            if idx<pix.len(){pix[idx]=0}
+        }
+    }
+}
+
+fn render_mavlink_path(points:&[(f64,f64,f64)],flip_y:bool)->Option<(Vec<u8>,usize,usize)>{
+    if points.len()<4{return None}
+    let minx=points.iter().map(|p|p.1).fold(f64::INFINITY,f64::min);let maxx=points.iter().map(|p|p.1).fold(f64::NEG_INFINITY,f64::max);
+    let miny=points.iter().map(|p|p.0).fold(f64::INFINITY,f64::min);let maxy=points.iter().map(|p|p.0).fold(f64::NEG_INFINITY,f64::max);
+    let spanx=(maxx-minx).max(1e-9);let spany=(maxy-miny).max(1e-9);
+    let margin=24.0;let target=800.0;
+    let scale=(target/spanx.max(spany)).min(1e12);
+    let width=(spanx*scale+margin*2.0).ceil() as usize;
+    let height=(spany*scale+margin*2.0).ceil() as usize;
+    if width<32||height<32||width>1800||height>1800{return None}
+    let mut pix=vec![255u8;width*height];
+    let mapped=points.iter().map(|p|{
+        let x=((p.1-minx)*scale).round() as i64+margin as i64;
+        let yy=(p.0-miny)*scale;
+        let y=(if flip_y{(maxy-miny)*scale-yy}else{yy}).round() as i64+margin as i64;
+        (x,y)
+    }).collect::<Vec<_>>();
+    for w in mapped.windows(2){draw_path_line(&mut pix,width,w[0].0,w[0].1,w[1].0,w[1].1)}
+    for (x,y) in [mapped.first().copied(),mapped.last().copied()].into_iter().flatten(){
+        for oy in -2..=2{for ox in -2..=2{draw_path_line(&mut pix,width,x+ox,y+oy,x+ox,y+oy)}}
+    }
+    let img=image::GrayImage::from_raw(width as u32,height as u32,pix)?;
+    let mut cur=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(img).write_to(&mut cur,image::ImageFormat::Png).ok()?;
+    Some((cur.into_inner(),width,height))
+}
+
+pub struct MavlinkAnalyzer;
+impl PcapAnalyzer for MavlinkAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mavlink",name:"MAVLink",group:AnalyzerGroup::IcsIot,description:"MAVLink v1/v2 UDP 遥测解析：STATUSTEXT 拼接、参数/命令/ACK、GPS/GLOBAL_POSITION_INT CSV 与航迹 PNG、危险空中指令识别",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload,sport,dport FROM packets WHERE session_id=?1 AND protocol='udp' AND (sport IN (14550,14580) OR dport IN (14550,14580)) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,i64>(2).unwrap_or(0),r.get::<_,i64>(3).unwrap_or(0)))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut frames_out=Vec::new();let mut type_counts=std::collections::BTreeMap::<String,u64>::new();
+        let mut statustexts=Vec::<(i64,u8,u8,String,u16,u8)>::new();let mut params=Vec::new();let mut commands=Vec::new();let mut acks=Vec::new();
+        let mut positions=std::collections::BTreeMap::<u8,Vec<(i64,f64,f64,f64,String)>>::new();let mut mission_positions=std::collections::BTreeMap::<u8,Vec<(u16,i64,f64,f64,f64,String,u16)>>::new();
+        let mut heartbeats=Vec::new();
+        for r in rows{
+            let (pn,payload,sport,dport)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            for f in parse_mavlink_datagram(&payload){
+                let msg_name=match f.msgid{0=>"HEARTBEAT",1=>"SYS_STATUS",20=>"PARAM_REQUEST_READ",21=>"PARAM_REQUEST_LIST",22=>"PARAM_VALUE",23=>"PARAM_SET",24=>"GPS_RAW_INT",30=>"ATTITUDE",33=>"GLOBAL_POSITION_INT",39=>"MISSION_ITEM",42=>"MISSION_CURRENT",62=>"NAV_CONTROLLER_OUTPUT",73=>"MISSION_ITEM_INT",74=>"VFR_HUD",76=>"COMMAND_LONG",77=>"COMMAND_ACK",105=>"HIGH_LATENCY",253=>"STATUSTEXT",_=>"other"};
+                *type_counts.entry(format!("{}({})",msg_name,f.msgid)).or_insert(0)+=1;
+                let direction=if dport==14550||dport==14580{"to_vehicle"}else if sport==14550||sport==14580{"from_vehicle"}else{"unknown"};
+                let mut row=json!({"packet_no":pn,"direction":direction,"version":f.version,"sequence":f.seq,"system":f.sysid,"component":f.compid,"message_id":f.msgid,"message":msg_name,"payload_len":f.payload.len()});
+                match f.msgid{
+                    0=>{
+                        let status=f.payload.get(6).copied().unwrap_or(0);let autopilot=f.payload.get(5).copied().unwrap_or(0);let mav_type=f.payload.get(4).copied().unwrap_or(0);
+                        row["system_status"]=json!(status);row["autopilot"]=json!(autopilot);row["vehicle_type"]=json!(mav_type);
+                        heartbeats.push(json!({"packet_no":pn,"system":f.sysid,"status":status,"vehicle_type":mav_type,"autopilot":autopilot}));
+                    },
+                    22|23=>{
+                        let raw_id=if f.msgid==22{
+                            if f.payload.len()>=24{&f.payload[8..f.payload.len().min(24)]}else{&[]}
+                        }else if f.payload.len()>=22{&f.payload[6..f.payload.len().min(22)]}else{&[]};
+                        let param_id=mavlink_text(raw_id);
+                        let value=mav_f32(&f.payload,0).unwrap_or(0.0);
+                        if !param_id.is_empty(){
+                            row["param_id"]=json!(param_id);row["param_value"]=json!(value);
+                            if f.msgid==22{
+                                row["param_count"]=json!(mav_u16(&f.payload,4).unwrap_or(0));row["param_index"]=json!(mav_u16(&f.payload,6).unwrap_or(0));
+                            }else{
+                                row["target_system"]=json!(f.payload.get(4).copied().unwrap_or(0));row["target_component"]=json!(f.payload.get(5).copied().unwrap_or(0));
+                            }
+                            params.push(json!({"packet_no":pn,"system":f.sysid,"message":msg_name,"param_id":param_id,"value":value,"raw_le_hex":hex::encode(&f.payload[..f.payload.len().min(4)])}));
+                        }
+                    },
+                    24=>{
+                        if let (Some(lat),Some(lon),Some(alt))=(mav_i32(&f.payload,8),mav_i32(&f.payload,12),mav_i32(&f.payload,16)){
+                            let latf=lat as f64/1e7;let lonf=lon as f64/1e7;let altf=alt as f64/1000.0;
+                            row["lat"]=json!(latf);row["lon"]=json!(lonf);row["alt_m"]=json!(altf);row["fix_type"]=json!(f.payload.get(28).copied().unwrap_or(0));row["satellites"]=json!(f.payload.get(29).copied().unwrap_or(0));
+                            positions.entry(f.sysid).or_default().push((pn,latf,lonf,altf,"GPS_RAW_INT".into()));
+                        }
+                    },
+                    33=>{
+                        if let (Some(lat),Some(lon),Some(rel))=(mav_i32(&f.payload,4),mav_i32(&f.payload,8),mav_i32(&f.payload,16)){
+                            let latf=lat as f64/1e7;let lonf=lon as f64/1e7;let altf=rel as f64/1000.0;
+                            row["lat"]=json!(latf);row["lon"]=json!(lonf);row["relative_alt_m"]=json!(altf);row["heading_cdeg"]=json!(mav_u16(&f.payload,26).unwrap_or(0));
+                            positions.entry(f.sysid).or_default().push((pn,latf,lonf,altf,"GLOBAL_POSITION_INT".into()));
+                        }
+                    },
+                    39|73=>{
+                        if f.payload.len()>=32{
+                            let seq=mav_u16(&f.payload,28).unwrap_or(0);let command=mav_u16(&f.payload,30).unwrap_or(0);let frame_kind=f.payload.get(34).copied().unwrap_or(0);
+                            let (x,y,z)=if f.msgid==73{
+                                let xi=mav_i32(&f.payload,16).unwrap_or(i32::MAX);let yi=mav_i32(&f.payload,20).unwrap_or(i32::MAX);
+                                let global=matches!(frame_kind,0|3|5|8|9|10|11);
+                                if xi==i32::MAX||yi==i32::MAX{(f64::NAN,f64::NAN,0.0)}else if global{(xi as f64/1e7,yi as f64/1e7,mav_f32(&f.payload,24).unwrap_or(0.0) as f64)}else{(xi as f64/1e4,yi as f64/1e4,mav_f32(&f.payload,24).unwrap_or(0.0) as f64)}
+                            }else{
+                                (mav_f32(&f.payload,16).unwrap_or(f32::NAN) as f64,mav_f32(&f.payload,20).unwrap_or(f32::NAN) as f64,mav_f32(&f.payload,24).unwrap_or(0.0) as f64)
+                            };
+                            let target_system=f.payload.get(32).copied().unwrap_or(f.sysid);
+                            row["seq"]=json!(seq);row["command"]=json!(command);row["frame"]=json!(frame_kind);row["target_system"]=json!(target_system);row["x_lat"]=json!(x);row["y_lon"]=json!(y);row["z_alt"]=json!(z);
+                            if x.is_finite()&&y.is_finite(){mission_positions.entry(target_system).or_default().push((seq,pn,x,y,z,if f.msgid==73{"MISSION_ITEM_INT".into()}else{"MISSION_ITEM".into()},command))}
+                        }
+                    },
+                    76=>{
+                        let command=mav_u16(&f.payload,28).unwrap_or(0);let p1=mav_f32(&f.payload,0).unwrap_or(0.0);let p2=mav_f32(&f.payload,4).unwrap_or(0.0);
+                        let target_system=f.payload.get(30).copied().unwrap_or(0);
+                        let name=match command{22=>"MAV_CMD_NAV_TAKEOFF",21=>"MAV_CMD_NAV_LAND",176=>"MAV_CMD_DO_SET_MODE",400=>"MAV_CMD_COMPONENT_ARM_DISARM",246=>"MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN",_=>"other"};
+                        row["command"]=json!(command);row["command_name"]=json!(name);row["param1"]=json!(p1);row["param2"]=json!(p2);row["target_system"]=json!(target_system);
+                        let airborne_evidence=positions.get(&target_system).and_then(|pts|pts.iter().rev().find(|pt|pt.4=="GLOBAL_POSITION_INT")).map(|pt|pt.3>3.0).unwrap_or(false);
+                        commands.push(json!({"packet_no":pn,"system":f.sysid,"direction":direction,"command":command,"command_name":name,"param1":p1,"param2":p2,"target_system":target_system,"force_magic":(p2-21196.0).abs()<0.1,"airborne_evidence":airborne_evidence}));
+                    },
+                    77=>{
+                        let command=mav_u16(&f.payload,0).unwrap_or(0);let result=f.payload.get(2).copied().unwrap_or(0);
+                        let result_name=match result{0=>"ACCEPTED",1=>"TEMPORARILY_REJECTED",2=>"DENIED",3=>"UNSUPPORTED",4=>"FAILED",5=>"IN_PROGRESS",6=>"CANCELLED",7=>"LONG_ONLY",8=>"INT_ONLY",9=>"UNSUPPORTED_MAV_FRAME",_=>"unknown"};
+                        row["command"]=json!(command);row["result"]=json!(result_name);
+                        acks.push(json!({"packet_no":pn,"system":f.sysid,"command":command,"result":result_name}));
+                    },
+                    253=>{
+                        let severity=f.payload.first().copied().unwrap_or(255);
+                        let text=mavlink_text(if f.payload.len()>1{&f.payload[1..f.payload.len().min(51)]}else{&[]});
+                        let chunk_id=mav_u16(&f.payload,51).unwrap_or(0);let chunk_seq=f.payload.get(53).copied().unwrap_or(0);
+                        row["severity"]=json!(severity);row["text"]=json!(text);row["chunk_id"]=json!(chunk_id);row["chunk_seq"]=json!(chunk_seq);
+                        if !text.is_empty(){statustexts.push((pn,f.sysid,severity,text,chunk_id,chunk_seq))}
+                    },
+                    _=>{}
+                }
+                if frames_out.len()<800{frames_out.push(row)}
+            }
+        }
+        let mut artifacts=Vec::new();
+        let mut status_lines=String::new();let mut concat=String::new();
+        for (pn,sys,severity,text,_,_) in &statustexts{
+            concat.push_str(text);
+            status_lines.push_str(&format!("packet {pn} sys{sys} severity{severity}: {text}\n"));
+        }
+        if !statustexts.is_empty(){
+            for (name,data) in [("mavlink_statustext.txt",status_lines.into_bytes()),("mavlink_statustext_concat.txt",concat.clone().into_bytes())]{
+                if let Ok(a)=db.store_file_artifact(session_id,"mavlink",&name,Some("text/plain"),&data,json!({"source":"statustext"})){artifacts.push(a)}
+            }
+            let mut groups=std::collections::BTreeMap::<(u8,u16),Vec<(u8,String)>>::new();let mut unchunked=Vec::new();
+            for (_,sys,_,text,cid,cseq) in &statustexts{
+                if *cid!=0{groups.entry((*sys,*cid)).or_default().push((*cseq,text.clone()))}else{unchunked.push(text.clone())}
+            }
+            let mut chunked=String::new();
+            for (_,mut parts) in groups{parts.sort_by_key(|p|p.0);for (_,text) in parts{chunked.push_str(&text)}}
+            for text in unchunked{chunked.push_str(&text)}
+            if !chunked.is_empty()&&chunked!=concat{
+                if let Ok(a)=db.store_file_artifact(session_id,"mavlink","mavlink_statustext_chunked.txt",Some("text/plain"),chunked.as_bytes(),json!({"source":"statustext_chunk_reassembly"})){artifacts.push(a)}
+            }
+        }
+        if !params.is_empty(){
+            let mut csv=String::from("packet,system,param_id,value,raw_le_hex\n");
+            for p in &params{csv.push_str(&format!("{},{},{},{},{}\n",p["packet_no"].as_i64().unwrap_or(0),p["system"].as_i64().unwrap_or(0),p["param_id"].as_str().unwrap_or(""),p["value"].as_f64().unwrap_or(0.0),p["raw_le_hex"].as_str().unwrap_or("")))}
+            if let Ok(a)=db.store_file_artifact(session_id,"mavlink","mavlink_params.csv",Some("text/csv"),csv.as_bytes(),json!({"count":params.len()})){artifacts.push(a)}
+            let raw=params.iter().filter_map(|p|hex::decode(p["raw_le_hex"].as_str().unwrap_or("")).ok()).flatten().collect::<Vec<_>>();
+            if raw.len()>=8{let _=db.store_file_artifact(session_id,"mavlink","mavlink_param_values_le.bin",Some("application/octet-stream"),&raw,json!({"count":params.len(),"encoding":"float32_le_raw_bytes_concatenated"}));}
+        }
+        let mut position_summaries=Vec::new();
+        for (sys,pts) in positions{
+            let mut csv=String::from("packet,lat,lon,alt_m,source\n");
+            for (pn,lat,lon,alt,source) in &pts{csv.push_str(&format!("{pn},{lat:.8},{lon:.8},{alt:.2},{source}\n"))}
+            let csv_name=format!("mavlink_track_sys{sys}.csv");
+            if let Ok(a)=db.store_file_artifact(session_id,"mavlink",&csv_name,Some("text/csv"),csv.as_bytes(),json!({"system":sys,"points":pts.len()})){artifacts.push(a)}
+            let xy=pts.iter().map(|(_,lat,lon,alt,_)|(*lat,*lon,*alt)).collect::<Vec<_>>();
+            let mut paths=Vec::new();
+            for flip in [false,true]{
+                if let Some((png,w,h))=render_mavlink_path(&xy,flip){
+                    let name=format!("mavlink_track_sys{sys}{}.png",if flip{"_north_up"}else{""});
+                    if let Ok(a)=db.store_file_artifact(session_id,"mavlink_track",&name,Some("image/png"),&png,json!({"system":sys,"points":pts.len(),"width":w,"height":h,"north_up":flip})){
+                        artifacts.push(a.clone());paths.push(json!({"artifact":a["name"],"width":w,"height":h,"north_up":flip}));
+                    }
+                }
+            }
+            position_summaries.push(json!({"system":sys,"points":pts.len(),"first":pts.first().map(|p|json!({"lat":p.1,"lon":p.2,"alt_m":p.3})).unwrap_or(json!(null)),"last":pts.last().map(|p|json!({"lat":p.1,"lon":p.2,"alt_m":p.3})).unwrap_or(json!(null)),"path_images":paths}));
+        }
+        for (sys,mut pts) in mission_positions{
+            pts.sort_by_key(|p|p.0);
+            let mut csv=String::from("seq,packet,lat_or_x,lon_or_y,alt_or_z,source,command\n");
+            for (seq,pn,x,y,z,source,command) in &pts{csv.push_str(&format!("{seq},{pn},{x:.8},{y:.8},{z:.2},{source},{command}\n"))}
+            let csv_name=format!("mavlink_mission_sys{sys}.csv");
+            if let Ok(a)=db.store_file_artifact(session_id,"mavlink",&csv_name,Some("text/csv"),csv.as_bytes(),json!({"system":sys,"points":pts.len()})){artifacts.push(a)}
+            let xy=pts.iter().map(|(_,_,x,y,z,_,_)|(*x,*y,*z)).collect::<Vec<_>>();
+            let mut paths=Vec::new();
+            for flip in [false,true]{
+                if let Some((png,w,h))=render_mavlink_path(&xy,flip){
+                    let name=format!("mavlink_mission_track_sys{sys}{}.png",if flip{"_north_up"}else{""});
+                    if let Ok(a)=db.store_file_artifact(session_id,"mavlink_track",&name,Some("image/png"),&png,json!({"system":sys,"points":pts.len(),"width":w,"height":h,"north_up":flip,"mission":true})){
+                        artifacts.push(a.clone());paths.push(json!({"artifact":a["name"],"width":w,"height":h,"north_up":flip}));
+                    }
+                }
+            }
+            position_summaries.push(json!({"system":sys,"points":pts.len(),"mission":true,"first":pts.first().map(|p|json!({"lat":p.2,"lon":p.3,"alt_m":p.4,"seq":p.0})).unwrap_or(json!(null)),"last":pts.last().map(|p|json!({"lat":p.2,"lon":p.3,"alt_m":p.4,"seq":p.0})).unwrap_or(json!(null)),"path_images":paths}));
+        }
+        let dangerous=commands.iter().filter(|c|((c["command"].as_u64()==Some(400)&&c["param1"].as_f64().unwrap_or(1.0).abs()<0.1)||c["command"].as_u64()==Some(246))&&(c["airborne_evidence"].as_bool().unwrap_or(false)||c["force_magic"].as_bool().unwrap_or(false))).cloned().collect::<Vec<_>>();
+        Ok(result("mavlink",json!({"frames":type_counts.values().sum::<u64>(),"statustexts":statustexts.len(),"positions":position_summaries.iter().map(|x|x["points"].as_u64().unwrap_or(0)).sum::<u64>(),"commands":commands.len(),"dangerous_commands":dangerous.len()}),json!({"frames":frames_out,"message_counts":type_counts,"statustexts":statustexts.iter().map(|(pn,sys,sev,text,cid,cseq)|json!({"packet_no":pn,"system":sys,"severity":sev,"text":text,"chunk_id":cid,"chunk_seq":cseq})).collect::<Vec<_>>() ,"params":params,"positions":position_summaries,"heartbeats":heartbeats.into_iter().take(100).collect::<Vec<_>>() ,"commands":commands,"acks":acks,"dangerous_commands":dangerous,"artifacts":artifacts.into_iter().map(|a|a["name"].clone()).collect::<Vec<_>>() ,"note":"MAVLink v1/v2 UDP 14550/14580；STATUSTEXT 逐帧与拼接文本均落盘，位置流生成 CSV 和航迹 PNG（north_up 变体更接近 matplotlib 纬度向上视图）"})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
@@ -1157,9 +1392,66 @@ pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         ("quic","QUIC",AnalyzerGroup::Webapp,&[443,8443],&[]),("grpc","gRPC",AnalyzerGroup::Webapp,&[50051],&["grpc"]),("rtsp","RTSP",AnalyzerGroup::Webapp,&[554,8554],&["RTSP/"]),("rtmp","RTMP",AnalyzerGroup::Webapp,&[1935],&[]),("sip","SIP",AnalyzerGroup::Webapp,&[5060,5061],&["INVITE sip:","REGISTER sip:"]),("coap","CoAP",AnalyzerGroup::Webapp,&[5683,5684],&[]),("irc","IRC",AnalyzerGroup::Webapp,&[6667,6697],&["NICK ","JOIN #","PRIVMSG"]),("wechat","微信流量线索",AnalyzerGroup::Webapp,&[80,443],&["weixin","wechat","micromessenger"]),("qq","QQ 流量线索",AnalyzerGroup::Webapp,&[80,443,8080],&["tencent","qq.com"]),("cms","CMS 识别",AnalyzerGroup::Webapp,&[80,8080],&["wp-content","wp-login","dedecms","phpcms","thinkphp"]),
         ("rdp","RDP",AnalyzerGroup::Remote,&[3389],&["mstshash","Cookie:"]),("rmcp","RMCP/IPMI",AnalyzerGroup::Remote,&[623],&[]),
         ("radius","RADIUS",AnalyzerGroup::Network,&[1812,1813],&[]),("ike","IKE/IPsec",AnalyzerGroup::Network,&[500,4500],&[]),("ssdp","SSDP",AnalyzerGroup::Network,&[1900],&["M-SEARCH","NOTIFY * HTTP"]),("stun","STUN",AnalyzerGroup::Network,&[3478,5349],&[]),("wireguard","WireGuard",AnalyzerGroup::Network,&[51820],&[]),("zabbix","Zabbix",AnalyzerGroup::Network,&[10050,10051],&["ZBXD"]),("loopback","Loopback",AnalyzerGroup::Network,&[],&["localhost","127.0.0.1"]),
-        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("mavlink","MAVLink",AnalyzerGroup::IcsIot,&[14550,14580],&[]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
+        ("opcua","OPC UA",AnalyzerGroup::IcsIot,&[4840,4843],&[]),("cotp","COTP",AnalyzerGroup::IcsIot,&[102],&[]),("mms","MMS",AnalyzerGroup::IcsIot,&[102],&[]),("dnp3","DNP3",AnalyzerGroup::IcsIot,&[20000],&[]),("bacnet","BACnet",AnalyzerGroup::IcsIot,&[47808],&[]),("ethernetip","EtherNet/IP",AnalyzerGroup::IcsIot,&[44818,2222],&[]),("omron_fins","Omron FINS",AnalyzerGroup::IcsIot,&[9600],&["FINS"]),("profinet","PROFINET",AnalyzerGroup::IcsIot,&[34962,34963,34964],&[]),("goose","GOOSE",AnalyzerGroup::IcsIot,&[],&[]),("lte","LTE",AnalyzerGroup::IcsIot,&[2152,2123,36412],&[]),("gnss_track","GNSS 轨迹",AnalyzerGroup::IcsIot,&[],&["$GPGGA","$GPRMC","$GNGA"]),("someip","SOME/IP",AnalyzerGroup::IcsIot,&[30490],&[]),("dicom","DICOM",AnalyzerGroup::IcsIot,&[104,11112],&["DICM"]),("hl7","HL7",AnalyzerGroup::IcsIot,&[2575],&["MSH|"]),("mctp","MCTP",AnalyzerGroup::IcsIot,&[],&[]),("pn_ptcp","PN-PTCP",AnalyzerGroup::IcsIot,&[],&[]),
         ("ldap","LDAP",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("ldap_seal","LDAP Seal",AnalyzerGroup::Threat,&[389,636,3268,3269],&[]),("smb3","SMB3",AnalyzerGroup::Threat,&[445],&[]),("winrm","WinRM",AnalyzerGroup::Threat,&[5985,5986],&["wsman","wsman.xsd"]),("k8s","Kubernetes",AnalyzerGroup::Threat,&[6443,10250,2379,2380],&["kubernetes","/api/v1/"]),("ad_domain","AD 域名线索",AnalyzerGroup::Threat,&[88,389,445],&["_ldap._tcp","_kerberos._tcp"]),
     ];
     for (id,name,group,ports,keys) in specs{out.push(Box::new(PortTextAnalyzer{id,name,group:*group,ports,keywords:keys}))}
     out
+}
+
+#[cfg(test)]
+mod mavlink_tests{
+    use super::*;
+
+    fn v1(seq:u8,msgid:u8,payload:&[u8])->Vec<u8>{
+        let mut out=vec![0xfe,payload.len() as u8,seq,1,1,msgid];
+        out.extend_from_slice(payload);out.extend_from_slice(&[0,0]);out
+    }
+
+    #[test]
+    fn parses_mavlink_v1_statustext_param_and_multiple_frames(){
+        let mut text=vec![2u8];text.extend_from_slice(b"FLAG MAVCTF{test}");text.resize(51,0);
+        let mut param=vec![0u8;25];param[..4].copy_from_slice(&1.5f32.to_le_bytes());param[4..6].copy_from_slice(&6u16.to_le_bytes());param[6..8].copy_from_slice(&2u16.to_le_bytes());param[8..24].copy_from_slice(b"ARMING_CHECK\0\0\0\0");
+        let datagram=[v1(1,253,&text),v1(2,22,&param)].concat();
+        let frames=parse_mavlink_datagram(&datagram);
+        assert_eq!(frames.len(),2);
+        assert_eq!(frames[0].msgid,253);
+        assert_eq!(mavlink_text(&frames[0].payload[1..51]),"FLAG MAVCTF{test}");
+        assert_eq!(frames[1].seq,2);
+        assert_eq!(mavlink_text(&frames[1].payload[8..24]),"ARMING_CHECK");
+        assert_eq!(mav_u16(&frames[1].payload,4),Some(6));
+
+        let mut set=vec![0u8;23];set[..4].copy_from_slice(&2.0f32.to_le_bytes());set[4]=1;set[5]=1;set[6..22].copy_from_slice(b"FENCE_ENABLE    ");set[22]=9;
+        let sf=parse_mavlink_datagram(&v1(4,23,&set));
+        assert_eq!(sf.len(),1);
+        assert_eq!(mavlink_text(&sf[0].payload[6..22]),"FENCE_ENABLE");
+        assert_eq!(sf[0].payload[4],1);
+    }
+
+    #[test]
+    fn parses_signed_mavlink_v2_and_renders_track_png(){
+        let payload=[9u8,0,0,0,0,0,6,8,0];
+        let mut frame=vec![0xfd,payload.len() as u8,1,0,7,1,1,0,0,0];
+        frame.extend_from_slice(&payload);frame.extend_from_slice(&[0,0]);frame.extend_from_slice(&[0xaa;13]);
+        let frames=parse_mavlink_datagram(&frame);
+        assert_eq!(frames.len(),1);
+        assert_eq!(frames[0].version,2);
+        assert_eq!(frames[0].sysid,1);
+        assert_eq!(frames[0].msgid,0);
+        let pts=[(48.0,2.0,10.0),(48.0001,2.0001,11.0),(48.0002,2.0001,12.0),(48.0003,2.0003,13.0),(48.0004,2.0004,14.0)];
+        let (png,w,h)=render_mavlink_path(&pts,true).expect("track png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n")&&w>=32&&h>=32);
+
+        let mut mission=vec![0u8;37];
+        mission[16..20].copy_from_slice(&(481234567i32).to_le_bytes());
+        mission[20..24].copy_from_slice(&(21234567i32).to_le_bytes());
+        mission[24..28].copy_from_slice(&30.0f32.to_le_bytes());
+        mission[28..30].copy_from_slice(&4u16.to_le_bytes());
+        mission[30..32].copy_from_slice(&16u16.to_le_bytes());
+        mission[34]=5;
+        let mf=parse_mavlink_datagram(&v1(3,73,&mission));
+        assert_eq!(mf.len(),1);
+        assert_eq!(mav_i32(&mf[0].payload,16),Some(481234567));
+        assert_eq!(mav_u16(&mf[0].payload,28),Some(4));
+    }
 }

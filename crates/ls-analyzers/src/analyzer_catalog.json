@@ -651,7 +651,7 @@
   "id": "mavlink",
   "name": "MAVLink 无人机",
   "group": "ics_iot",
-  "description": "MAVLink v1/v2 无人机遥测、三维航迹重建、MISSION 航点劫持审计、STATUSTEXT 告警与 FILE_TRANSFER_PROTOCOL (BBX1 黑匣子) 文件重组解压",
+  "description": "MAVLink v1/v2 UDP 14550/14580 遥测解析：STATUSTEXT 拼接、PARAM、COMMAND/ACK、GPS/GLOBAL_POSITION_INT 与 MISSION 航点 CSV/航迹 PNG、危险空中指令证据",
   "default_enabled": true,
   "heavy": false
  },
