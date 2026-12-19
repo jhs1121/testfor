@@ -16,7 +16,7 @@
 - WiFi：802.11/radiotap 解析，beacon/probe SSID、BSSID、信道、deauth 统计，WPA 四次握手 M1-M4 与 Association/EAPOL PMKID 识别；内置弱口令首轮爆破（PMKID 用 HMAC-SHA1 PMK 校验，M1+M2 用 MIC 校验），输出 hashcat 22000 证据，命中握手后自动派生 PTK 解密 CCMP/TKIP 数据帧并落盘明文流；WEP 支持按 BSSID/keyid 分组收集 IV，ARP/IP/WLCCP/STP/CDP 已知明文 PTW+Klein 恢复 40/104-bit key，RC4 解密并用 ICV CRC-32 校验后落盘标准 Ethernet pcap。
 - YARA：完整 yara-x 引擎（非子集），`yara_scan` 支持文本/文件/session artifact/payload 扫描。
 - 压缩包：ZIP/TAR/TAR.GZ/GZIP/7z/RAR 列表与提取；ZIP 支持密码候选/掩码爆破、伪加密修复、加密残留时导出 bkcrack known-plaintext 工作流；支持数字碎片 `1 2 3` 拼接、缺失 `PK` 头修复、串联 ZIP 分离和 JPG/PNG 内嵌文件 carving。
-- NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。
+- NTLM：NTLMSSP type2/3 解析，自动生成 NetNTLMv2 hashcat 5600 格式爆破行。弱口令离线自动爆破（MD4/HMAC-MD5 proof 真实校验）；爆破成功后自动推导 NTLMv2→SMB 3.0/3.1.1 AES-128-CCM 会话密钥，解密 fdSMB transform 包并按 offset 重组传输文件为 smb2_decrypted artifact。
 - Kerberos：TCP 88 流按 4 字节长度前缀跨分片重组，ASN.1 DER 解析 TGS-REP/AS-REP，提取 Kerberoast(hashcat 13100)/AS-REP roast(18200) 哈希，etype23 可直接爆破。
 - WPA：`export_wifi_handshake` 导出 hashcat 22000 格式；`crack_wpa` 内置离线字典爆破（PBKDF2→PTK→KCK→MIC 验证），已在真实 wpa-Induction 样本上验证（正确解出 Induction）。
 - SMB3：`derive_ntlm_keys`/`smb_wireshark_keys` 从密码+NTLM 交换派生 SMB3.0/3.1.1 AES-CCM 会话密钥（NT hash 测试向量验证通过），输出 Wireshark smb2_seskey_list 格式。
