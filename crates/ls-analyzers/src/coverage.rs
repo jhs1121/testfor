@@ -1597,6 +1597,174 @@ impl PcapAnalyzer for MavlinkAnalyzer{
     }
 }
 
+// ---- Webshell （冰蝎/哥斯拉/蚁剑/菜刀） payload decode ----
+
+fn b64loose(input:&[u8])->Option<Vec<u8>>{
+    let clean:Vec<u8>=input.iter().filter(|b|b.is_ascii_alphanumeric()||b"+/=".contains(b)).copied().collect();
+    if clean.len()<16{return None}
+    ls_crypto::decode_bytes(std::str::from_utf8(&clean).ok()?,"base64").ok().filter(|d|d.len()>=8)
+}
+
+fn printable_ratio(d:&[u8])->f64{
+    if d.is_empty(){return 0.0}
+    d.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/d.len() as f64
+}
+
+fn interesting_plain(d:&[u8])->bool{
+    if d.len()<4{return false}
+    d.starts_with(&[0x1f,0x8b])||d.starts_with(b"PK\x03\x04")||d.starts_with(b"<?")||d.starts_with(b"eval")||d.starts_with(b"function")||d.starts_with(b"<%@")||printable_ratio(d)>0.7
+}
+
+fn webshell_key_candidates(passwords:&std::collections::BTreeSet<String>)->Vec<Vec<u8>>{
+    let mut keys=Vec::<Vec<u8>>::new();
+    let mut push_unique=|k:Vec<u8>,keys:&mut Vec<Vec<u8>>|{if k.len()>=16&&!keys.contains(&k[..16].to_vec()){keys.push(k[..16].to_vec())}};
+    // Behinder default pass "rebeyond": hexstring md5 prefix as ascii bytes
+    push_unique(b"e45e329feb5d925b".to_vec(),&mut keys);
+    for pw in passwords.iter().cloned().chain(["rebeyond","pass","key","shell","admin","123456","test","godzilla"].iter().map(|x|x.to_string())){
+        let digest=md5::compute(pw.as_bytes());
+        let hexs=format!("{:x}",digest);
+        push_unique(hexs.as_bytes().to_vec(),&mut keys);
+        push_unique(digest.to_vec(),&mut keys);
+    }
+    keys
+}
+
+fn try_webshell_decrypt(blob:&[u8],keys:&[Vec<u8>])->Vec<(String,Vec<u8>)>{
+    let mut out=Vec::new();
+    for key in keys{
+        if blob.len()%16==0{
+            if let Ok(pt)=ls_crypto::aes_ecb_decrypt(blob,key){
+                if interesting_plain(&pt){out.push((format!("aes-ecb key={}",hex_encode(key)),pt))}
+            }
+        }
+        if blob.len()>32&&(blob.len()-16)%16==0{
+            if let Ok(pt)=ls_crypto::aes_cbc_decrypt(&blob[16..],key,&blob[..16]){
+                if interesting_plain(&pt){out.push((format!("aes-cbc-ivprefix key={}",hex_encode(key)),pt))}
+            }
+        }
+        if blob.len()%16==0{
+            if let Ok(pt)=ls_crypto::aes_cbc_decrypt(blob,key,&[0u8;16]){
+                if interesting_plain(&pt){out.push((format!("aes-cbc-iv0 key={}",hex_encode(key)),pt))}
+            }
+        }
+    }
+    // Godzilla also ships a raw XOR variant; only keep highly printable hits
+    for key in keys{
+        let xored=ls_crypto::xor_bytes(blob,key);
+        if xored.len()>=16&&printable_ratio(&xored)>0.9&&(xored.starts_with(b"<?")||xored.starts_with(b"function")||xored.starts_with(b"eval")||xored.windows(5).any(|w|w==b"flag{")){
+            out.push((format!("xor key={}",hex_encode(key)),xored));
+        }
+    }
+    out
+}
+
+fn hex_encode(d:&[u8])->String{d.iter().map(|b|format!("{b:02x}")).collect()}
+
+fn maybe_gunzip(d:&[u8])->Vec<u8>{
+    if d.starts_with(&[0x1f,0x8b]){
+        use std::io::Read;
+        let mut out=Vec::new();
+        if flate2::read::MultiGzDecoder::new(d).read_to_end(&mut out).is_ok()&&!out.is_empty(){return out}
+    }
+    d.to_vec()
+}
+
+pub struct WebshellDecodeAnalyzer;
+impl PcapAnalyzer for WebshellDecodeAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"webshell_decode",name:"Webshell 流量解密",group:AnalyzerGroup::Threat,description:"冰蝎/哥斯拉/蚁剑/菜刀 webshell 的 AES/XOR/base64 载荷自动解密与还原",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut artifacts=Vec::<(String,Vec<u8>)>::new();
+        let mut evidence=Vec::<serde_json::Value>::new();
+        let mut passwords=std::collections::BTreeSet::<String>::new();
+        let mut bodies=Vec::<(String,Vec<u8>)>::new();
+        let streams=db.list_streams(session_id).unwrap_or(serde_json::json!([]));
+        if let Some(arr)=streams.as_array(){
+            for st in arr{
+                if st["transport"].as_str()!=Some("tcp"){continue}
+                let sid=st["stream_id"].as_i64().unwrap_or(0);
+                let chunks=db.stream_payloads(session_id,sid).unwrap_or_default();
+                let mut directions=std::collections::BTreeMap::<u8,Vec<u8>>::new();
+                for (dir,data) in chunks.iter(){directions.entry(*dir).or_default().extend_from_slice(data)}
+                for (dir,data) in directions{
+                    let is_http=data.starts_with(b"GET ")||data.starts_with(b"POST ")||data.starts_with(b"PUT ")||data.starts_with(b"HTTP/");
+                    if !is_http{continue}
+                    // collect passwords from request target / params
+                    for m in data.windows(5).enumerate().filter_map(|(i,w)|if *w==b"pass="[..]{Some(i)}else{None}).take(4){
+                        let tail=&data[m+5..data.len().min(m+69)];
+                        let end=tail.iter().position(|b|b"==& ;\r\n".contains(b)).unwrap_or(tail.len());
+                        if end>=3&&end<=64{
+                            if let Ok(pw)=std::str::from_utf8(&tail[..end]){
+                                if pw.chars().all(|c|c.is_ascii_alphanumeric()||"_-.".contains(c)){passwords.insert(pw.to_string());}
+                            }
+                        }
+                    }
+                    // split into HTTP messages and harvest bodies
+                    let mut pos=0usize;
+                    while pos<data.len(){
+                        let hdr_end=data[pos..].windows(4).position(|w|w==b"\r\n\r\n").map(|x|pos+x+4);
+                        let Some(body_start)=hdr_end else{break};
+                        // harvest params of form z0=...& from the body for antsword/chopper
+                        let mut body_end=data.len();
+                        if let Some(next)=data[body_start..].windows(5).position(|w|w==b"POST"||w==b"GET /"||w==b"HTTP/"){body_end=body_start+next}
+                        let body=&data[body_start..body_end];
+                        if body.len()>=16{bodies.push((format!("stream{sid}_dir{dir}_at{pos}"),body.to_vec()));}
+                        pos=body_end.max(body_start+1);
+                        if pos>=data.len()||artifacts.len()>120{break}
+                    }
+                }
+            }
+        }
+        let keys=webshell_key_candidates(&passwords);
+        let mut seen=std::collections::BTreeSet::<u64>::new();
+        let mut idx=0usize;
+        let mut decode_count=0u64;
+        for (origin,body) in bodies.iter(){
+            // AntSword/Chopper: zN params are base64 php/jsp code fragments
+            let text=String::from_utf8_lossy(body);
+            for zn in ["z0=","z1=","z2=","z3="]{
+                if let Some(p)=text.find(zn){
+                    let rest=&text[p+3..];
+                    let end=rest.find('&').unwrap_or(rest.len());
+                    let val=rest[..end].replace("%3D","=").replace("%3d","=");
+                    if let Ok(dec)=ls_crypto::decode_bytes(&val,"base64"){
+                        if dec.len()>=8&&interesting_plain(&dec){
+                            let h=md5::compute(&dec);
+                            if seen.insert(format!("{:x}",h).chars().take(16).collect::<String>().parse::<u64>().unwrap_or(0).wrapping_add(dec.len() as u64)){
+                                idx+=1;decode_count+=1;
+                                artifacts.push((format!("webshell_param_{}_{idx}.txt",&zn[..2]),dec.clone()));
+                                evidence.push(serde_json::json!({"kind":"antsword_param","param":&zn[..2],"origin":origin,"len":dec.len()}));
+                            }
+                        }
+                    }
+                }
+            }
+            // Behinder/Godzilla: whole-body base64 blob or longest b64 run
+            let mut candidates=Vec::<Vec<u8>>::new();
+            if let Some(d)=b64loose(body){candidates.push(d)}
+            candidates.push(body.clone());
+            for blob in candidates.iter(){
+                for (method,pt) in try_webshell_decrypt(blob,&keys){
+                    let pt=maybe_gunzip(&pt);
+                    let digest=format!("{:x}",md5::compute(&pt));
+                    let key64=u64::from_str_radix(&digest[..16],16).unwrap_or(0);
+                    if !seen.insert(key64){continue}
+                    idx+=1;decode_count+=1;
+                    let printable=printable_ratio(&pt)>0.85;
+                    let ext=if printable{"txt"}else{"bin"};
+                    artifacts.push((format!("webshell_decoded_{idx}.{ext}"),pt.clone()));
+                    let preview=String::from_utf8_lossy(&pt[..pt.len().min(400)]).to_string();
+                    evidence.push(serde_json::json!({"kind":"encrypted_payload","origin":origin,"method":method,"len":pt.len(),"preview":preview}));
+                    if artifacts.len()>120{break}
+                }
+                if artifacts.len()>120{break}
+            }
+            if artifacts.len()>120{break}
+        }
+        for (name,data) in artifacts.iter(){db.store_file_artifact(session_id,"webshell_decode",name,None,data,serde_json::json!({"source":"webshell_decode"})).ok();}
+        Ok(result("webshell_decode",serde_json::json!({"decoded":decode_count,"password_candidates":passwords.len(),"bodies_examined":bodies.len()}),serde_json::json!({"evidence":evidence,"password_candidates":passwords,"artifact_count":artifacts.len(),"note":"冰蝎默认密钥 e45e329feb5d925b 已内置；其他密码来自流量 pass= 参数和常见字典；AES-ECB/CBC、XOR、gzip 二次解压自动尝试"})))
+    }
+}
+
 pub struct GnssAnalyzer;
 fn nmea_checksum_ok(sentence:&str)->bool{
     let body=sentence.strip_prefix('$').unwrap_or(sentence);
@@ -1679,7 +1847,7 @@ impl PcapAnalyzer for GnssAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
