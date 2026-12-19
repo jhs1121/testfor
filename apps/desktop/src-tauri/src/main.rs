@@ -119,7 +119,7 @@ fn probe_input_file(path: String) -> String {
 fn pick_input_file() -> Option<String> {
     if linux_dialog_available() { return fallback_file_dialog(false,""); }
     rfd::FileDialog::new()
-        .add_filter("流量 / 日志", &["pcap","pcapng","cap","btsnoop","snoop","log","candump","evtx"])
+        .add_filter("流量 / 日志", &["pcap","pcapng","cap","btsnoop","snoop","log","candump","asc","trc","pklg","evtx"])
         .add_filter("所有文件", &["*"])
         .pick_file()
         .map(|p|p.to_string_lossy().to_string())

@@ -20,6 +20,8 @@ pub fn parse_capture(path: &std::path::Path) -> Result<CaptureData> {
         parse_netmon(&data)
     } else if let Ok(cap)=parse_candump(&data) {
         Ok(cap)
+    } else if let Ok(cap)=parse_can_asc_trc(&data) {
+        Ok(cap)
     } else {
         parse_pcap(&data)
     }
@@ -120,6 +122,98 @@ fn parse_candump(data:&[u8])->Result<CaptureData>{
     }
     if packets.is_empty(){return Err(CoreError::Parse("no candump frames decoded".into()))}
     Ok(CaptureData{linktype:227,packets,metadata:json!({"format":"candump"})})
+}
+
+fn can_record(can_id:u32,payload:&[u8],fd:bool,remote:bool,ts_ns:i64,packets:&mut Vec<PacketRecord>,extra:serde_json::Value)->Result<()>{
+    if payload.len()>64{return Ok(())}
+    let max_len=if fd{64}else{8};
+    let wire_id=if remote{can_id|0x40000000}else{can_id};
+    let mut frame=wire_id.to_be_bytes().to_vec();
+    frame.push(payload.len() as u8);frame.push(if fd{4}else{0});frame.push(0);frame.push(0);
+    frame.extend_from_slice(payload);frame.resize(8+max_len,0);
+    let mut p=parse_frame(&frame,227)?;
+    p.packet_no=packets.len() as u64+1;p.ts_ns=ts_ns;p.captured_len=frame.len() as u32;p.original_len=frame.len() as u32;p.linktype=227;p.raw_frame=frame;
+    p.summary["can_text"]=extra;
+    packets.push(p);
+    Ok(())
+}
+
+fn rel_sec_ns(tok:&str)->i64{
+    let t=tok.trim_matches(|c|c=='('||c==')');
+    let Some((sec,frac))=t.split_once('.')else{return t.parse::<i64>().unwrap_or(0)*1_000_000_000};
+    let sec=sec.parse::<i64>().unwrap_or(0);
+    let mut frac=frac.as_bytes().iter().filter(|c|c.is_ascii_digit()).copied().collect::<Vec<_>>();
+    frac.truncate(9);while frac.len()<9{frac.push(b'0')}
+    sec*1_000_000_000+String::from_utf8_lossy(&frac).parse::<i64>().unwrap_or(0)
+}
+
+// Vector ASCII `.asc` and PCAN-View `.trc` CAN logs. Both are common automotive
+// capture formats; each frame becomes a linktype-227 SocketCAN classical/FD frame
+// so the existing CAN analyzers work unchanged.
+fn parse_can_asc_trc(data:&[u8])->Result<CaptureData>{
+    let Ok(text)=std::str::from_utf8(data)else{return Err(CoreError::Parse("not can asc/trc text".into()))};
+    if text.len()>64*1024*1024{return Err(CoreError::Parse("can text log too large".into()))}
+    let is_trc=text[..text.len().min(4096)].contains(";$FILEVERSION")||text[..text.len().min(4096)].contains(";$STARTTIME");
+    let is_asc=!is_trc&&text[..text.len().min(4096)].lines().any(|l|l.trim_start().starts_with("base ")||l.trim_start().starts_with("date "));
+    if !is_trc&&!is_asc{return Err(CoreError::Parse("not can asc/trc".into()))}
+    let mut packets=Vec::new();
+    for (line_no,line) in text.lines().enumerate(){
+        let line=line.trim();
+        if line.is_empty()||line.starts_with("//")||line.starts_with(';')||line.starts_with("date ")||line.starts_with("base ")||line.starts_with("internal")||line.starts_with("Begin ")||line.starts_with("End ")||line.starts_with("CAN")&&line.contains("HIL"){continue}
+        let parts=line.split_whitespace().collect::<Vec<_>>();
+        if is_asc{
+            // <time> <channel> <id>[x] <Rx|Tx> [x] d <len> <hex bytes...>
+            if parts.len()<6||!parts[0].chars().next().map(|c|c.is_ascii_digit()).unwrap_or(false){continue}
+            let ts_ns=rel_sec_ns(parts[0]);
+            let mut idtok=parts[2];
+            if parts.len()<7&&parts.len()>3&&parts[3]!="Rx"&&parts[3]!="Tx"{continue}
+            if parts[3]!="Rx"&&parts[3]!="Tx"{continue}
+            let ext=idtok.ends_with('x')||idtok.ends_with('X');
+            if ext{idtok=&idtok[..idtok.len()-1]}
+            let Ok(mut can_id)=u32::from_str_radix(idtok,16)else{continue};
+            if ext{can_id|=0x80000000}
+            // locate 'd' + len after direction token (optional flags may intervene)
+            let mut idx=4;
+            while idx<parts.len()&&parts[idx].len()==1&&parts[idx]!="d"&&!parts[idx].bytes().all(|c|c.is_ascii_digit()){idx+=1}
+            if idx+1>=parts.len()||parts[idx]!="d"{continue}
+            let Ok(dlen)=parts[idx+1].parse::<usize>()else{continue};
+            if parts.len()<idx+2+dlen{continue}
+            let hexs=parts[idx+2..idx+2+dlen].concat();
+            let Some(payload)=decode_hex_ascii(&hexs)else{continue};
+            if payload.len()!=dlen||dlen>8{continue}
+            let _=can_record(can_id&0x1fffffff,&payload,false,false,ts_ns,&mut packets,json!({"format":"asc","line":line_no+1}));
+        }else{
+            // PCAN TRC: `<n>) <time_ms> [bus] <Type> <ID> <len> <hex bytes...>`
+            if !parts[0].ends_with(')'){continue}
+            let data_idx=1usize;
+            if parts.len()<data_idx+5{continue}
+            let ts_ms=parts[data_idx].parse::<f64>().unwrap_or(0.0);
+            let mut idx=data_idx+1;
+            // optional bus column: type token is alphabetic (Rx/Tx/Warng/Error); bus is numeric
+            if parts.len()>idx+1&&parts[idx].bytes().all(|c|c.is_ascii_digit()||c==b'.')&&(parts[idx+1]=="Rx"||parts[idx+1]=="Tx"){idx+=1}
+            let typ=parts.get(idx).copied().unwrap_or("");
+            if typ!="Rx"&&typ!="Tx"{continue}
+            let remote=parts.get(idx+3).copied().unwrap_or("")=="";let _=remote;
+            let idtok=parts.get(idx+1).copied().unwrap_or("");if idtok.is_empty(){continue}
+            let Ok(can_id)=u32::from_str_radix(idtok,16)else{continue};
+            let len_tok=parts.get(idx+2).copied().unwrap_or("");
+            let is_rtr=len_tok=="RTR"||len_tok=="rtr";
+            let Ok(dlen)=len_tok.parse::<usize>().or(Ok::<usize,()>(if is_rtr{0}else{usize::MAX}))else{continue};
+            if dlen==usize::MAX{continue}
+            let mut payload=Vec::new();
+            if !is_rtr{
+                if parts.len()<idx+3+dlen{continue}
+                let hexs=parts[idx+3..idx+3+dlen].concat();
+                let Some(pl)=decode_hex_ascii(&hexs)else{continue};
+                if pl.len()!=dlen||dlen>8{continue}
+                payload=pl;
+            }
+            let ts_ns=(ts_ms*1e6) as i64;
+            let _=can_record(can_id,&payload,false,is_rtr,ts_ns,&mut packets,json!({"format":"trc","line":line_no+1}));
+        }
+    }
+    if packets.is_empty(){return Err(CoreError::Parse("no can asc/trc frames decoded".into()))}
+    Ok(CaptureData{linktype:227,packets,metadata:json!({"format":if is_trc{"pcan_trc"}else{"vector_asc"}})})
 }
 
 fn parse_btsnoop(data: &[u8]) -> Result<CaptureData> {
