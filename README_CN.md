@@ -33,7 +33,7 @@
 - USB 鼠标轨迹自动重建：`usb_mouse` 识别 boot protocol/report-id 报告，左键按下轨迹与无按键连续移动轨迹直接生成 PNG artifact（含 y 轴翻转变体）；`render_usb_mouse` 保留手动 SVG 导出（连续绘制模型，点击/跳变自动分段）
 - USB 游戏手柄：`gamepad` 解析 Nintendo Switch Pro Controller type-0x30 与 Xbox One/GIP type-0x20 输入报告，按键边沿去抖，自动复现方向键在字符网格上的导航、A 选择、X 重置并落盘按钮序列/网格恢复文本；覆盖 DragonCTF PlayCAP 与 CrySyS 30FPS 题型。
 - VNC/RFB 远程桌面：自动识别服务器方向、ServerInit 与客户端 SetPixelFormat，并可解开 noVNC/websockify WebSocket 二进制帧；Raw、CopyRect、RRE、Hextile、zlib、ZRLE、Tight（copy/palette/gradient/fill/JPEG、连续 zlib stream）屏幕 framebuffer 重建成 PNG，KeyEvent keysym（含 shift/退格/回车）恢复键盘输入并进入全局 flag 扫描。
-- 离线图片 OCR：PNG/JPEG/BMP artifact 自动做本地 OCR；优先使用系统 tesseract，未安装时使用显式下载的纯 Rust ocrs ONNX 模型。OCR 结果会修复常见 `{`/`}`、下划线变空格、跨行断行错误，生成严格 flag 候选；分析过程不联网，`ls-cli download-ocr-model` 或桌面“OCR 模型”按钮只做一次性 hash 校验下载。
+- 离线图片 OCR：PNG/JPEG/BMP artifact 自动做本地 OCR；优先使用系统 tesseract，未安装时使用显式下载的纯 Rust ocrs ONNX 模型。OCR 结果会修复常见 `{`/`}`、下划线变空格、跨行断行错误，生成严格 flag 候选；对 bitplane/噪点底图还会自动做反色二值化和横向条带 OCR，Spy vs Spy 类视觉 bitplane flag 可直接命中；分析过程不联网，`ls-cli download-ocr-model` 或桌面“OCR 模型”按钮只做一次性 hash 校验下载。
 - RDP 远程桌面/剪贴板：TLS record 自动跳过 X.224/CredSSP 前导；PKCS#12/PFX 私钥（含 mimikatz 默认口令、legacy RC2/3DES PBE）纯 Rust 解包后接入 static-RSA TLS 解密；`rdp_clipboard` 解析 TPKT/X.224/MCS 静态虚拟通道，重组 cliprdr 分片、FileGroupDescriptorW 文件列表和 FileContents offset 数据，剪贴板短文本自动进入压缩包密码候选。
 - `follow_stream_segments`：双向分段字节流（按 first_packet 时间交错，供前端红蓝渲染）
 - `artifact_bytes`/`save_artifact`：artifact 内容读取/存盘
