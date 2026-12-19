@@ -212,6 +212,8 @@ impl PcapAnalyzer for RegexBytesAnalyzer{
     }
 }
 
+const WPA_WORDLIST:&str=include_str!("wpa_wordlist.txt");
+
 pub struct SmbAnalyzer;
 impl PcapAnalyzer for SmbAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"smb",name:"SMB",group:AnalyzerGroup::Threat,description:"SMB2/3 消息解析、CREATE/READ/WRITE 关联和文件提取",default_enabled:true,heavy:true}}
@@ -359,7 +361,8 @@ impl PcapAnalyzer for NtlmAnalyzer{
             let user=parts[0];let domain=parts[2];
             let challenge=hex::decode(parts[3]).unwrap_or_default();let proof=hex::decode(parts[4]).unwrap_or_default();let blob=hex::decode(parts[5..].concat()).unwrap_or_default();
             if challenge.len()!=8||proof.len()!=16||blob.is_empty(){continue}
-            for pw in weak_ntlm{
+            let ntlm_wordlist=weak_ntlm.iter().map(|x|x.to_string()).chain(WPA_WORDLIST.lines().map(|x|x.to_string())).collect::<Vec<_>>();
+            for pw in &ntlm_wordlist{
                 let nth=ls_crypto::ntlm_hash(pw);
                 let rknt=ls_crypto::response_key_nt(user,domain,&nth);
                 let mut msg=challenge.clone();msg.extend_from_slice(&blob);
@@ -830,7 +833,7 @@ impl PcapAnalyzer for WiFiAnalyzer{
         // Small offline first-pass dictionary.  This intentionally is not a full
         // rockyou clone; it covers common WPA training/CTF passwords and leaves
         // larger offline cracking to hashcat/aircrack workflows.
-        const WPA_WORDLIST:&str=include_str!("wpa_wordlist.txt");
+
         let weak=[
             "Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000",
             "password123","qwertyuiop","football","baseball","welcome1","monkey","dragon","master","sunshine","princess","starwars","superman","batman","mickeymouse",
