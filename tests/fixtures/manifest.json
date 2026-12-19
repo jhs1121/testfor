@@ -1,0 +1,98 @@
+{
+ "pg_test.pcap": {
+  "expect_module": "pgsql_crack",
+  "expect": "nighthawk"
+ },
+ "mysql_test.pcap": {
+  "expect_module": "mysql_crack",
+  "expect": "nighthawk"
+ },
+ "vnc_test.pcap": {
+  "expect_module": "vnc_crack",
+  "expect": "nighthawk"
+ },
+ "mschap_test.pcap": {
+  "expect_module": "mschapv2_crack",
+  "expect": "nighthawk"
+ },
+ "radius_test.pcap": {
+  "expect_module": "radius_crack",
+  "expect": "nighthawk"
+ },
+ "tds_test.pcap": {
+  "expect_module": "tds_crack",
+  "expect": "flag{tds_pass_ok}"
+ },
+ "smb_test.pcap": {
+  "expect_module": "smb_files",
+  "expect": "files"
+ },
+ "ftp_test.pcap": {
+  "expect_module": "ftp_data",
+  "expect": "files"
+ },
+ "iscsi_test.pcap": {
+  "expect_module": "iscsi",
+  "expect": "images"
+ },
+ "krb_test.pcap": {
+  "expect_module": "kerberos",
+  "expect": "password"
+ },
+ "ntlmv1_test.pcap": {
+  "expect_module": "ntlm",
+  "expect": "nighthawk"
+ },
+ "webshell_test.pcap": {
+  "expect_module": "webshell_decode",
+  "expect": "flag{webshell_decode_ok}"
+ },
+ "dns_exfil_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{"
+ },
+ "blind_sqli_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{blind_sqli_ok}"
+ },
+ "time_sqli_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{time_sqli_ok}"
+ },
+ "err_sqli_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{error_sqli_ok}"
+ },
+ "field_stego_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{ipid_lowbyte_ok}"
+ },
+ "mqtt_test.pcap": {
+  "expect_module": "mqtt",
+  "expect": "messages"
+ },
+ "pop3_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{pop3_attachment_ok}"
+ },
+ "sipdigest_test.pcap": {
+  "expect_module": "digest_crack",
+  "expect": "nighthawk"
+ },
+ "ikepsk_test.pcap": {
+  "expect_module": "ike_psk",
+  "expect": "password1"
+ },
+ "pmkid_test.pcap": {
+  "expect_module": "wifi",
+  "expect": "password"
+ },
+ "h264_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{"
+ },
+ "icmp2_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{icmp_data_two_chars_hidden_ok}"
+ }
+}
