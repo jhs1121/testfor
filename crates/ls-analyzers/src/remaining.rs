@@ -1332,6 +1332,78 @@ fn preexpand_container_artifact(db:&SessionDb,session_id:&str,rows:&mut Vec<(Str
 }
 
 
+
+pub struct SmbFileAnalyzer;
+impl PcapAnalyzer for SmbFileAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"smb_files",name:"SMB 文件重组",group:AnalyzerGroup::Files,description:"SMB2/3 READ/WRITE 数据段按 FileId 重组文件(明文 SMB)",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let mut files=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=445&&pb!=445&&pa!=139&&pb!=139{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            // fileid -> accumulated write/read data keyed by fileid hex
+            let mut regions:std::collections::BTreeMap<String,Vec<(u64,Vec<u8>)>>=std::collections::BTreeMap::new();
+            for (_dir,data) in merge_iscsi_chunks(&chunks){
+                // parse NetBIOS session framing: 4-byte len prefix per message
+                let mut pos=0usize;
+                while pos+4<=data.len(){
+                    let mlen=((data[pos+1]as usize)<<16)|((data[pos+2]as usize)<<8)|data[pos+3]as usize;
+                    if mlen==0||mlen>16*1024*1024||pos+4+mlen>data.len(){pos+=1;continue}
+                    let msg=&data[pos+4..pos+4+mlen];
+                    if msg.len()>=64&&&msg[..4]==b"\xfeSMB"{
+                        let cmd=u16::from_le_bytes([msg[12],msg[13]]);
+                        let fileid=hex::encode(&msg[40..56.min(msg.len())]);
+                        if cmd==9&&msg.len()>=112{
+                            // WRITE request: dataoffset u16@112? actually offset in struct: dataoffset(2B)@112 absolute in smb hdr? use documented: write req dataoffset at 112, length at 116? layout after 64B header: structsize(2) dataoffset(2) length(4) offset(8) fileid(16) channel(4) remaining(4) writechaninfooffset(2) writechaninfolength(2) flags(4)
+                            let dataoff=u16::from_le_bytes([msg[66],msg[67]]) as usize;
+                            let length=u32::from_le_bytes([msg[68],msg[69],msg[70],msg[71]]) as usize;
+                            let foff=u64::from_le_bytes([msg[72],msg[73],msg[74],msg[75],msg[76],msg[77],msg[78],msg[79]]);
+                            // dataoffset is relative to start of SMB2 header; here header starts at msg
+                            if dataoff>=64&&dataoff<=msg.len(){
+                                let avail=msg.len()-dataoff;
+                                let take=length.min(avail);
+                                if take>0{regions.entry(fileid).or_default().push((foff,msg[dataoff..dataoff+take].to_vec()));}
+                            }
+                        }else if cmd==8&&msg.len()>=80{
+                            // READ response: structsize(2) dataoffset(2)=80 datalength(4) dataremaining(4)
+                            let dataoff=msg[66] as usize;
+                            let length=u32::from_le_bytes([msg[68],msg[69],msg[70],msg[71]]) as usize;
+                            let base=if dataoff>=64{dataoff}else{80};
+                            if base<=msg.len(){
+                                let take=length.min(msg.len()-base);
+                                if take>0{regions.entry(fileid).or_default().push((0u64,msg[base..base+take].to_vec()));}
+                            }
+                        }
+                    }
+                    pos+=4+mlen;
+                }
+            }
+            for (fid,parts) in regions{
+                if parts.is_empty(){continue}
+                let max_end=parts.iter().map(|(o,d)|o+d.len()as u64).max().unwrap_or(0);
+                if max_end==0||max_end>64*1024*1024{continue}
+                let contiguous=parts.iter().all(|(o,_)|*o==0);
+                let blob=if contiguous&&parts.len()==1{parts[0].1.clone()}else{
+                    let mut img=vec![0u8;max_end as usize];
+                    for (off,data) in &parts{
+                        let st2=*off as usize;
+                        if st2<img.len(){let end=(st2+data.len()).min(img.len());img[st2..end].copy_from_slice(&data[..end-st2]);}
+                    }
+                    img
+                };
+                if blob.len()<8||!blob.iter().any(|b|*b!=0){continue}
+                let fname=format!("smb_file_{sid}_{}.bin",&fid[..8.min(fid.len())]);
+                let artifact=db.store_file_artifact(session_id,"smb_file",&fname,Some("application/octet-stream"),&blob,json!({"file_id":fid,"stream_id":sid,"bytes":blob.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                files.push(json!({"stream_id":sid,"file_id":fid,"bytes":blob.len(),"artifact":artifact}));
+            }
+        }}
+        Ok(result("smb_files",json!({"files":files.len()}),json!({"files":files,"note":"明文 SMB2/3 WRITE 按 offset 稀疏重组,READ 响应按 fileid 聚合;加密 SMB3 由 smb3 模块先解密"})))
+    }
+}
+
 pub struct IscsiAnalyzer;
 impl PcapAnalyzer for IscsiAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"iscsi",name:"iSCSI 磁盘重组",group:AnalyzerGroup::Files,description:"iSCSI SCSI 命令/数据 PDU 配对,按 LBA 稀疏重组磁盘并提取文件系统",default_enabled:true,heavy:true}}
@@ -2537,7 +2609,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
