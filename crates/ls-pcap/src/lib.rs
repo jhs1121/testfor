@@ -22,6 +22,8 @@ pub fn parse_capture(path: &std::path::Path) -> Result<CaptureData> {
         Ok(cap)
     } else if let Ok(cap)=parse_can_asc_trc(&data) {
         Ok(cap)
+    } else if let Ok(cap)=parse_packetlogger(&data) {
+        Ok(cap)
     } else {
         parse_pcap(&data)
     }
@@ -214,6 +216,47 @@ fn parse_can_asc_trc(data:&[u8])->Result<CaptureData>{
     }
     if packets.is_empty(){return Err(CoreError::Parse("no can asc/trc frames decoded".into()))}
     Ok(CaptureData{linktype:227,packets,metadata:json!({"format":if is_trc{"pcan_trc"}else{"vector_asc"}})})
+}
+
+// macOS/Frontline PacketLogger `.pklg`: records are len+ts_secs+ts_usecs u32
+// (usually little-endian; byte-swapped detection mirrors wiretap) where len
+// counts everything after the len field itself. Payload[0] is a packet type
+// (0 cmd/1 event/2 acl-out/3 acl-in/8 sco-out/9 sco-in), the rest is HCI data.
+fn parse_packetlogger(data:&[u8])->Result<CaptureData>{
+    if data.len()<13{return Err(CoreError::Parse("too small for packetlogger".into()))}
+    let le_len=u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let le=!((le_len&0xffff)==0&&(le_len&0xffff0000)!=0)&&le_len>=9;
+    let u32o=|off:usize|->u32{if le{u32::from_le_bytes(data[off..off+4].try_into().unwrap())}else{u32::from_be_bytes(data[off..off+4].try_into().unwrap())}};
+    let known=|t:u8|matches!(t,0|1|2|3|8|9|0x0a|0x0b|0xfc|0xfd|0xfe);
+    let mut off=0usize;let mut records=Vec::new();
+    while off+13<=data.len()&&records.len()<200000{
+        let len=u32o(off) as usize;
+        if len<9||off+4+len>data.len(){break}
+        let ts_sec=u32o(off+4) as i64;let ts_usec=u32o(off+8) as i64;
+        let plen=len-8;
+        let rec=&data[off+12..off+12+plen];
+        if rec.is_empty()||!known(rec[0]){break}
+        records.push((ts_sec*1_000_000_000+ts_usec*1000,rec[0],rec[1..].to_vec(),plen));
+        off+=4+len;
+    }
+    // Conservative acceptance: the record walk must end exactly at EOF (or one
+    // trailing partial header at most) with at least two valid records.
+    if records.len()<2||off+12<data.len(){return Err(CoreError::Parse("not packetlogger".into()))}
+    let mut packets=Vec::new();
+    for (ts_ns,typ,body,plen) in records{
+        let (hci_typ,dir)=match typ{0=>(1,Some(1)),1=>(4,Some(0)),2=>(2,Some(1)),3=>(2,Some(0)),8=>(3,Some(1)),9=>(3,Some(0)),_=>(0,None)};
+        let mut p=if hci_typ==0{
+            PacketRecord{protocol:"bluetooth_misc".into(),payload:body.clone(),summary:json!({"pklg_type":typ}),..Default::default()}
+        }else{parse_hci_packet(hci_typ,&body,dir,None)};
+        p.packet_no=packets.len() as u64+1;
+        p.ts_ns=ts_ns;
+        p.captured_len=plen as u32;p.original_len=plen as u32;p.linktype=201;
+        p.raw_frame=body;
+        p.summary["format"]=json!("pklg");
+        packets.push(p);
+    }
+    if packets.is_empty(){return Err(CoreError::Parse("no packetlogger records decoded".into()))}
+    Ok(CaptureData{linktype:201,packets,metadata:json!({"format":"packetlogger"})})
 }
 
 fn parse_btsnoop(data: &[u8]) -> Result<CaptureData> {
