@@ -126,5 +126,9 @@
  "gtc_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{eap_gtc_ok}"
+ },
+ "nfs_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{nfs_file_ok}"
  }
 }

@@ -1380,6 +1380,154 @@ impl PcapAnalyzer for IrcDccAnalyzer{
 }
 
 
+
+pub struct NfsAnalyzer;
+impl PcapAnalyzer for NfsAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"nfs_files",name:"NFS 文件重组",group:AnalyzerGroup::Files,description:"ONC-RPC/NFSv3 READ/WRITE 按文件句柄重组,LOOKUP/CREATE 还原文件名",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // collect rpc messages: (xid, is_call, body-after-headers, proc, vers)
+        let mut calls:std::collections::BTreeMap<u32,(u32,u32,Vec<u8>)>=std::collections::BTreeMap::new(); // xid -> (vers,proc,args)
+        let mut replies:Vec<(u32,Vec<u8>)>=Vec::new(); // xid -> result bytes
+        let mut scan_msg=|msg:&[u8],calls:&mut std::collections::BTreeMap<u32,(u32,u32,Vec<u8>)>,replies:&mut Vec<(u32,Vec<u8>)>|{
+            if msg.len()<24{return}
+            let g32=|o:usize|->u32{u32::from_be_bytes([msg[o],msg[o+1],msg[o+2],msg[o+3]])};
+            let xid=g32(0);let mtype=g32(4);
+            if mtype==0{
+                if msg.len()<40{return}
+                let prog=g32(12);let vers=g32(16);let proc=g32(20);
+                if prog!=100003{return}
+                // skip cred: flavor(4)+len(4)+len bytes, then verf same
+                let cf=g32(24)as usize;let cl=g32(28)as usize;
+                let mut pos=32+cl;
+                pos+=4; // align not needed, opaque lens are padded to 4
+                if cl%4!=0{pos+=4-cl%4}
+                pos-=4;
+                if pos+8>msg.len(){return}
+                let _=cf;
+                let vl=g32(pos+4)as usize;
+                pos+=8+vl;
+                if vl%4!=0{pos+=4-vl%4}
+                if pos>msg.len(){return}
+                calls.insert(xid,(vers,proc,msg[pos..].to_vec()));
+            }else if mtype==1{
+                if msg.len()<24{return}
+                if g32(8)!=0{return} // reply_stat accepted
+                let vl=g32(16)as usize;
+                let mut pos=20+vl;
+                if vl%4!=0{pos+=4-vl%4}
+                if pos+4>msg.len(){return}
+                if g32(pos)!=0{return} // accept_stat success
+                replies.push((xid,msg[pos+4..].to_vec()));
+            }
+        };
+        let streams=db.list_streams(session_id)?;
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            for (_dir,data) in merge_iscsi_chunks(&chunks){
+                // TCP record marking reassembly
+                let mut pos=0usize;
+                while pos+4<=data.len(){
+                    let rh=u32::from_be_bytes([data[pos],data[pos+1],data[pos+2],data[pos+3]]);
+                    let len=(rh&0x7fffffff)as usize;
+                    if len==0||len>8*1024*1024||pos+4+len>data.len(){pos+=1;continue}
+                    let msg=&data[pos+4..pos+4+len];
+                    scan_msg(msg,&mut calls,&mut replies);
+                    pos+=4+len;
+                }
+            }
+        }}
+        // UDP payloads: rpc message starts at payload start
+        for data in db.payloads(session_id)?.iter(){
+            if data.len()>=28&&(data.len()<2000){
+                let mtype=u32::from_be_bytes([data[4],data[5],data[6],data[7]]);
+                if mtype<=1{scan_msg(data,&mut calls,&mut replies);}
+            }
+        }
+        // fh name table + data regions
+        let mut names:std::collections::BTreeMap<String,String>=std::collections::BTreeMap::new();
+        let mut regions:std::collections::BTreeMap<String,Vec<(u64,Vec<u8>)>>=std::collections::BTreeMap::new();
+        for (xid,res) in &replies{
+            let Some((vers,proc,args))=calls.get(xid)else{continue};
+            let g32=|d:&[u8],o:usize|->Option<u32>{if o+4<=d.len(){Some(u32::from_be_bytes([d[o],d[o+1],d[o+2],d[o+3]]))}else{None}};
+            if *vers==3&&*proc==3{
+                // LOOKUP reply: status(4) then fh len+bytes; learn mapping from call args name
+                if res.len()>=8&&g32(res,0)==Some(0){
+                    // call args: dirfh len+data then name len+data
+                    let dl=g32(args,0).unwrap_or(0)as usize;
+                    let np=4+dl;if dl%4!=0{}
+                    let npad=(4-(dl%4))%4;
+                    let npos=4+dl+npad;
+                    if let Some(nl)=g32(args,npos){
+                        let nl=nl as usize;
+                        if nl>=1&&nl<255&&npos+4+nl<=args.len(){
+                            let name=String::from_utf8_lossy(&args[npos+4..npos+4+nl]).to_string();
+                            if let Some(flen)=g32(res,4){
+                                let fl=flen as usize;
+                                if fl>=1&&fl<=64&&8+fl<=res.len(){
+                                    let fh=hex::encode(&res[8..8+fl]);
+                                    names.insert(fh,name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }else if *vers==3&&(*proc==6||*proc==7){
+                // READ reply / WRITE call data
+                if *proc==6{
+                    // read args: fh len+data, offset8, count4
+                    let fl=g32(args,0).unwrap_or(0)as usize;
+                    if fl<1||fl>64||4+fl+12>args.len(){continue}
+                    let fpad=(4-(fl%4))%4;
+                    let opos=4+fl+fpad;
+                    if opos+12>args.len(){continue}
+                    let fh=hex::encode(&args[4..4+fl]);
+                    let off=((g32(args,opos).unwrap_or(0)as u64)<<32)|(g32(args,opos+4).unwrap_or(0)as u64);
+                    // reply: status(4) postopattr(bool4+84) count(4) datalen(4)+data eof
+                    if res.len()<12||g32(res,0)!=Some(0){continue}
+                    let mut pos=4;
+                    if g32(res,pos)==Some(1){pos+=4+84}else{pos+=4}
+                    if pos+8>res.len(){continue}
+                    let dlen=g32(res,pos+4).unwrap_or(0)as usize;
+                    pos+=8;
+                    if dlen==0||pos+dlen>res.len(){continue}
+                    regions.entry(fh).or_default().push((off,res[pos..pos+dlen].to_vec()));
+                }else{
+                    // WRITE call: fh, offset8, count4, stable4, datalen4+data
+                    let fl=g32(args,0).unwrap_or(0)as usize;
+                    if fl<1||fl>64||4+fl+24>args.len(){continue}
+                    let fpad=(4-(fl%4))%4;
+                    let opos=4+fl+fpad;
+                    if opos+20>args.len(){continue}
+                    let fh=hex::encode(&args[4..4+fl]);
+                    let off=((g32(args,opos).unwrap_or(0)as u64)<<32)|(g32(args,opos+4).unwrap_or(0)as u64);
+                    let dlen=g32(args,opos+16).unwrap_or(0)as usize;
+                    let dpos=opos+20;
+                    if dlen==0||dpos+dlen>args.len(){continue}
+                    regions.entry(fh).or_default().push((off,args[dpos..dpos+dlen].to_vec()));
+                }
+            }
+        }
+        let mut files=Vec::new();
+        for (fh,parts) in regions{
+            if parts.is_empty(){continue}
+            let max_end=parts.iter().map(|(o,d)|o+d.len()as u64).max().unwrap_or(0);
+            if max_end==0||max_end>64*1024*1024{continue}
+            let mut img=vec![0u8;max_end as usize];
+            for (off,data) in &parts{
+                let st2=*off as usize;
+                if st2<img.len(){let end=(st2+data.len()).min(img.len());img[st2..end].copy_from_slice(&data[..end-st2]);}
+            }
+            if img.len()<8||!img.iter().any(|b|*b!=0){continue}
+            let disp=names.get(&fh).cloned();
+            let fname=if let Some(n)=&disp{let cl=n.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>();format!("nfs_{cl}")}else{format!("nfs_{}.bin",&fh[..8.min(fh.len())])};
+            let artifact=db.store_file_artifact(session_id,"nfs_file",&fname,Some("application/octet-stream"),&img,json!({"fh":fh,"bytes":img.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+            files.push(json!({"fh":fh,"name":disp,"bytes":img.len(),"artifact":artifact}));
+        }
+        Ok(result("nfs_files",json!({"files":files.len()}),json!({"files":files})))
+    }
+}
+
 pub struct H2Analyzer;
 impl PcapAnalyzer for H2Analyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"h2",name:"HTTP/2 重组",group:AnalyzerGroup::Files,description:"HPACK+h2 帧解析,从解密 TLS/明文 h2c 流重组请求响应并提取响应体文件",default_enabled:true,heavy:true}}
@@ -2884,7 +3032,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),Box::new(IrcDccAnalyzer),Box::new(H2Analyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),Box::new(IrcDccAnalyzer),Box::new(H2Analyzer),Box::new(NfsAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
