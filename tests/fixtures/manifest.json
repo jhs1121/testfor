@@ -106,5 +106,9 @@
  "dcc_test.pcap": {
   "expect_module": "irc_dcc",
   "expect": "files"
+ },
+ "quic_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{quic_initial_ok}"
  }
 }

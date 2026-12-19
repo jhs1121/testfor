@@ -920,3 +920,146 @@ pub fn krb5_aes_check(password:&str,salt:&[u8],etype:i64,usage:u32,cipher:&[u8])
     let tag=mac.finalize().into_bytes();
     &tag[..12]==expect_hmac
 }
+
+fn hkdf_extract_sha256(salt:&[u8],ikm:&[u8])->Vec<u8>{
+    use hmac::{Hmac,Mac};
+    type H=Hmac<sha2::Sha256>;
+    let mut mac=<H as Mac>::new_from_slice(salt).unwrap();
+    mac.update(ikm);
+    mac.finalize().into_bytes().to_vec()
+}
+fn hkdf_expand_sha256(prk:&[u8],info:&[u8],len:usize)->Vec<u8>{
+    use hmac::{Hmac,Mac};
+    type H=Hmac<sha2::Sha256>;
+    let mut out=Vec::new();let mut t=Vec::new();let mut counter=1u8;
+    while out.len()<len{
+        let mut mac=<H as Mac>::new_from_slice(prk).unwrap();
+        mac.update(&t);mac.update(info);mac.update(&[counter]);
+        t=mac.finalize().into_bytes().to_vec();
+        out.extend_from_slice(&t);
+        counter+=1;
+    }
+    out.truncate(len);out
+}
+fn quic_hkdf_label(label:&str,len:usize)->Vec<u8>{
+    let mut out=(len as u16).to_be_bytes().to_vec();
+    let full=format!("tls13 {label}");
+    out.push(full.len() as u8);
+    out.extend_from_slice(full.as_bytes());
+    out.push(0);
+    out
+}
+pub struct QuicInitialKeys{pub key:Vec<u8>,pub iv:Vec<u8>,pub hp:Vec<u8>}
+pub fn quic_initial_keys(dcid:&[u8],client:bool)->QuicInitialKeys{
+    // QUIC v1 RFC9001
+    let salt=hex::decode("38762cf7f55934b34d179ae6a4c80cadccbb7f0a").unwrap();
+    let secret=hkdf_extract_sha256(&salt,dcid);
+    let label=if client{"client in"}else{"server in"};
+    let in_secret=hkdf_expand_sha256(&secret,&quic_hkdf_label(label,32),32);
+    let key=hkdf_expand_sha256(&in_secret,&quic_hkdf_label("quic key",16),16);
+    let iv=hkdf_expand_sha256(&in_secret,&quic_hkdf_label("quic iv",12),12);
+    let hp=hkdf_expand_sha256(&in_secret,&quic_hkdf_label("quic hp",16),16);
+    QuicInitialKeys{key,iv,hp}
+}
+pub fn quic_decrypt_initial(packet:&[u8])->Option<(Vec<u8>,bool,u64)>{
+    use aes::cipher::{KeyInit,BlockEncrypt,generic_array::GenericArray};
+    use aes_gcm::{Aes128Gcm,Nonce,aead::{Aead,Payload}};
+    if packet.len()<20{return None}
+    let b0=packet[0];
+    if b0&0x80==0{return None} // long header only
+    let typ=(b0>>4)&3;
+    if typ!=0{return None} // initial only
+    if packet.len()<7{return None}
+    let dlen=packet[5] as usize;
+    if packet.len()<6+dlen+1{return None}
+    let dcid=&packet[6..6+dlen];
+    let scoff=6+dlen;
+    let slen=packet[scoff] as usize;
+    let mut pos=scoff+1+slen;
+    // token length varint
+    let (toklen,used)=quic_varint(&packet[pos..])?;
+    pos+=used+toklen as usize;
+    // length varint
+    let (plen,used2)=quic_varint(&packet[pos..])?;
+    pos+=used2;
+    // header protection: sample starts 4 bytes after packet number offset
+    let pn_offset=pos;
+    if packet.len()<pn_offset+4+16{return None}
+    let sample_start=pn_offset+4;
+    let sample=&packet[sample_start..sample_start+16];
+    for client in [true,false]{
+        let keys=quic_initial_keys(dcid,client);
+        let aes=aes::Aes128::new(GenericArray::from_slice(&keys.hp));
+        let mut blk=GenericArray::clone_from_slice(sample);
+        aes.encrypt_block(&mut blk);
+        let mask=&blk[..5];
+        let mut hdr=packet[..pn_offset].to_vec();
+        hdr[0]^=mask[0]&0x0f;
+        let pnlen=(hdr[0]&3)as usize+1;
+        if pn_offset+pnlen+16>packet.len(){continue}
+        let mut pnbytes=packet[pn_offset..pn_offset+pnlen].to_vec();
+        for i in 0..pnlen{pnbytes[i]^=mask[1+i];}
+        let pn=pnbytes.iter().fold(0u64,|a,b|(a<<8)|*b as u64);
+        let mut fullhdr=hdr.clone();
+        fullhdr.extend_from_slice(&pnbytes);
+        let end=(pn_offset+plen as usize).min(packet.len());
+        if end<=pn_offset+pnlen+16{continue}
+        let ct=&packet[pn_offset+pnlen..end];
+        // nonce = iv xor pn
+        let mut nonce=keys.iv.clone();
+        let pnbe=pn.to_be_bytes();
+        for i in 0..8{nonce[12-1-i]^=pnbe[8-1-i];}
+        let cipher=<Aes128Gcm as aes_gcm::aead::KeyInit>::new_from_slice(&keys.key).unwrap();
+        if let Ok(plain)=cipher.decrypt(Nonce::from_slice(&nonce),Payload{msg:ct,aad:&fullhdr}){
+            return Some((plain,client,pn))
+        }
+    }
+    None
+}
+fn quic_varint(b:&[u8])->Option<(u64,usize)>{
+    if b.is_empty(){return None}
+    let msb=b[0]>>6;
+    let len=1usize<<msb;
+    if b.len()<len{return None}
+    let mut v=(b[0]&0x3f)as u64;
+    for i in 1..len{v=(v<<8)|b[i]as u64;}
+    Some((v,len))
+}
+pub fn quic_extract_crypto_frames(plain:&[u8])->Vec<Vec<u8>>{
+    // frame types: 0x06 CRYPTO; reassemble by offset
+    let mut frames:Vec<(u64,Vec<u8>)>=Vec::new();
+    let mut pos=0usize;
+    while pos<plain.len(){
+        let ft=plain[pos];pos+=1;
+        match ft{
+            0x00=>{}, // padding
+            0x01=>{}, // ping
+            0x02|0x03=>{ // ack: type, then smallest ack varints — bail out, rarely useful here
+                break
+            }
+            0x06=>{
+                if let Some((off,u1))=quic_varint(&plain[pos..]){
+                    pos+=u1;
+                    if let Some((len,u2))=quic_varint(&plain[pos..]){
+                        pos+=u2;
+                        let end=(pos+len as usize).min(plain.len());
+                        frames.push((off,plain[pos..end].to_vec()));
+                        pos=end;
+                        continue
+                    }
+                }
+                break
+            }
+            _=>break
+        }
+    }
+    frames.sort_by_key(|x|x.0);
+    let mut out=Vec::new();
+    let mut cur=Vec::new();let mut expect=0u64;
+    for (off,data) in frames{
+        if off==expect{cur.extend_from_slice(&data);expect+=data.len()as u64;}
+        else{if !cur.is_empty(){out.push(std::mem::take(&mut cur));}expect=off+data.len()as u64;cur=data;}
+    }
+    if !cur.is_empty(){out.push(cur);}
+    out
+}

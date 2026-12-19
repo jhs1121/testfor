@@ -2353,6 +2353,42 @@ impl PcapAnalyzer for RadiusCrackAnalyzer{
 }
 
 
+
+pub struct QuicInitialAnalyzer;
+impl PcapAnalyzer for QuicInitialAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"quic_initial",name:"QUIC Initial 解密",group:AnalyzerGroup::Files,description:"QUIC v1 Initial 包公开派生密钥离线解密+CRYPTO 帧重组(无需 keylog)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let payloads=db.payloads(session_id)?;
+        let mut decrypted=0usize;let mut crypto_bytes=Vec::new();let mut saved=Vec::new();
+        for data in payloads.iter(){
+            if data.len()<20{continue}
+            // long header initial: byte0 form+fixed bits set, version 1 at bytes1-4
+            if data[0]&0xc0!=0xc0{continue}
+            if u32::from_be_bytes([data[1],data[2],data[3],data[4]])!=1{continue}
+            if let Some((plain,_client,_pn))=ls_crypto::quic_decrypt_initial(data){
+                decrypted+=1;
+                for f in ls_crypto::quic_extract_crypto_frames(&plain){
+                    crypto_bytes.push(f);
+                }
+            }
+        }
+        let crypto_count=crypto_bytes.len();
+        if !crypto_bytes.is_empty(){
+            let mut uniq:Vec<Vec<u8>>=Vec::new();
+            for f in crypto_bytes{
+                if !uniq.iter().any(|u|u==&f){uniq.push(f)}
+            }
+            uniq.sort_by_key(|x|std::cmp::Reverse(x.len()));
+            let blob=uniq.concat();
+            if blob.len()>=32{
+                let artifact=db.store_file_artifact(session_id,"quic_initial_crypto","quic_initial_crypto.bin",Some("application/octet-stream"),&blob,json!({"bytes":blob.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                saved.push(artifact);
+            }
+        }
+        Ok(result("quic_initial",json!({"decrypted_packets":decrypted,"crypto_frames":crypto_count}),json!({"artifact":saved,"note":"QUIC v1 Initial 公开密钥派生(RFC9001);Handshake/Application 密钥需 SSLKEYLOGFILE"})))
+    }
+}
+
 pub struct LeapCrackAnalyzer;
 impl PcapAnalyzer for LeapCrackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"leap_crack",name:"LEAP 认证爆破",group:AnalyzerGroup::Threat,description:"Cisco LEAP/MSCHAPv1 8字节挑战 3DES 响应离线爆破",default_enabled:true,heavy:false}}
@@ -2665,7 +2701,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
