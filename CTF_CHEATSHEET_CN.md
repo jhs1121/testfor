@@ -81,7 +81,7 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 | CAN/车辆总线隐写 | SocketCAN linktype 227 与 candump `.log`/终端文本直接导入；自动提取 ID 低字节、ID LSB bitstream、载荷首字节/整流、时间差低字节，重组 ISO-TP/UDS；H7CTF Kick the CAN 已自动命中精确 flag |
 | Zigbee/802.15.4 | linktype 195/215/230 与 ethertype 0x809a；MAC/NWK/APS/ZCL、ZCL 字符串/属性流、FCS 单字节修复、明文/ZBOSS/Transport Key 密钥学习、AES-CCM* NWK/APS 解密和 legacy ENC-only 强证据验证；Hack.lu ZIGBÄKVÄM 已自动命中精确 flag |
 | MAVLink 无人机轨迹/遥测题 | `mavlink`：v1/v2 UDP 帧扫描，STATUSTEXT/参数/命令 ACK 自动落盘，GPS/GLOBAL_POSITION_INT 和 MISSION 航点生成 CSV+航迹 PNG（north-up 变体），空中 disarm/reboot 按高度证据标记；真实 MAVCTF 样本可全局命中 STATUSTEXT flag |
-| S7 / IEC104 题 | `s7comm`/`iec104` 模块：DB 读写、遥测 interrogation |
+| S7 / IEC104 题 | `s7`/`iec104` 模块：DB 读写数据流、信息体数据/IOA 低字节重组，逐字符拆散 flag 自动拼接 |
 
 **多层编码通用心法**：流量里的外泄数据常见编码链 base64→xor单字节、hex→base64、base64→zlib。`deep_decode` 自动尝试这些链并给出转换链标注（如 `["base64","xor_55"]`），artifact 落盘解码结果；解不出来的多层自定义编码属于题目人工环节——拿 artifact 去 CyberChef 接力。
 

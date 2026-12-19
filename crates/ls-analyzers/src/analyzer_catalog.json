@@ -515,7 +515,7 @@
   "id": "iec104",
   "name": "IEC 60870-5-104",
   "group": "ics_iot",
-  "description": "电力 SCADA 协议 (TCP 2404, 含 IOA 自动重组)",
+  "description": "电力 SCADA 协议 (TCP 2404, IOA/信息体数据流自动重组，拆散 flag 拼接)",
   "default_enabled": true,
   "heavy": false
  },
@@ -531,7 +531,7 @@
   "id": "s7",
   "name": "S7Comm / 西门子",
   "group": "ics_iot",
-  "description": "TPKT+COTP+S7, PLC Stop / Block 下载-上传 / Write Var / SZL CPU 信息",
+  "description": "TPKT+COTP+S7, PLC Stop / Write Var / 读写数据字节流拼接重组",
   "default_enabled": true,
   "heavy": false
  },

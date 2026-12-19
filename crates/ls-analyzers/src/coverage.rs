@@ -1067,6 +1067,7 @@ impl PcapAnalyzer for S7Analyzer{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload FROM packets WHERE session_id=?1 AND protocol='tcp' AND (sport=102 OR dport=102) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let mut messages=Vec::new();let mut rosctr_counts=std::collections::BTreeMap::<String,u64>::new();let mut jobs=Vec::new();
+        let mut writevar_stream=Vec::new();let mut readdata_stream=Vec::new();let mut userdata_stream=Vec::new();
         for r in rows{
             let (pn,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             if let Some(pos)=payload.windows(2).position(|w|w==[0x32,0x01]).or_else(||payload.iter().position(|b|*b==0x32)){
@@ -1104,11 +1105,35 @@ impl PcapAnalyzer for S7Analyzer{
                             jobs.push(msg.clone());
                         }
                     }
+                    // Extract data-section bytes (written values / read responses / userdata payloads)
+                    // so flags split one character per PLC write reassemble into scannable artifacts.
+                    let header_len=if rosctr==7{12usize}else{10usize};
+                    let dstart=pos+header_len+param_len;
+                    let dend=(dstart+data_len).min(payload.len());
+                    if data_len>0&&dstart<dend&&(rosctr==1||rosctr==3){
+                        let mut ip=dstart;
+                        while ip+4<=dend{
+                            let len_bits=u16::from_be_bytes([payload[ip+2],payload[ip+3]]) as usize;
+                            let dlen=(len_bits+7)/8;ip+=4;
+                            let take=dlen.min(dend.saturating_sub(ip));
+                            let target=if rosctr==1{&mut writevar_stream}else{&mut readdata_stream};
+                            target.extend_from_slice(&payload[ip..ip+take]);
+                            ip+=take;if take%2==1{ip+=1}
+                        }
+                    }else if rosctr==7&&dstart<dend{
+                        userdata_stream.extend_from_slice(&payload[dstart..dend]);
+                    }
                     messages.push(msg);
                 }
             }
         }
-        Ok(result("s7",json!({"messages":messages.len(),"jobs":jobs.len()}),json!({"messages":messages.into_iter().take(500).collect::<Vec<_>>() ,"rosctr_counts":rosctr_counts,"jobs":jobs})))
+        let mut artifacts_out=Vec::new();
+        for (name,stream) in [("s7_writevar_data.bin",&writevar_stream),("s7_readdata.bin",&readdata_stream),("s7_userdata.bin",&userdata_stream)]{
+            if stream.len()>=4{
+                if let Ok(a)=db.store_file_artifact(session_id,"s7_data",name,Some("application/octet-stream"),stream,json!({"bytes":stream.len()})){artifacts_out.push(a)}
+            }
+        }
+        Ok(result("s7",json!({"messages":messages.len(),"jobs":jobs.len(),"data_streams":artifacts_out.len()}),json!({"messages":messages.into_iter().take(500).collect::<Vec<_>>() ,"rosctr_counts":rosctr_counts,"jobs":jobs,"data_stream_bytes":{"write_var":writevar_stream.len(),"read_data":readdata_stream.len(),"userdata":userdata_stream.len()}})))
     }
 }
 
@@ -1120,6 +1145,10 @@ impl PcapAnalyzer for Iec104Analyzer{
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let type_names=[(1u8,"M_SP_NA_1 single point"),(3,"M_DP_NA_1 double point"),(9,"M_ME_NA_1 measured normalized"),(11,"M_ME_NB_1 measured scaled"),(13,"M_ME_NC_1 measured short float"),(30,"M_SP_TB_1 single point time56"),(45,"C_SC_NA_1 single command"),(46,"C_DC_NA_1 double command"),(47,"C_RC_NA_1 regulating step"),(48,"C_SE_NA_1 setpoint normalized"),(100,"C_IC_NA_1 interrogation"),(101,"C_CI_NA_1 counter interrogation"),(103,"C_CS_NA_1 clock sync"),(105,"C_RP_NA_1 reset process")];
         let mut frames=Vec::new();let mut type_counts=std::collections::BTreeMap::<String,u64>::new();let mut commands=Vec::new();
+        // Information-object data byte sizes (after the 3-byte IOA) for common types;
+        // used to concatenate per-object values so split-character flags reassemble.
+        let obj_data_len=|t:u8|->Option<usize>{match t{1|2|3|4=>Some(1),5=>Some(2),6=>Some(2),7=>Some(4),8=>Some(4),9=>Some(3),10=>Some(3),11=>Some(3),12=>Some(3),13=>Some(5),14=>Some(5),15=>Some(5),16=>Some(6),17|18|19=>Some(5),20=>Some(1),21=>Some(3),30=>Some(8),31=>Some(8),32=>Some(9),33=>Some(9),34=>Some(10),35=>Some(11),36=>Some(12),37=>Some(5),45=>Some(1),46=>Some(1),47=>Some(1),48=>Some(3),49=>Some(3),50=>Some(5),51=>Some(4),58|59|60|61|62|63|64=>Some(8),100=>Some(1),101=>Some(1),103=>Some(7),104=>Some(16),105=>Some(1),106=>Some(2),107=>Some(3),110=>Some(3),111=>Some(4),112=>Some(5),113=>Some(6),_=>None}};
+        let mut io_stream=Vec::new();let mut ioa_low_stream=Vec::new();
         for r in rows{
             let (pn,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             let mut pos=0usize;
@@ -1136,13 +1165,32 @@ impl PcapAnalyzer for Iec104Analyzer{
                     let ioa=if pos+15<=payload.len(){u32::from_le_bytes([payload[pos+12],payload[pos+13],payload[pos+14],0])}else{0};
                     frames.push(json!({"packet_no":pn,"frame_type":frame_type,"type":tname,"type_id":typeid,"count":vsq&0x7f,"ioa_first":ioa}));
                     if typeid>=45&&typeid<=48{commands.push(json!({"packet_no":pn,"type":tname,"ioa":ioa}))}
+                    // Concatenate information-object data bytes and IOA low bytes per frame.
+                    let asdu_end=pos+2+len;let count=(vsq&0x7f) as usize;let sequenced=vsq&0x80!=0;
+                    let mut op=pos+12;
+                    for idx in 0..count.max(1){
+                        if op+3>asdu_end{break}
+                        if idx==0||!sequenced{ioa_low_stream.push(payload[op]);op+=3}
+                        let dlen=obj_data_len(typeid).unwrap_or_else(||if count<=1{asdu_end.saturating_sub(op)}else{0});
+                        let take=dlen.min(asdu_end.saturating_sub(op));
+                        io_stream.extend_from_slice(&payload[op..op+take]);
+                        op+=take;
+                        if sequenced{break}
+                        if obj_data_len(typeid).is_none(){break}
+                    }
                 }else{
                     frames.push(json!({"packet_no":pn,"frame_type":frame_type}))
                 }
                 pos+=2+len;
             }
         }
-        Ok(result("iec104",json!({"frames":frames.len(),"commands":commands.len()}),json!({"frames":frames.into_iter().take(500).collect::<Vec<_>>() ,"type_counts":type_counts,"control_commands":commands})))
+        let mut artifact_names=Vec::new();
+        for (name,stream) in [("iec104_io_data.bin",&io_stream),("iec104_ioa_lowbytes.bin",&ioa_low_stream)]{
+            if stream.len()>=4{
+                if db.store_file_artifact(session_id,"iec104_data",name,Some("application/octet-stream"),stream,json!({"bytes":stream.len()})).is_ok(){artifact_names.push(name)}
+            }
+        }
+        Ok(result("iec104",json!({"frames":frames.len(),"commands":commands.len(),"data_streams":artifact_names.len()}),json!({"frames":frames.into_iter().take(500).collect::<Vec<_>>() ,"type_counts":type_counts,"control_commands":commands,"data_stream_bytes":{"io_data":io_stream.len(),"ioa_low":ioa_low_stream.len()}})))
     }
 }
 
