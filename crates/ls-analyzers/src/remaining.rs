@@ -1333,6 +1333,72 @@ fn preexpand_container_artifact(db:&SessionDb,session_id:&str,rows:&mut Vec<(Str
 
 
 
+
+pub struct FtpDataAnalyzer;
+impl PcapAnalyzer for FtpDataAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ftp_data",name:"FTP 数据通道重组",group:AnalyzerGroup::Files,description:"FTP 控制通道 PASV/PORT/RETR/STOR 关联数据连接,按文件名重组传输文件",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let mut saved=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=21&&pb!=21{continue}
+            let ctrl_sid=st["stream_id"].as_i64().unwrap_or(0);
+            let ctrl_ip_server=if pa==21{st["endpoint_a"].as_str().unwrap_or("")}else{st["endpoint_b"].as_str().unwrap_or("")};
+            let ctrl_ip_client=if pa==21{st["endpoint_b"].as_str().unwrap_or("")}else{st["endpoint_a"].as_str().unwrap_or("")};
+            let chunks=db.stream_payloads(ctrl_sid.to_string().as_str(),ctrl_sid).unwrap_or_else(|_|std::sync::Arc::new(Vec::new()));
+            let _=chunks;
+            let chunks=db.stream_payloads(session_id,ctrl_sid)?;
+            let mut pasv_ports=Vec::<i64>::new();
+            let mut active_ports=Vec::<i64>::new();
+            let mut last_file=String::new();
+            let re_pasv=regex::Regex::new(r"\((\d+,\d+,\d+,\d+,)?(\d+),(\d+)\)").unwrap();
+            let re_port=regex::Regex::new(r"(?i)PORT\s+\d+,\d+,\d+,\d+,(\d+),(\d+)").unwrap();
+            let re_file=regex::Regex::new(r"(?im)^(RETR|STOR)\s+([^\r\n]+)").unwrap();
+            let mut text_all=String::new();
+            for (_d,data) in merge_iscsi_chunks(&chunks){text_all.push_str(&String::from_utf8_lossy(&data));}
+            for c in re_file.captures_iter(&text_all){last_file=c[2].trim().to_string();}
+            for c in re_pasv.captures_iter(&text_all){
+                if let (Some(p1),Some(p2))=(c.get(2),c.get(3)){
+                    if let (Ok(a),Ok(b))=(c[2].parse::<i64>(),c[3].parse::<i64>()){
+                        let port=a*256+b;
+                        if port>1024&&port<65536{pasv_ports.push(port);}
+                    }
+                }
+            }
+            for c in re_port.captures_iter(&text_all){
+                if let (Ok(a),Ok(b))=(c[1].parse::<i64>(),c[2].parse::<i64>()){
+                    let port=a*256+b;
+                    if port>1024&&port<65536{active_ports.push(port);}
+                }
+            }
+            // find data streams matching
+            if let Some(arr2)=streams.as_array(){for st2 in arr2{
+                let qa=st2["port_a"].as_i64().unwrap_or(0);let qb=st2["port_b"].as_i64().unwrap_or(0);
+                let dsid=st2["stream_id"].as_i64().unwrap_or(0);
+                if dsid==ctrl_sid{continue}
+                let hit_pasv=pasv_ports.contains(&qa)||pasv_ports.contains(&qb);
+                let hit_active=active_ports.contains(&qa)||active_ports.contains(&qb);
+                if !hit_pasv&&!hit_active{continue}
+                let dchunks=db.stream_payloads(session_id,dsid)?;
+                // passive: data flows server->client (retr) or client->server (stor); concatenate both directions by volume
+                let mut by_dir:std::collections::BTreeMap<u8,Vec<u8>>=std::collections::BTreeMap::new();
+                for (d,p) in dchunks.iter(){by_dir.entry(*d).or_default().extend_from_slice(p);}
+                for (d,blob) in by_dir{
+                    if blob.len()<8{continue}
+                    let base=last_file.rsplit(['/', '\\']).next().unwrap_or("file");
+                    let clean=if base.is_empty(){"ftp_data"}else{base};
+                    let fname=format!("ftp_{}_{}_{}",ctrl_sid,dsid,clean.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>());
+                    let artifact=db.store_file_artifact(session_id,"ftp_data",&fname,Some("application/octet-stream"),&blob,json!({"control_stream":ctrl_sid,"data_stream":dsid,"direction":d,"bytes":blob.len(),"filename":last_file,"server":ctrl_ip_server,"client":ctrl_ip_client})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                    saved.push(json!({"control_stream":ctrl_sid,"data_stream":dsid,"filename":last_file,"bytes":blob.len(),"artifact":artifact}));
+                    break // one direction only (dominant direction first is fine for ctf)
+                }
+            }}
+        }}
+        Ok(result("ftp_data",json!({"files":saved.len()}),json!({"files":saved,"note":"PASV/PORT 端口关联+RETR/STOR 文件名;加密 FTPES 需先 TLS 解密"})))
+    }
+}
+
 pub struct SmbFileAnalyzer;
 impl PcapAnalyzer for SmbFileAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"smb_files",name:"SMB 文件重组",group:AnalyzerGroup::Files,description:"SMB2/3 READ/WRITE 数据段按 FileId 重组文件(明文 SMB)",default_enabled:true,heavy:true}}
@@ -2609,7 +2675,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
