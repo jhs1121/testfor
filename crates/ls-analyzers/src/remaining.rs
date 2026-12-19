@@ -203,7 +203,8 @@ impl PcapAnalyzer for TunnelAnalyzer{
                         let is_reverse=name.ends_with(".arpa")||name.ends_with(".arpa.");
                         if !is_reverse&&(long_label||encoded_hexish||encoded_b32ish||(labels.len()>=5&&encoded.len()>=16)){
                             suspicious.push(json!({"packet_no":packet_no,"name":name,"encoded":encoded,"suffix":suffix,"long_label":long_label,"hexish":encoded_hexish,"base32ish":encoded_b32ish}));
-                            groups.entry(suffix).or_default().push(encoded);
+                            let g=groups.entry(suffix).or_default();
+                            if g.last().map(|x|x.as_str())!=Some(encoded.as_str()){g.push(encoded)}
                         }
                     }
                 }
