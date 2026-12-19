@@ -2009,9 +2009,59 @@ impl PcapAnalyzer for GnssAnalyzer{
     }
 }
 
+
+pub struct DigestCrackAnalyzer;
+impl PcapAnalyzer for DigestCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"digest_crack",name:"Digest 认证爆破",group:AnalyzerGroup::Threat,description:"HTTP/SIP Digest MD5 认证弱口令离线爆破",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let mut attempts=Vec::new();let mut cracked=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            for (dir,data) in merge_direction_chunks(&chunks){
+                if data.len()<32||data.len()>32*1024*1024{continue}
+                let txt=String::from_utf8_lossy(&data);
+                let authre=regex::Regex::new(r"(?i)(?:proxy-)?authorization:\s*digest\s+([^\r\n]+)").unwrap();
+                for m in authre.captures_iter(&txt){
+                    let params=m.get(1).unwrap().as_str();
+                    let get=|k:&str|->String{
+                        let re=regex::Regex::new(&format!(r#"(?i){k}=(?:"([^"]*)"|([^,\s]+))"#)).unwrap();
+                        re.captures(params).map(|c|c.get(1).or_else(||c.get(2)).map(|x|x.as_str().to_string()).unwrap_or_default()).unwrap_or_default()
+                    };
+                    let user=get("username");let realm=get("realm");let nonce=get("nonce");let uri=get("uri");let response=get("response");let nc=get("nc");let cnonce=get("cnonce");let qop=get("qop");
+                    if user.is_empty()||realm.is_empty()||nonce.is_empty()||response.len()!=32{continue}
+                    // find method: scan backwards for start of request line
+                    let pos=m.get(0).unwrap().start();
+                    let before=&txt[..pos];
+                    let method=["REGISTER","INVITE","GET","POST","SUBSCRIBE","OPTIONS","PUT","DELETE","MESSAGE","ACK","BYE"].iter().filter_map(|mm|before.rfind(*mm).map(|p|(p,*mm))).max_by_key(|(p,_)|*p).map(|(_,mm)|mm.to_string()).unwrap_or_else(||"GET".to_string());
+                    attempts.push(json!({"stream_id":sid,"direction":dir,"user":user,"realm":realm,"uri":uri,"method":method}));
+                    if cracked.iter().any(|c:&serde_json::Value|c["user"]==json!(user)&&c["nonce"]==json!(nonce)){continue}
+                    let mut wordlist:Vec<String>=["password","123456","admin","test","secret","1234","12345678","password123","qwerty","letmein","changeme","P@ssw0rd","Passw0rd","Password1"].iter().map(|x|x.to_string()).collect();
+                    wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                    for pw in &wordlist{
+                        let ha1=hex::encode(md5::compute(format!("{user}:{realm}:{pw}").as_bytes()).0);
+                        let ha2=hex::encode(md5::compute(format!("{method}:{uri}").as_bytes()).0);
+                        let calc=if !qop.is_empty(){
+                            hex::encode(md5::compute(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}").as_bytes()).0)
+                        }else{
+                            hex::encode(md5::compute(format!("{ha1}:{nonce}:{ha2}").as_bytes()).0)
+                        };
+                        if calc==response{
+                            cracked.push(json!({"stream_id":sid,"user":user,"password":pw,"realm":realm,"method":method,"uri":uri,"nonce":nonce}));
+                            break
+                        }
+                    }
+                }
+            }
+        }}
+        Ok(result("digest_crack",json!({"digest_attempts":attempts.len(),"cracked":cracked.len()}),json!({"attempts":attempts,"cracked_passwords":cracked,"note":"HTTP/SIP Digest MD5 弱口令爆破；支持 qop=auth 与无 qop 两种"})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
