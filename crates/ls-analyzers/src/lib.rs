@@ -1300,6 +1300,59 @@ impl PcapAnalyzer for DnsAnalyzer {
             }
             indexed_txt.push(json!({"owner":owner,"total":total,"parts":chunks.len(),"joined_len":joined.len(),"decoded_len":decoded_len,"artifact":artifact,"preview":joined.chars().take(200).collect::<String>()}));
         }
+        // Sequential TXT/label shell-channel reassembly (utctf do_not_stop style):
+        // each TXT answer carries an independent base64 chunk of the session
+        // transcript; queries carry base64-encoded commands as labels.  Decode
+        // each item independently and concatenate in packet order.
+        let b64seq=|items:Vec<(i64,String)>|->Option<Vec<u8>>{
+            let mut out=Vec::new();let mut hits=0usize;
+            for (_,txt) in items{
+                let t=txt.trim_end_matches('=');
+                if t.len()<4{continue}
+                if !t.chars().all(|c|c.is_ascii_alphanumeric()||c=='+'||c=='/'||c=='-'||c=='_'){continue}
+                let norm=t.replace('-',"+").replace('_',"/");
+                let pad=(4-norm.len()%4)%4;
+                let padded=format!("{}{}",norm,"=".repeat(pad));
+                if let Ok(dec)=base64::engine::general_purpose::STANDARD.decode(&padded){
+                    let printable=dec.iter().filter(|x|x.is_ascii_graphic()||b" \r\n\t".contains(x)).count();
+                    if dec.len()>=2&&printable*2>=dec.len(){out.extend_from_slice(&dec);hits+=1}
+                }
+            }
+            if hits>=3&&out.len()>=24{Some(out)}else{None}
+        };
+        let mut txt_items=Vec::<(i64,String)>::new();
+        let mut qlabel_items=Vec::<(i64,String)>::new();
+        for q in &queries{
+            let pn=q["packet_no"].as_i64().unwrap_or(0);
+            if q["response"].as_bool()==Some(true){
+                if let Some(answers)=q["answers"].as_array(){
+                    for a in answers{
+                        if a["type_code"].as_u64()!=Some(16){continue}
+                        if let Some(parts)=a["data"].as_array(){
+                            for part in parts.iter().filter_map(|x|x.as_str()){
+                                if !part.contains(':'){txt_items.push((pn,part.to_string()))}
+                            }
+                        }
+                    }
+                }
+            }else if let Some(name)=q["name"].as_str(){
+                // query names carrying base64 commands as the leftmost label(s)
+                let labels=name.split('.').filter(|x|!x.is_empty()).collect::<Vec<_>>();
+                if labels.len()>=2{
+                    let first=labels[0];
+                    if first.len()>=6&&first.len()<=64&&first.chars().all(|c|c.is_ascii_alphanumeric()||"+/=_-".contains(c)){
+                        qlabel_items.push((pn,first.to_string()))
+                    }
+                }
+            }
+        }
+        for (kind,items) in [("dns_txt_sequence",txt_items),("dns_query_label_sequence",qlabel_items)]{
+            if items.len()<3{continue}
+            if let Some(blob)=b64seq(items){
+                let name=format!("{kind}.bin");
+                let _=db.store_file_artifact(session_id,kind,&name,Some("application/octet-stream"),&blob,json!({"reassembled":true}));
+            }
+        }
         // Subdomain exfiltration reassembly: clients hide chunks in the
         // leftmost labels of query names (hex/base32/base64).  Group by the
         // registrable suffix, drop consecutive retransmission duplicates, then
@@ -2447,6 +2500,41 @@ impl PcapAnalyzer for FlagsAnalyzer {
                         let value=String::from_utf8_lossy(fm.as_bytes()).to_string();
                         if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                         if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"base64","token":String::from_utf8_lossy(tok).chars().take(80).collect::<String>()}))}
+                    }
+                }
+            }
+        }
+                // Stream-level reassembly scan: flags straddling TCP segments are invisible
+        // to per-packet scanning. Concatenate each direction's chunks in order.
+        if let Some(arr)=db.list_streams(session_id)?.as_array(){
+            for st in arr{
+                let sid=st["stream_id"].as_i64().unwrap_or(0);
+                let chunks=db.stream_payloads(session_id,sid)?;
+                let mut dirs=[Vec::new(),Vec::new()];
+                for (d,pdata) in chunks.iter(){if (*d as usize)<2{dirs[*d as usize].extend_from_slice(pdata)}}
+                for dir in dirs.iter(){
+                    if dir.len()>32*1024*1024{continue}
+                    for m in re.find_iter(dir){
+                        let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                        if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
+                        if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"plain-stream"}))}
+                    }
+                    // Encoded stream content (base64 shell sessions etc): run the recursive
+                    // decode chain over the reassembled direction and scan its best output.
+                    if dir.len()>=32&&dir.len()<=8*1024*1024{
+                        if let Some(dd)=crate::decode::decode_chain(dir,3){
+                            if let Some(b64)=dd.get("data_b64").and_then(|v|v.as_str()){
+                                use base64::Engine;
+                                if let Ok(dec)=base64::engine::general_purpose::STANDARD.decode(b64){
+                                    for m in re.find_iter(&dec){
+                                        let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                                        if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
+                                        let enc=dd.get("chain").and_then(|c|c.as_array()).map(|a|a.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(">")).unwrap_or_default();
+                                        if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":format!("stream-chain:{enc}")}))}
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

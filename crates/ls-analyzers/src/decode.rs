@@ -1751,7 +1751,7 @@ pub(crate) fn plausible_flag_candidate(value:&str)->bool{
     // base64/transport byte adjacent to the real flag rather than a deliberate
     // mixed-case prefix (eg nMALOY{...}).
     if prefix.len()>=3&&prefix.as_bytes()[0].is_ascii_lowercase()&&prefix[1..].bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'_'){return false}
-    if inner.bytes().any(|c|matches!(c,b'\\'|b'['|b']'|b'"'|b'\''|b'`'|b';'|b'<'|b'>')){return false}
+    if inner.bytes().any(|c|matches!(c,b'\\'|b'['|b']'|b'"'|b'`'|b';'|b'<'|b'>')){return false}
     let len=inner.len();
     let alnum=inner.bytes().filter(|c|c.is_ascii_alphanumeric()).count();
     if !trusted_short_prefix&&alnum*10<len*7{return false}
