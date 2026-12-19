@@ -27,8 +27,25 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
         if let Some(arr)=streams.as_array(){for s in arr{
             let sid=s["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
             let pa=s["port_a"].as_i64().unwrap_or(0);let pb=s["port_b"].as_i64().unwrap_or(0);
-            let server_dir=if [80,8080,8000,8081,8888].contains(&(pa as u16)){0}else if [80,8080,8000,8081,8888].contains(&(pb as u16)){1}else{1};
+            let mut server_dir=if [80,8080,8000,8081,8888].contains(&(pa as u16)){0}else if [80,8080,8000,8081,8888].contains(&(pb as u16)){1}else{1};
             let mut resp=Vec::new();let mut reqdata=Vec::new();for (d,p) in chunks.iter(){if *d==server_dir{resp.extend_from_slice(p)}else{reqdata.extend_from_slice(p)}}
+            // Content sniffing fallback: response data starts with HTTP/, request data
+            // with a method verb.  Non-standard ports (gitea:3000 etc) need this.
+            let meth=regex::bytes::Regex::new(r"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s").unwrap();
+            let resp_is_resp=resp.starts_with(b"HTTP/");
+            let req_is_req=meth.is_match(&reqdata);
+            if !(resp_is_resp&&req_is_req){
+                let d0resp=chunks.iter().filter(|(d,_)|*d==0).map(|(_,p)|p.starts_with(b"HTTP/")).next().unwrap_or(false);
+                let d1req=chunks.iter().filter(|(d,_)|*d==1).map(|(_,p)|meth.is_match(p)).next().unwrap_or(false);
+                let d1resp=chunks.iter().filter(|(d,_)|*d==1).map(|(_,p)|p.starts_with(b"HTTP/")).next().unwrap_or(false);
+                let d0req=chunks.iter().filter(|(d,_)|*d==0).map(|(_,p)|meth.is_match(p)).next().unwrap_or(false);
+                let correct=if d1resp&&d0req{1}else if d0resp&&d1req{0}else{server_dir};
+                if correct!=server_dir{
+                    server_dir=correct;
+                    resp=Vec::new();reqdata=Vec::new();
+                    for (d,p) in chunks.iter(){if *d==server_dir{resp.extend_from_slice(p)}else{reqdata.extend_from_slice(p)}}
+                }
+            }
             let reqtext=String::from_utf8_lossy(&reqdata).to_string();
             let reqline=reqtext.lines().next().unwrap_or("");
             let mut reqparts=reqline.split_whitespace();
@@ -39,6 +56,30 @@ impl PcapAnalyzer for HttpObjectsAnalyzer{
                 if body.len()>=2{
                     if let Ok(stored)=db.store_file_artifact(session_id,"http_upload",&filename,Some(&mime),&body,json!({"stream_id":sid,"field":field,"direction":"request"})){objects.push(stored)}
                 }
+            }
+            // Raw POST/PUT bodies (git pack pushes, binary API uploads, malware
+            // exfil posts): framed by Content-Length like responses.  Skip small
+            // form posts; binary/git/octet-stream payloads are the interesting ones.
+            let mre=regex::bytes::Regex::new(r"(?m)(POST|PUT|PATCH)\s+([^\s]+)\s+HTTP/").unwrap();
+            let mpositions=mre.find_iter(&reqdata).map(|m|(m.start(),m.end())).collect::<Vec<_>>();
+            for (mi,(mstart,_)) in mpositions.iter().enumerate(){
+                let region_end=mpositions.get(mi+1).map(|x|x.0).unwrap_or(reqdata.len());
+                let region=&reqdata[*mstart..region_end.min(reqdata.len())];
+                let Some(he)=find_subslice(region,b"\r\n\r\n").map(|x|x+4) else{continue};
+                let hdrs=lossy_preview(&region[..he],8192).to_ascii_lowercase();
+                let clen=hdrs.lines().find_map(|l|l.strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok()));
+                let ctype=hdrs.lines().find_map(|l|l.strip_prefix("content-type:").map(|v|v.trim().to_string())).unwrap_or_default();
+                if ctype.contains("urlencoded"){continue}
+                let Some(cl)=clen else{continue};
+                if cl<32||he+cl>region.len()+32{continue}
+                let body=region[he..(he+cl).min(region.len())].to_vec();
+                if body.len()<32{continue}
+                let interesting=crate::detect_file_magic_pub(&body).is_some()||ctype.contains("octet-stream")||ctype.contains("git-")||body.windows(4).take(2048).any(|w|w==b"PACK");
+                if !interesting{continue}
+                let upath=hdrs.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                let bname=upath.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(48).collect::<String>();
+                let name=format!("http_post_{}_{}.bin",sid,if bname.is_empty(){"body".into()}else{bname});
+                if let Ok(stored)=db.store_file_artifact(session_id,"http_post_body",&name,Some("application/octet-stream"),&body,json!({"stream_id":sid,"path":upath,"content_type":ctype,"direction":"request"})){objects.push(stored)}
             }
             let mut pos=0usize;let mut idx=0u32;
             while pos+16<resp.len(){

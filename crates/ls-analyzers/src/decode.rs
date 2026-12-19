@@ -368,6 +368,176 @@ fn try_zip_entries(b:&[u8])->Option<Vec<u8>>{
     if entries>0&&!out.is_empty(){Some(out)}else{None}
 }
 
+// --- git packfile extraction (clone/push captures) ---
+fn pkt_line_strip(b:&[u8])->Option<Vec<u8>>{
+    // git smart-http sideband framing: 4-hex-digit length, then optional channel
+    // byte (\x01 data /\x02 progress /\x03 error).  Reassemble channel-1 data.
+    if b.len()<5||!b[..4].iter().all(|c|c.is_ascii_hexdigit()){return None}
+    let mut out=Vec::new();let mut pos=0usize;let mut frames=0usize;
+    while pos+5<=b.len(){
+        let Ok(hexstr)=std::str::from_utf8(&b[pos..pos+4]) else{return None};
+        let Ok(len)=usize::from_str_radix(hexstr,16) else{return None};
+        if len==0{pos+=4;continue}
+        if len<4||pos+len>b.len(){return None}
+        let payload=&b[pos+4..pos+len];
+        if !payload.is_empty()&&payload[0]<=3{
+            if payload[0]==1{out.extend_from_slice(&payload[1..])}
+        }else{out.extend_from_slice(payload)}
+        frames+=1;pos+=len;
+    }
+    if frames>=1&&out.len()>=12{Some(out)}else{None}
+}
+
+fn git_pack_objects(pack:&[u8])->Option<Vec<(u8,Vec<u8>)>>{
+    // returns (type,content) for commit=1 tree=2 blob=3 tag=4, resolving deltas
+    let dbg=std::env::var("LS_TRACE_DECODE").is_ok();
+    if pack.len()<12+20||&pack[..4]!=b"PACK"{if dbg{eprintln!("gitpack: bad magic/len {}",pack.len())}return None}
+    let count=u32::from_be_bytes([pack[8],pack[9],pack[10],pack[11]]) as usize;
+    if count==0||count>20000{if dbg{eprintln!("gitpack: bad count {}",count)}return None}
+    let mut pos=12usize;
+    struct Ent{typ:u8,content:Vec<u8>,off:usize}
+    let mut raw=Vec::<(usize,u8,Vec<u8>,i64)>::new(); // (offset, type, data, delta_base)
+    for _ in 0..count{
+        if pos>=pack.len()-20{if dbg{eprintln!("gitpack: ran out at obj pos {}",pos)}return None}
+        let objstart=pos;
+        let mut c=pack[pos];pos+=1;
+        let typ=(c>>4)&7;
+        let mut size=(c&0x0f) as u64;let mut shift=4u32;
+        while c&0x80!=0{
+            if pos>=pack.len(){return None}
+            c=pack[pos];pos+=1;
+            size|=((c&0x7f) as u64)<<shift;shift+=7;
+        }
+        let mut delta_base=-1i64;
+        if typ==6{
+            if pos>=pack.len(){return None}
+            let mut c2=pack[pos];pos+=1;
+            let mut off=(c2&0x7f) as u64;
+            while c2&0x80!=0{
+                if pos>=pack.len(){return None}
+                c2=pack[pos];pos+=1;
+                off=((off+1)<<7)|(c2&0x7f) as u64;
+            }
+            delta_base=(objstart as i64)-(off as i64);
+        }else if typ==7{
+            if pos+20>pack.len(){return None}
+            pos+=20;delta_base=-2; // ref-delta: unsupported base lookup, try best-effort skip
+        }
+        use std::io::Read;
+        let mut zd=flate2::read::ZlibDecoder::new(&pack[pos..]);
+        let mut content=Vec::new();
+        let consumed=match zd.read_to_end(&mut content){
+            Ok(_)=>zd.total_in() as usize,
+            Err(_)=>zd.total_in() as usize,
+        };
+        if consumed==0&&(typ<=5){if dbg{eprintln!("gitpack: zlib empty typ {} pos {}",typ,pos)}return None}
+        pos+=consumed.max(1);
+        raw.push((objstart,typ,content,delta_base));
+        let _=size;
+    }
+    fn apply_delta(base:&[u8],delta:&[u8])->Option<Vec<u8>>{
+        let mut pos=0usize;
+        fn varint(d:&[u8],pos:&mut usize)->Option<u64>{
+            let mut v=0u64;let mut shift=0u32;
+            loop{
+                if *pos>=d.len(){return None}
+                let c=d[*pos];*pos+=1;
+                v|=((c&0x7f) as u64)<<shift;shift+=7;
+                if c&0x80==0{break}
+                if shift>63{return None}
+            }
+            Some(v)
+        }
+        let _srcsz=varint(delta,&mut pos)?;
+        let tgtsz=varint(delta,&mut pos)? as usize;
+        let mut out=Vec::with_capacity(tgtsz);
+        while pos<delta.len(){
+            let op=delta[pos];pos+=1;
+            if op&0x80!=0{
+                let mut cp_off=0usize;let mut cp_size=0usize;
+                for i in 0..4{if op&(1<<i)!=0{if pos>=delta.len(){return None}cp_off|=(delta[pos] as usize)<<(i*8);pos+=1}}
+                for i in 0..3{if op&(0x10<<i)!=0{if pos>=delta.len(){return None}cp_size|=(delta[pos] as usize)<<(i*8);pos+=1}}
+                if cp_size==0{cp_size=0x10000}
+                if cp_off+cp_size>base.len(){return None}
+                out.extend_from_slice(&base[cp_off..cp_off+cp_size]);
+            }else if op>0{
+                let n=op as usize;
+                if pos+n>delta.len(){return None}
+                out.extend_from_slice(&delta[pos..pos+n]);pos+=n;
+            }else{return None}
+        }
+        if out.len()==tgtsz{Some(out)}else{Some(out)}
+    }
+    // resolve in order: non-delta first, then ofs-delta by base offset
+    let mut resolved=std::collections::HashMap::<usize,(u8,Vec<u8>)>::new();
+    for (off,typ,content,dbase) in &raw{
+        if *typ<=4{resolved.insert(*off,(*typ,content.clone()));}
+    }
+    let mut progress=true;
+    while progress{
+        progress=false;
+        for (off,typ,content,dbase) in &raw{
+            if resolved.contains_key(off){continue}
+            if *typ==6&&*dbase>=0{
+                if let Some((btyp,bcontent))=resolved.get(&(*dbase as usize)){
+                    if let Some(applied)=apply_delta(bcontent,content){
+                        let bt=*btyp;
+                        resolved.insert(*off,(bt,applied));progress=true;
+                    }
+                }
+            }
+        }
+    }
+    let mut out=Vec::new();
+    for (off,typ,_,_) in &raw{
+        if let Some((t,c))=resolved.get(off){out.push((*t,c.clone()))}
+    }
+    if out.is_empty(){None}else{Some(out)}
+}
+
+fn try_git_pack(b:&[u8])->Option<Vec<u8>>{
+    // detect pkt-line sideband-wrapped or bare packfiles; emit concatenated blob
+    // contents plus commit messages so flags in files/commits surface.
+    let mut pack=None;
+    if b.len()>40&&b[..4]==*b"PACK"{pack=Some(b.to_vec())}
+    if pack.is_none(){
+        // scan for PACK magic in the first 8K (HTTP/pkt-line framing prefixes);
+        // validate by structure since ascii noise can contain the bytes
+        for idx in b.windows(4).take(8192).enumerate().filter_map(|(i,w)|if w==b"PACK"{Some(i)}else{None}){
+            if b.len()-idx>=32&&git_pack_objects(&b[idx..]).is_some(){
+                pack=Some(b[idx..].to_vec());break
+            }
+        }
+    }
+    if pack.is_none(){
+        if let Some(stripped)=pkt_line_strip(b){
+            if let Some(idx)=stripped.windows(4).position(|w|w==b"PACK"){
+                pack=Some(stripped[idx..].to_vec())
+            }
+        }
+    }
+    let pack=pack?;
+    let objects=git_pack_objects(&pack)?;
+    let mut blobs=Vec::new();let mut commits=Vec::new();let mut trees=0usize;
+    for (t,content) in &objects{
+        match t{
+            3=>blobs.push(content.clone()),
+            1=>commits.push(content.clone()),
+            2=>trees+=1,
+            _=>{}
+        }
+    }
+    if blobs.is_empty()&&commits.is_empty(){return None}
+    let mut out=Vec::new();
+    for c in &commits{out.extend_from_slice(c);out.push(b'\n')}
+    for blob in &blobs{
+        out.extend_from_slice(blob);
+        if !out.ends_with(b"\n"){out.push(b'\n')}
+    }
+    let _=trees;
+    if out.len()>=8{Some(out)}else{None}
+}
+
 fn try_mime_parts(b:&[u8])->Option<Vec<u8>>{
     // MIME multipart attachments (pop3/imap/smtp .eml artifacts): decode
     // base64/quoted-printable parts, prefer file-magic binary payloads, fall
@@ -1841,6 +2011,10 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
         }
         if let Some(dec) = timed!("mime",try_mime_parts(&cur)) {
             let mut c = chain.clone(); c.push("mime".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("git_pack",try_git_pack(&cur)) {
+            let mut c = chain.clone(); c.push("git_pack".into());
             stack.push((dec, c, depth + 1));
         }
         let zr=timed!("zip",try_zip_entries(&cur));

@@ -282,7 +282,11 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                         if decoded_bytes.len()>=4&&decoded_bytes.len()<=2*1024*1024&&(clue||media_chain||magic)&&(printable>0.65||magic){
                                             let clean_chain=chain.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).collect::<String>();
                                             let outname=format!("decoded_{}_{}",clean_chain,name);
-                                            let _=db.store_file_artifact(session_id,"decoded_artifact",&outname,None,&decoded_bytes,json!({"source_artifact":name,"decode_chain":chain,"clue":clue,"media_chain":media_chain}));
+                                            if db.store_file_artifact(session_id,"decoded_artifact",&outname,None,&decoded_bytes,json!({"source_artifact":name,"decode_chain":chain,"clue":clue,"media_chain":media_chain})).is_ok()&&rows.len()<800{
+                                                // feed back into the fixpoint scan so embedded files in
+                                                // decoded output (git pack jpeg blobs etc) get carved/OCRed
+                                                rows.push((outname,decoded_bytes));
+                                            }
                                         }
                                     }
                                 }
