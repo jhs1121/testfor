@@ -38,6 +38,7 @@ target\release\lovelyspark-clone-app.exe
 | USB 键盘/大容量存储 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声；`usb_mass_storage`：BOT CBW/CSW 与 UAS tag/sense 配对，SCSI READ/WRITE 6/10/12/16 按 LBA 重组磁盘镜像，FAT12/16/32 + exFAT（UTF-16 长文件名、目录递归、FAT-chain/contiguous、删除项）+ ext2/3/4（MBR/GPT 分区、目录递归、symlink-follow、截断部分读取）+ NTFS（MBR/GPT 分区、目录递归、压缩/sparse/fragmented DATA、ADS 隐藏流）文件提取 + ZIP/PNG/JPEG/PDF/压缩包 carving；TFTP/HTTP/压缩包传出的磁盘镜像也会递归提取；HackTM StrangePCAP 类“磁盘镜像+键盘密码”题型可自动串联到加密 ZIP 条目和混合前缀 flag |
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
 | USB 鼠标 | `usb_mouse`：boot protocol 与 report-id 报告自动识别，左键按下轨迹和无按键连续移动轨迹都自动重建 PNG（含 y 轴翻转变体），artifact 页直接看图识字符；`render_usb_mouse` op 保留 SVG 手动导出 |
+| USB 游戏手柄 | `gamepad`：Switch Pro type-0x30 / Xbox One-GIP type-0x20 报告边沿检测，自动模拟字符网格方向移动、A 选择、X 重置并生成 `usb_gamepad_*` 文本；真实 DragonCTF PlayCAP 命中 `DrgnS{LetsPlayAGamepad}`，CrySyS 30FPS 类样本覆盖 `cd20{...}` 自定义前缀 |
 | VNC/RFB 远程桌面 | `vnc`：自动识别服务器方向、ServerInit/SetPixelFormat，可解开 noVNC/websockify WebSocket 二进制帧，Raw、CopyRect、RRE、Hextile、zlib、ZRLE、Tight（copy/palette/gradient/fill/JPEG、连续 zlib stream）重建最终屏幕 PNG；KeyEvent 自动恢复输入文本并进入 flag 扫描。真实 TigerVNC Raw、默认 Tight 与 noVNC/websockify 包装流量均已端到端验证 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell/攻击 IP | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码；命中现在带 client/server IP 与端口归因，真实网鼎杯青龙 Misc-03 `c.pcap` 可定位 `hacker.php` 上传者 `39.168.5.60` |

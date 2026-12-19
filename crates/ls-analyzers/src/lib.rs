@@ -159,7 +159,10 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                         // direct scan of artifact bytes too (carved files often contain plaintext flags)
                         for m in re_flag.find_iter(&data){
                             let value=String::from_utf8_lossy(m.as_bytes()).to_string();
-                            if !crate::decode::plausible_flag_candidate(&value){continue}
+                            // Gamepad grid reconstruction is already a structured decoder output;
+                            // custom event prefixes such as cd20{...} should not be discarded by
+                            // the conservative generic flag-noise heuristic.
+                            if !name.starts_with("usb_gamepad_")&&!crate::decode::plausible_flag_candidate(&value){continue}
                             if seen.insert(value.clone()){arr.push(json!({"value":value,"encoding":"artifact_plain","artifact":name}));updated=true}
                         }
                         if data.len()<=50*1024*1024{

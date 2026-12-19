@@ -631,6 +631,137 @@ fn render_mouse_trace(events:&[MouseMoveEvent],mode:MouseTraceMode,flip_y:bool)-
     Some((cur.into_inner(),width,height,ink.len()))
 }
 
+#[derive(Default)]
+struct SwitchProDecode{state:[bool;6],x:usize,y:usize,grid:String,sequence:String,events:Vec<serde_json::Value>}
+
+fn decode_switch_pro_report(dec:&mut SwitchProDecode,pn:i64,p:&[u8]){
+    if p.len()<12||p[0]!=0x30{return}
+    // Switch Pro Controller full input report. Byte 3 is the right button
+    // group, byte 5 the left/group directional buttons. The pressed-state
+    // report repeats at 60+ Hz, so transitions matter rather than samples.
+    let pressed=[
+        p[5]&0x02!=0, // up
+        p[5]&0x01!=0, // down
+        p[5]&0x08!=0, // left
+        p[5]&0x04!=0, // right
+        p[3]&0x08!=0, // A
+        p[3]&0x02!=0, // X
+    ];
+    let names=["↑","↓","←","→","A","X"];
+    for i in 0..6{
+        if pressed[i]&&!dec.state[i]{
+            dec.state[i]=true;dec.sequence.push_str(names[i]);
+            match i{
+                0=>dec.y=(dec.y+5)%6,
+                1=>dec.y=(dec.y+1)%6,
+                2=>dec.x=(dec.x+9)%10,
+                3=>dec.x=(dec.x+1)%10,
+                4=>{
+                    const GRID:&str="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.,-=:;{}";
+                    if let Some(ch)=GRID.as_bytes().get(dec.y*10+dec.x){dec.grid.push(*ch as char)}
+                }
+                5=>{dec.x=0;dec.y=0}
+                _=>{}
+            }
+            dec.events.push(json!({"packet_no":pn,"button":names[i],"x":dec.x,"y":dec.y,"grid_len":dec.grid.len()}));
+        }else if !pressed[i]&&dec.state[i]{dec.state[i]=false}
+    }
+}
+
+fn decode_switch_pro_stream(reports:&[(i64,Vec<u8>)])->SwitchProDecode{
+    let mut dec=SwitchProDecode::default();
+    for (pn,p) in reports{decode_switch_pro_report(&mut dec,*pn,p)}
+    dec
+}
+
+#[derive(Default)]
+struct XboxOneDecode{state:[bool;5],x:usize,y:usize,grid:String,sequence:String,events:Vec<serde_json::Value>}
+
+fn decode_xbox_one_report(dec:&mut XboxOneDecode,pn:i64,p:&[u8]){
+    if p.len()<18||p[0]!=0x20{return}
+    // GIP/Xbox One gamepad input report: digital buttons are byte4 LSB and
+    // byte5 MSB. D-pad bits live in MSB low nibble; A is LSB bit 0x10.
+    let pressed=[
+        p[5]&0x01!=0, // up
+        p[5]&0x02!=0, // down
+        p[5]&0x04!=0, // left
+        p[5]&0x08!=0, // right
+        p[4]&0x10!=0, // A
+    ];
+    let names=["U","D","L","R","A"];
+    for i in 0..5{
+        if pressed[i]&&!dec.state[i]{
+            dec.state[i]=true;dec.sequence.push_str(names[i]);
+            match i{
+                0=>dec.y=dec.y.saturating_sub(1),
+                1=>dec.y=(dec.y+1).min(6),
+                2=>dec.x=dec.x.saturating_sub(1),
+                3=>dec.x=(dec.x+1).min(9),
+                4=>{
+                    const GRID:&str="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,-_:;{}";
+                    // Written as rows in the challenge UI:
+                    // ABCDEFGHIJ/KLMNOPQRST/UVWXYZabcd/efghijklmn/opqrstuvwx/yz01234567/89.,-_:;{}
+                    if let Some(ch)=GRID.as_bytes().get(dec.y*10+dec.x){dec.grid.push(*ch as char)}
+                }
+                _=>{}
+            }
+            dec.events.push(json!({"packet_no":pn,"button":names[i],"x":dec.x,"y":dec.y,"grid_len":dec.grid.len()}));
+        }else if !pressed[i]&&dec.state[i]{dec.state[i]=false}
+    }
+}
+
+fn decode_xbox_one_stream(reports:&[(i64,Vec<u8>)])->XboxOneDecode{
+    let mut dec=XboxOneDecode::default();
+    for (pn,p) in reports{decode_xbox_one_report(&mut dec,*pn,p)}
+    dec
+}
+
+pub struct GamepadAnalyzer;
+impl PcapAnalyzer for GamepadAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"gamepad",name:"游戏手柄",group:AnalyzerGroup::Files,description:"USB 游戏手柄报告解析；Switch Pro/Xbox One 按键边沿、方向导航字符网格与按钮序列恢复",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut streams=std::collections::BTreeMap::<(i64,i64,i64),Vec<(i64,Vec<u8>)>>::new();let mut devices=std::collections::BTreeMap::<(i64,i64),serde_json::Value>::new();
+        for r in rows{
+            let (pn,p,sumtxt)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            let transfer=sum["usbpcap_transfer"].as_i64().or_else(||sum["usb_transfer_type"].as_i64()).unwrap_or(-1);
+            let endpoint=sum["usbpcap_endpoint"].as_i64().or_else(||sum["usb_endpoint"].as_i64()).unwrap_or(-1);
+            let bus=sum["usbpcap_bus"].as_i64().or_else(||sum["usb_bus"].as_i64()).unwrap_or(-1);
+            let device=sum["usbpcap_device"].as_i64().or_else(||sum["usb_device"].as_i64()).unwrap_or(-1);
+            if transfer==2&&p.len()>=12&&p[1]==1{
+                let vid=u16::from_le_bytes([p[8],p[9]]);let pid=u16::from_le_bytes([p[10],p[11]]);
+                devices.insert((bus,device),json!({"bus":bus,"device":device,"vendor_id":format!("0x{vid:04x}"),"product_id":format!("0x{pid:04x}"),"nintendo_switch_pro":vid==0x057e&&pid==0x2009,"xbox_controller":vid==0x045e&&matches!(pid,0x02dd|0x02e3|0x02ea|0x0b00|0x0b12)}));
+            }
+            if transfer!=1||endpoint<0x80{continue}
+            if (p.len()>=12&&p[0]==0x30)||(p.len()>=18&&p[0]==0x20){
+                let stream=streams.entry((bus,device,endpoint)).or_default();
+                if stream.len()<100_000{stream.push((pn,p))}
+            }
+        }
+        let mut out_streams=Vec::new();let mut artifacts=Vec::new();let mut total_reports=0usize;let mut total_edges=0usize;
+        for ((bus,device,endpoint),reports) in streams{
+            total_reports+=reports.len();
+            let switch_count=reports.iter().filter(|(_,p)|p.first()==Some(&0x30)).count();
+            let xbox_count=reports.iter().filter(|(_,p)|p.first()==Some(&0x20)).count();
+            let (kind,button_sequence,grid_decode,events)=if xbox_count>switch_count{
+                let dec=decode_xbox_one_stream(&reports);("xbox_one",dec.sequence,dec.grid,dec.events)
+            }else{
+                let dec=decode_switch_pro_stream(&reports);("switch_pro",dec.sequence,dec.grid,dec.events)
+            };
+            total_edges+=events.len();
+            let event_lines=events.iter().map(|e|format!("packet {} {} x{} y{}",e["packet_no"],e["button"],e["x"],e["y"])).collect::<Vec<_>>().join("\n");
+            let detail=format!("{kind}_buttons bus{bus} device{device} endpoint{endpoint:x}\nbutton_sequence: {button_sequence}\ngrid_decode: {grid_decode}\nevents: {event_lines}\n");
+            let name=format!("usb_gamepad_{kind}_b{bus}_d{device}_e{endpoint:x}.txt");
+            let artifact=db.store_file_artifact(session_id,"usb_gamepad_buttons",&name,Some("text/plain"),detail.as_bytes(),json!({"bus":bus,"device":device,"endpoint":endpoint,"kind":kind,"reports":reports.len(),"button_edges":events.len(),"grid_decode":grid_decode.clone()})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+            if artifact.is_some(){artifacts.push(artifact.clone())}
+            out_streams.push(json!({"bus":bus,"device":device,"endpoint":endpoint,"kind":kind,"reports":reports.len(),"button_edges":events.len(),"button_sequence":button_sequence,"grid_decode":grid_decode,"artifact":artifact,"events":events.into_iter().take(500).collect::<Vec<_>>() }));
+        }
+        Ok(result("gamepad",json!({"streams":out_streams.len(),"switch_pro_reports":total_reports,"button_edges":total_edges,"artifacts":artifacts.len()}),json!({"streams":out_streams,"devices":devices.into_values().collect::<Vec<_>>() ,"note":"Switch Pro Controller type-0x30 与 Xbox One/GIP type-0x20 USB 输入报告；支持方向键字符网格导航、A 选择、X 重置（DragonCTF PlayCAP / CrySyS 30FPS 题型），同时保留通用按钮边沿序列"})))
+    }
+}
+
 pub struct UsbAnalyzer{pub id:&'static str,pub name:&'static str,pub keyboard:bool}
 impl PcapAnalyzer for UsbAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:if self.keyboard{"USB HID 键盘按键重建（边沿检测/修饰键）"}else{"USB HID 鼠标轨迹解析与画图 PNG 自动重建"},default_enabled:true,heavy:false}}
@@ -2021,7 +2152,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
         Box::new(WiresharkAdapterAnalyzer),Box::new(HttpObjectsAnalyzer),Box::new(PortInventoryAnalyzer{id:"network_services",name:"网络服务",desc:"端口到服务映射和流量统计",include_control:false}),Box::new(PortInventoryAnalyzer{id:"network_facts",name:"网络设备取证",desc:"网络服务/设备角色线索统计",include_control:true}),Box::new(CrsAnalyzer),Box::new(ThreatIntelAnalyzer),Box::new(SuricataAdapterAnalyzer),
         Box::new(BluetoothAnalyzer{id:"bluetooth",name:"Bluetooth",le:false}),Box::new(BluetoothAnalyzer{id:"bluetooth_le",name:"Bluetooth LE",le:true}),
-        Box::new(UsbMassStorageAnalyzer),Box::new(UsbAnalyzer{id:"usb_keyboard",name:"USB 键盘",keyboard:true}),Box::new(UsbAnalyzer{id:"usb_mouse",name:"USB 鼠标",keyboard:false}),Box::new(UsbAnalyzer{id:"usb_hid_reports",name:"USB HID 通用",keyboard:false}),Box::new(UsbAnalyzer{id:"gamepad",name:"游戏手柄",keyboard:false}),
+        Box::new(UsbMassStorageAnalyzer),Box::new(UsbAnalyzer{id:"usb_keyboard",name:"USB 键盘",keyboard:true}),Box::new(UsbAnalyzer{id:"usb_mouse",name:"USB 鼠标",keyboard:false}),Box::new(UsbAnalyzer{id:"usb_hid_reports",name:"USB HID 通用",keyboard:false}),Box::new(GamepadAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
@@ -2127,6 +2258,37 @@ mod usb_mass_storage_tests {
         p.push(10);
         p.extend_from_slice(&cdb);
         p
+    }
+
+    #[test]
+    fn decodes_switch_pro_playcap_grid_edges() {
+        fn report(b3:u8,b5:u8)->Vec<u8>{let mut p=vec![0u8;64];p[0]=0x30;p[3]=b3;p[5]=b5;p}
+        let mut reports=Vec::new();let mut pn=1i64;
+        let mut tap=|b3,b5,reports:&mut Vec<(i64,Vec<u8>)>,pn:&mut i64|{reports.push((*pn,report(b3,b5)));*pn+=1;reports.push((*pn,report(0,0)));*pn+=1};
+        // Three right taps move to column 3; A selects grid row0/col3 = D.
+        for _ in 0..3{tap(0,0x04,&mut reports,&mut pn)}
+        tap(0x08,0,&mut reports,&mut pn);
+        // Four down taps then A selects row4/col3 = r in the PlayCAP grid.
+        for _ in 0..4{tap(0,0x01,&mut reports,&mut pn)}
+        tap(0x08,0,&mut reports,&mut pn);
+        let dec=decode_switch_pro_stream(&reports);
+        assert_eq!(dec.sequence,"→→→A↓↓↓↓A");
+        assert_eq!(dec.grid,"Dr");
+        assert_eq!(dec.events.len(),9);
+    }
+
+    #[test]
+    fn decodes_xbox_one_grid_edges() {
+        fn report(b4:u8,b5:u8)->Vec<u8>{let mut p=vec![0u8;18];p[0]=0x20;p[4]=b4;p[5]=b5;p}
+        let mut reports=Vec::new();let mut pn=1i64;
+        let mut tap=|b4,b5,reports:&mut Vec<(i64,Vec<u8>)>,pn:&mut i64|{reports.push((*pn,report(b4,b5)));*pn+=1;reports.push((*pn,report(0,0)));*pn+=1};
+        // Row 0 column 2 is uppercase C; moving down twice first reaches row2/column0 U.
+        tap(0,0x08,&mut reports,&mut pn);tap(0,0x08,&mut reports,&mut pn);tap(0x10,0,&mut reports,&mut pn);
+        assert_eq!(decode_xbox_one_stream(&reports).grid,"C");
+        let mut reports2=Vec::new();let mut pn=1i64;
+        for _ in 0..2{tap(0,0x02,&mut reports2,&mut pn)}
+        tap(0x10,0,&mut reports2,&mut pn);
+        assert_eq!(decode_xbox_one_stream(&reports2).grid,"U");
     }
 
     #[test]
