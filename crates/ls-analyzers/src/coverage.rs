@@ -2224,9 +2224,164 @@ impl PcapAnalyzer for IkePskAnalyzer{
     }
 }
 
+
+
+pub struct MysqlCrackAnalyzer;
+impl MysqlCrackAnalyzer{
+    fn mysql_sha1(data:&[u8])->[u8;20]{use sha1::{Sha1,Digest};let mut h=Sha1::new();h.update(data);let r=h.finalize();let mut o=[0u8;20];o.copy_from_slice(&r);o}
+}
+impl PcapAnalyzer for MysqlCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mysql_crack",name:"MySQL 认证爆破",group:AnalyzerGroup::Threat,description:"MySQL native password sha1 挑战响应离线爆破",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // token = sha1(pw) XOR sha1(seed + sha1(sha1(pw)))
+        let streams=db.list_streams(session_id)?;
+        let mut auths=Vec::new();let mut cracked=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=3306&&pb!=3306{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            let server_dir=if pa==3306{0u8}else{1u8};
+            let mut seed=Vec::new();let mut token=Vec::new();let mut user=String::new();
+            for (dir,data) in merge_direction_chunks(&chunks){
+                if dir==server_dir{
+                    // handshake v10: pkt hdr(4) proto(1) version\0 connid(4) salt1(8) filler caplo(2) charset status caphi(2) authlen reserved(10) salt2(12+)
+                    if seed.is_empty()&&data.len()>40{
+                        let mut pos=4usize;
+                        if pos<data.len()&&data[pos]==10{
+                            pos+=1;
+                            if let Some(vend)=data[pos..].iter().position(|x|*x==0){
+                                let base=pos+vend+1+4;
+                                if base+8+20+12<=data.len(){
+                                    let salt1=&data[base..base+8];
+                                    let s2start=base+8+1+2+1+2+2+1+10;
+                                    if s2start+12<=data.len(){
+                                        let mut s2=data[s2start..s2start+13.min(data.len()-s2start)].to_vec();
+                                        while s2.last()==Some(&0){s2.pop();}
+                                        seed=salt1.to_vec();seed.extend_from_slice(&s2);
+                                        seed.truncate(20);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }else{
+                    // client login: cap(4) maxpkt(4) charset(1) reserved(23) user\0 authlen(1) token
+                    if token.is_empty()&&data.len()>36{
+                        let pos=4+4+4+1+23;
+                        if pos<data.len(){
+                            if let Some(uend)=data[pos..].iter().position(|x|*x==0){
+                                user=String::from_utf8_lossy(&data[pos..pos+uend]).to_string();
+                                let ap=pos+uend+1;
+                                if ap<data.len(){
+                                    let alen=data[ap] as usize;
+                                    if alen==20&&ap+1+20<=data.len(){
+                                        token=data[ap+1..ap+21].to_vec();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if seed.len()>=19&&token.len()==20{
+                auths.push(json!({"stream_id":sid,"user":user}));
+                let mut wordlist:Vec<String>=["root","password","123456","admin","test","secret","mysql","password123","12345678","root123"].iter().map(|x|x.to_string()).collect();
+                wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                for pw in &wordlist{
+                    let h1=Self::mysql_sha1(pw.as_bytes());
+                    let h2=Self::mysql_sha1(&h1);
+                    let mut sd=seed.clone();sd.extend_from_slice(&h2);
+                    let h3=Self::mysql_sha1(&sd);
+                    let cand:Vec<u8>=h1.iter().zip(h3.iter()).map(|(a,b)|a^b).collect();
+                    if cand==token{
+                        cracked.push(json!({"stream_id":sid,"user":user,"password":pw}));
+                        break
+                    }
+                }
+            }
+        }}
+        Ok(result("mysql_crack",json!({"native_auths":auths.len(),"cracked":cracked.len()}),json!({"auths":auths,"cracked_passwords":cracked})))
+    }
+}
+
+pub struct PgsqlCrackAnalyzer;
+impl PcapAnalyzer for PgsqlCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"pgsql_crack",name:"PostgreSQL 认证爆破",group:AnalyzerGroup::Threat,description:"PostgreSQL md5 认证离线条款爆破、scram 线索",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // md5 scheme: response = "md5" + md5hex(md5hex(password+username) + salt)
+        let streams=db.list_streams(session_id)?;
+        let mut auths=Vec::new();let mut cracked=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=5432&&pb!=5432{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            let server_dir=if pa==5432{0}else{1};
+            let mut user=String::new();let mut salt=Vec::new();let mut md5resp=String::new();
+            for (dir,data) in merge_direction_chunks(&chunks){
+                if dir==server_dir{
+                    // scan R auth messages: type byte 'R' + len + int32 authcode(5=md5) + salt4
+                    let mut pos=0usize;
+                    while pos+9<=data.len(){
+                        if data[pos]==b'R'{
+                            let len=u32::from_be_bytes([data[pos+1],data[pos+2],data[pos+3],data[pos+4]]) as usize;
+                            if len>=12&&len<=32&&pos+1+len<=data.len()&&data[pos+5..pos+9]==[0,0,0,5]{
+                                salt=data[pos+9..pos+13].to_vec();
+                                pos+=1+len;continue
+                            }
+                            pos+=1;
+                        }else{pos+=1}
+                    }
+                }else{
+                    // startup message: len + protocol + key\0value\0 (no type byte)
+                    if user.is_empty(){
+                        if let Some(up)=data.windows(5).position(|w|w==b"user\0"){
+                            let rest=&data[up+5..];
+                            let end=rest.iter().position(|x|*x==0).unwrap_or(rest.len());
+                            user=String::from_utf8_lossy(&rest[..end]).to_string();
+                        }
+                    }
+                    // password message 'p' + len + md5hash
+                    let mut pos=0usize;
+                    while pos+40<=data.len(){
+                        if data[pos]==b'p'{
+                            let len=u32::from_be_bytes([data[pos+1],data[pos+2],data[pos+3],data[pos+4]]) as usize;
+                            if len>=8&&len<=41&&pos+1+len<=data.len(){
+                                let body=&data[pos+5..pos+1+len];
+                                if body.starts_with(b"md5")&&body.len()>=35{
+                                    md5resp=String::from_utf8_lossy(&body[3..35]).to_string();
+                                    pos+=1+len;continue
+                                }
+                            }
+                            pos+=1;
+                        }else{pos+=1}
+                    }
+                }
+            }
+            if salt.len()>=4&&md5resp.len()==32&&!user.is_empty(){
+                auths.push(json!({"stream_id":sid,"user":user}));
+                let mut wordlist:Vec<String>=["postgres","password","123456","admin","test","secret","password123","postgres123","12345678"].iter().map(|x|x.to_string()).collect();
+                wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                for pw in &wordlist{
+                    let inner=hex::encode(md5::compute(format!("{pw}{user}").as_bytes()).0);
+                    let mut outer_in=inner.into_bytes();
+                    outer_in.extend_from_slice(&salt[..4]);
+                    let outer=hex::encode(md5::compute(&outer_in).0);
+                    if outer==md5resp{
+                        cracked.push(json!({"stream_id":sid,"user":user,"password":pw}));
+                        break
+                    }
+                }
+            }
+        }}
+        Ok(result("pgsql_crack",json!({"md5_auths":auths.len(),"cracked":cracked.len()}),json!({"auths":auths,"cracked_passwords":cracked,"note":"PostgreSQL md5 认证爆破;scram-sha-256 线索提取未实现"})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
