@@ -463,6 +463,14 @@ mod tests{
         assert_eq!(sid,session_id);
         assert_eq!(&out[..plaintext.len()],plaintext);
     }
+
+    #[test]
+    fn wpa_pmkid_matches_reference(){
+        let pmk=wpa_pmk("password","testssid");
+        let aa=hex::decode("001122334455").unwrap();
+        let sa=hex::decode("66778899aabb").unwrap();
+        assert_eq!(hex::encode(wpa_pmkid(&pmk,&aa,&sa)),"ea8ff7bfe87ae3478684af5df127f2a6");
+    }
 }
 
 // WPA/WPA2 offline cracking primitives
@@ -573,6 +581,13 @@ fn hmac_sha1(key:&[u8],data:&[u8])->Vec<u8>{
     let mut m=<Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("hmac");
     m.update(data);
     m.finalize().into_bytes().to_vec()
+}
+
+pub fn wpa_pmkid(pmk:&[u8;32],aa:&[u8],sa:&[u8])->[u8;16]{
+    let mut data=b"PMK Name".to_vec();
+    data.extend_from_slice(aa);
+    data.extend_from_slice(sa);
+    hmac_sha1(pmk,&data)[..16].try_into().unwrap_or([0;16])
 }
 
 pub fn wpa_ptk(pmk:&[u8;32],aa:&[u8],sa:&[u8],anonce:&[u8],snonce:&[u8])->Vec<u8>{

@@ -575,9 +575,57 @@ impl PcapAnalyzer for KerberosAnalyzer{
 }
 
 
+fn pmkids_from_rsn_ie(data:&[u8])->Vec<Vec<u8>>{
+    let mut out=Vec::new();
+    if data.len()<20||data[0]!=0x30{return out}
+    let end=(2+data[1] as usize).min(data.len());
+    let body=&data[2..end];
+    if body.len()<18{return out}
+    let mut pos=2+4;
+    if body.len()<pos+2{return out}
+    let pair_count=u16::from_le_bytes([body[pos],body[pos+1]]) as usize;pos+=2+4*pair_count;
+    if body.len()<pos+2{return out}
+    let akm_count=u16::from_le_bytes([body[pos],body[pos+1]]) as usize;pos+=2+4*akm_count;
+    if body.len()<pos+4{return out}
+    pos+=2;
+    let pmkid_count=u16::from_le_bytes([body[pos],body[pos+1]]) as usize;pos+=2;
+    for _ in 0..pmkid_count{
+        if body.len()<pos+16{break}
+        out.push(body[pos..pos+16].to_vec());pos+=16;
+    }
+    out
+}
+
+fn pmkids_from_key_data(data:&[u8])->Vec<Vec<u8>>{
+    let mut out=pmkids_from_rsn_ie(data);
+    for pos in 0..data.len().saturating_sub(21){
+        if data[pos..pos+6]==[0xdd,0x14,0x00,0x0f,0xac,0x04]{
+            out.push(data[pos+6..pos+22].to_vec());
+        }
+    }
+    out.sort();out.dedup();out
+}
+
+fn assoc_frame_info(frame:&[u8])->(Option<String>,Vec<Vec<u8>>){
+    let mut pmkids=Vec::new();let mut ssid=None;
+    if frame.len()<24{return (ssid,pmkids)}
+    let fc=u16::from_le_bytes([frame[0],frame[1]]);
+    if (fc>>2)&3!=0{return (ssid,pmkids)}
+    let subtype=(fc>>4)&15;
+    let mut pos=match subtype{0=>28,1=>30,2=>34,_=>return (ssid,pmkids)};
+    while pos+2<=frame.len(){
+        let tag=frame[pos];let len=frame[pos+1] as usize;
+        if pos+2+len>frame.len(){break}
+        if tag==0{ssid=Some(String::from_utf8_lossy(&frame[pos+2..pos+2+len]).to_string())}
+        if tag==0x30{pmkids.extend(pmkids_from_rsn_ie(&frame[pos..pos+2+len]))}
+        pos+=2+len;
+    }
+    pmkids.sort();pmkids.dedup();(ssid,pmkids)
+}
+
 pub struct WiFiAnalyzer;
 impl PcapAnalyzer for WiFiAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴、WPA 四次握手识别、弱口令首轮爆破和 CCMP/TKIP 自动解密",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"wifi",name:"WiFi",group:AnalyzerGroup::IcsIot,description:"802.11 beacon/probe SSID、BSSID、deauth 风暴、WPA 四次握手/PMKID 识别、弱口令首轮爆破、hashcat 22000 证据和 CCMP/TKIP 自动解密",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,protocol,src,dst,summary_json,payload FROM packets WHERE session_id=?1 AND protocol IN ('wlan_mgmt','wlan_data','eapol','wlan') ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -585,20 +633,29 @@ impl PcapAnalyzer for WiFiAnalyzer{
         let mut handshakes=std::collections::BTreeMap::<String,serde_json::Value>::new();let mut total=0u64;
         let mut eapol_payloads=Vec::<(i64,Vec<u8>)>::new();
         let mut data_payloads=Vec::<(i64,Vec<u8>)>::new();
+        struct PmkidHit{pn:i64,src:String,dst:String,ap:String,client:String,pmkid:Vec<u8>}
+        let mut pmkid_hits=Vec::<PmkidHit>::new();
         for r in rows{
             let (pn,proto,src,dst,sumtxt,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             total+=1;let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
             if proto=="eapol"{eapol_payloads.push((pn,payload.clone()))}
             if proto=="wlan_data"&&data_payloads.len()<4000{data_payloads.push((pn,payload.clone()))}
             if proto=="wlan_mgmt"{
+                let (assoc_ssid,assoc_pmkids)=assoc_frame_info(&payload);
+                let fc=u16::from_le_bytes([payload[0],payload[1]]);let subtype=(fc>>4)&15;
+                let assoc_bssid=match subtype{0|2=>dst.clone(),1=>src.clone(),_=>None};
+                if !assoc_pmkids.is_empty(){
+                    let (ap,client)=if subtype==1{(src.clone().unwrap_or_default(),dst.clone().unwrap_or_default())}else{(dst.clone().unwrap_or_default(),src.clone().unwrap_or_default())};
+                    for pmkid in assoc_pmkids{pmkid_hits.push(PmkidHit{pn,src:src.clone().unwrap_or_default(),dst:dst.clone().unwrap_or_default(),ap:ap.clone(),client:client.clone(),pmkid})}
+                }
                 let mt=sum["mgmt_type"].as_str().unwrap_or("other");*mgmt_counts.entry(mt.into()).or_insert(0)+=1;
                 if mt=="deauth"{deauth+=1}
                 if mt=="disassoc"{disassoc+=1}
-                if let Some(ssid)=sum["ssid"].as_str(){
+                if let Some(ssid)=sum["ssid"].as_str().or(assoc_ssid.as_deref()){
                     if !ssid.is_empty(){
                         let e=ssids.entry(ssid.to_string()).or_insert_with(||json!({"ssid":ssid,"bssids":[],"channels":[],"frames":0}));
                         e["frames"]=json!(e["frames"].as_u64().unwrap_or(0)+1);
-                        if let Some(b)=sum["bssid"].as_str(){let arr=e["bssids"].as_array().cloned().unwrap_or_default();if !arr.iter().any(|x|x.as_str()==Some(b)){let mut v=arr;v.push(json!(b));e["bssids"]=json!(v)}}
+                        if let Some(b)=sum["bssid"].as_str().or(assoc_bssid.as_deref()){let arr=e["bssids"].as_array().cloned().unwrap_or_default();if !arr.iter().any(|x|x.as_str()==Some(b)){let mut v=arr;v.push(json!(b));e["bssids"]=json!(v)}}
                         if let Some(c)=sum["channel"].as_u64(){let arr=e["channels"].as_array().cloned().unwrap_or_default();if !arr.iter().any(|x|x.as_u64()==Some(c)){let mut v=arr;v.push(json!(c));e["channels"]=json!(v)}}
                     }
                 }
@@ -621,9 +678,28 @@ impl PcapAnalyzer for WiFiAnalyzer{
             let crackable=msgs.contains(&1)&&msgs.contains(&2);
             hs_out.push(json!({"pair":pair,"messages":msgs,"crackable_m1_m2":crackable,"frame_count":e["frames"].as_array().map(|x|x.len()).unwrap_or(0)}));
         }
+        // Small offline first-pass dictionary.  This intentionally is not a full
+        // rockyou clone; it covers common WPA training/CTF passwords and leaves
+        // larger offline cracking to hashcat/aircrack workflows.
+        let weak=[
+            "Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000",
+            "password123","qwertyuiop","football","baseball","welcome1","monkey","dragon","master","sunshine","princess","starwars","superman","batman","mickeymouse",
+            "charlie","donald","jordan","michael","freedom","whatever","trustno1","killer","ninja","mustang","chelsea","liverpool","arsenal","winter","summer","spring","autumn",
+            "chicken","pepper","ginger","muffin","cookie","pokemon","digimon","naruto","spongebob","linksys","netgear","wireless","internet","homewifi","wifi1234",
+            "0123456789","12345678910","0987654321","qazwsxedc","zxcvbnm","asdfghjkl"
+        ];
+        let mut ssid_by_bssid=std::collections::BTreeMap::<String,String>::new();
+        for e in ssids.values(){
+            if let (Some(ssid),Some(arr))=(e["ssid"].as_str(),e["bssids"].as_array()){
+                for b in arr{if let Some(bstr)=b.as_str(){ssid_by_bssid.insert(bstr.to_string(),ssid.to_string());}}
+            }
+        }
+        let macb=|s:&str|->Vec<u8>{s.split(':').filter_map(|h|u8::from_str_radix(h,16).ok()).collect()};
+        let mut pmkid_evidence=Vec::new();
+        let mut pmkid_cracks=Vec::new();
         // auto WPA decrypt: weak-password crack + frame decryption, decrypted blob stored as artifact for the post-pass flag scan
         let mut wpa_auto=serde_json::Value::Null;
-        if !eapol_payloads.is_empty()&&!data_payloads.is_empty(){
+        if !eapol_payloads.is_empty(){
             struct Hs{pn:i64,src:String,dst:String,keyinfo:u16,replay:u64,nonce:Vec<u8>,mic:Vec<u8>,eapol:Vec<u8>}
             let mut m1s=Vec::new();let mut m2s=Vec::new();
             let macstr=|b:&[u8]|->String{b.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join(":")};
@@ -644,28 +720,18 @@ impl PcapAnalyzer for WiFiAnalyzer{
                 let mic=frame[base+81..base+97].to_vec();
                 let elen=4+u16::from_be_bytes([frame[base+2],frame[base+3]]) as usize;
                 let end=(base+elen).min(frame.len());
+                let kdlen=u16::from_be_bytes([frame[base+97],frame[base+98]]) as usize;
+                let kd_end=(base+99+kdlen).min(end);
+                if base+99<kd_end{
+                    for pmkid in pmkids_from_key_data(&frame[base+99..kd_end]){
+                        pmkid_hits.push(PmkidHit{pn:*pn,src:macstr(&frame[10..16]),dst:macstr(&frame[4..10]),ap:macstr(&frame[10..16]),client:macstr(&frame[4..10]),pmkid});
+                    }
+                }
                 let hs=Hs{pn:*pn,src:macstr(&frame[10..16]),dst:macstr(&frame[4..10]),keyinfo,replay,nonce,mic,eapol:frame[base..end].to_vec()};
                 let ack=keyinfo&0x0080!=0;let mic_set=keyinfo&0x0100!=0;
                 let nz=hs.nonce.iter().all(|b|*b==0);
                 if ack&&!mic_set{m1s.push(hs)}else if !ack&&mic_set&&!nz{m2s.push(hs)}
             }
-            // Small offline first-pass dictionary.  This intentionally is not a full
-            // rockyou clone; it covers common WPA training/CTF passwords and leaves
-            // larger offline cracking to hashcat/aircrack workflows.
-            let weak=[
-                "Induction","12345678","password","1234567890","qwerty123","letmein123","iloveyou","admin123","wifipassword","passphrase","123456789","00000000",
-                "password123","qwertyuiop","football","baseball","welcome1","monkey","dragon","master","sunshine","princess","starwars","superman","batman","mickeymouse",
-                "charlie","donald","jordan","michael","freedom","whatever","trustno1","killer","ninja","mustang","chelsea","liverpool","arsenal","winter","summer","spring","autumn",
-                "chicken","pepper","ginger","muffin","cookie","pokemon","digimon","naruto","spongebob","linksys","netgear","wireless","internet","homewifi","wifi1234",
-                "0123456789","12345678910","0987654321","qazwsxedc","zxcvbnm","asdfghjkl"
-            ];
-            let mut ssid_by_bssid=std::collections::BTreeMap::<String,String>::new();
-            for e in ssids.values(){
-                if let (Some(ssid),Some(arr))=(e["ssid"].as_str(),e["bssids"].as_array()){
-                    for b in arr{if let Some(bstr)=b.as_str(){ssid_by_bssid.insert(bstr.to_string(),ssid.to_string());}}
-                }
-            }
-            let macb=|s:&str|->Vec<u8>{s.split(':').filter_map(|h|u8::from_str_radix(h,16).ok()).collect()};
             let flagre=regex::bytes::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
             'outer: for m2 in &m2s{
                 let m1=m1s.iter().find(|m1|m1.replay==m2.replay&&(m1.src==m2.dst||m1.dst==m2.dst)).or_else(||m1s.iter().find(|m1|m1.src==m2.dst||m1.dst==m2.dst));
@@ -700,7 +766,27 @@ impl PcapAnalyzer for WiFiAnalyzer{
                 }
             }
         }
-                Ok(result("wifi",json!({"wlan_packets":total,"ssids":ssids.len(),"handshake_pairs":hs_out.len(),"deauth":deauth,"wpa_auto_decrypted":wpa_auto["decrypted_frames"].as_u64().unwrap_or(0)}),json!({"ssids":ssids.values().collect::<Vec<_>>() ,"mgmt_counts":mgmt_counts,"deauth":deauth,"disassoc":disassoc,"wpa_handshakes":hs_out,"wpa_auto":wpa_auto,"note":"有 M1+M2 的握手可用 hashcat 22000/2500 格式离线爆破，转换需外部工具"})))
+        pmkid_hits.sort_by(|a,b|a.pmkid.cmp(&b.pmkid).then_with(||a.ap.cmp(&b.ap)).then_with(||a.client.cmp(&b.client)).then_with(||a.pn.cmp(&b.pn)));
+        pmkid_hits.dedup_by(|a,b|a.pmkid==b.pmkid&&a.ap==b.ap&&a.client==b.client);
+        for hit in &pmkid_hits{
+            let essid=ssid_by_bssid.get(&hit.ap).cloned().or_else(||ssids.keys().next().cloned()).unwrap_or_default();
+            pmkid_evidence.push(json!({"packet":hit.pn,"src":hit.src,"dst":hit.dst,"ap":hit.ap,"client":hit.client,"pmkid":hex::encode(&hit.pmkid),"hashcat_22000":format!("WPA*01*{}*{}*{}*{}***",hex::encode(&hit.pmkid),hit.ap.replace(":",""),hit.client.replace(":",""),hex::encode(essid.as_bytes()))}));
+        }
+        for hit in &pmkid_hits{
+            let pmkid:&[u8]=&hit.pmkid;
+            'orientation: for (ap,client) in [(&hit.ap,&hit.client),(&hit.client,&hit.ap)]{
+                let aa=macb(ap);let sa=macb(client);
+                if aa.len()!=6||sa.len()!=6{continue}
+                let Some(essid)=ssid_by_bssid.get(ap).cloned().or_else(||ssids.keys().next().cloned()) else{continue};
+                for pw in &weak{
+                    if ls_crypto::wpa_pmkid(&ls_crypto::wpa_pmk(pw,&essid),&aa,&sa).as_slice()==pmkid{
+                        pmkid_cracks.push(json!({"packet":hit.pn,"ap":ap,"client":client,"essid":essid,"cracked_password":pw,"hashcat_22000":format!("WPA*01*{}*{}*{}*{}***",hex::encode(pmkid),ap.replace(":",""),client.replace(":",""),hex::encode(essid.as_bytes()))}));
+                        break 'orientation;
+                    }
+                }
+            }
+        }
+        Ok(result("wifi",json!({"wlan_packets":total,"ssids":ssids.len(),"handshake_pairs":hs_out.len(),"deauth":deauth,"pmkid_count":pmkid_hits.len(),"pmkid_cracked":pmkid_cracks.len(),"wpa_auto_decrypted":wpa_auto["decrypted_frames"].as_u64().unwrap_or(0)}),json!({"ssids":ssids.values().collect::<Vec<_>>() ,"mgmt_counts":mgmt_counts,"deauth":deauth,"disassoc":disassoc,"wpa_handshakes":hs_out,"pmkids":pmkid_evidence,"pmkid_cracks":pmkid_cracks,"wpa_auto":wpa_auto,"note":"PMKID/WPA M1+M2 弱口令先自动爆破；完整爆破可用 hashcat 22000/2500/16800 格式离线继续"})))
     }
 }
 
