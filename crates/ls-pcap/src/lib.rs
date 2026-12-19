@@ -8,9 +8,37 @@ pub struct CaptureData {
 }
 
 pub fn parse_capture(path: &std::path::Path) -> Result<CaptureData> {
-    let data = std::fs::read(path)?;
+    let mut data = std::fs::read(path)?;
     if data.len() < 4 {
         return Err(CoreError::Parse("file too small".into()));
+    }
+    // CTF challenges often distribute gzipped captures; decompress transparently.
+    if data.starts_with(&[0x1f,0x8b]){
+        use std::io::Read;
+        let mut out=Vec::new();
+        let mut dec=flate2::read::MultiGzDecoder::new(&data[..]);
+        if dec.read_to_end(&mut out).is_ok()&&out.len()>=4{data=out}
+    }
+    // Repaired/concatenated captures sometimes carry prepended garbage before
+    // the real pcap/pcapng magic; accept a small leading offset.
+    if !data.starts_with(&[0x0a,0x0d,0x0d,0x0a])&&!matches!(&data[0..4],[0xd4,0xc3,0xb2,0xa1]|[0xa1,0xb2,0xc3,0xd4]|[0x4d,0x3c,0xb2,0xa1]|[0xa1,0xb2,0x3c,0x4d])&&!data.starts_with(b"btsnoop\0"){
+        let scan=data.len().min(8192);
+        let mut found=None::<usize>;
+        for magic in [&[0x0a,0x0d,0x0d,0x0a][..],&[0xd4,0xc3,0xb2,0xa1][..],&[0xa1,0xb2,0xc3,0xd4][..]]{
+            if let Some(pos)=data[..scan].windows(4).position(|w|w==magic){
+                // Plausibility gate: classic pcap magic must be followed by
+                // version 2.x in the matching byte order, pcapng by a sane
+                // section-header block length. This keeps binary formats that
+                // merely contain the magic bytes (pklg, btsnoop) untouched.
+                let plausible=if magic[0]==0x0a{
+                    pos+8<=data.len()&&{let bl=u32::from_le_bytes([data[pos+4],data[pos+5],data[pos+6],data[pos+7]]);(28..=65536).contains(&bl)}
+                }else{
+                    pos+8<=data.len()&&data[pos+4]==2&&data[pos+5]==0
+                };
+                if plausible&&pos>0&&pos<4096{found=Some(pos);break}
+            }
+        }
+        if let Some(pos)=found{data=data[pos..].to_vec()}
     }
     if data.starts_with(&[0x0a, 0x0d, 0x0d, 0x0a]) {
         parse_pcapng(&data)

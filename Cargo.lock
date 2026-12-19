@@ -4142,6 +4142,7 @@ dependencies = [
 name = "ls-pcap"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ls-core",
  "serde",
  "serde_json",
