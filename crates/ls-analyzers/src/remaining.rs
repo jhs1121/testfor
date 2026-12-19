@@ -537,10 +537,60 @@ impl PcapAnalyzer for BluetoothAnalyzer{
 #[derive(Clone,Debug)]
 struct MouseMoveEvent{buttons:u8,dx:i32,dy:i32}
 
+fn le_i16_at(data:&[u8],pos:usize)->i32{
+    i16::from_le_bytes([data[pos],data[pos+1]]) as i32
+}
+
+fn le_u16_at(data:&[u8],pos:usize)->i32{
+    u16::from_le_bytes([data[pos],data[pos+1]]) as i32
+}
+
+fn absolute_mouse_events(rows:Vec<(u8,i32,i32)>)->Vec<MouseMoveEvent>{
+    let mut out=Vec::new();let mut prev=None::<(i32,i32)>;
+    for (buttons,x,y) in rows{
+        let (dx,dy)=if let Some((px,py))=prev{(x-px,y-py)}else{(0,0)};
+        if dx!=0||dy!=0||out.is_empty(){out.push(MouseMoveEvent{buttons,dx,dy});}
+        prev=Some((x,y));
+    }
+    out
+}
+
+fn mouse_events_equal(a:&[MouseMoveEvent],b:&[MouseMoveEvent])->bool{
+    a.len()==b.len()&&a.iter().zip(b.iter()).all(|(x,y)|x.buttons==y.buttons&&x.dx==y.dx&&x.dy==y.dy)
+}
+
+fn push_mouse_interpretation(out:&mut Vec<(&'static str,Vec<MouseMoveEvent>)>,name:&'static str,events:Vec<MouseMoveEvent>){
+    if events.len()>=8&&!out.iter().any(|(_,old)|mouse_events_equal(old,&events)){out.push((name,events))}
+}
+
+fn absolute_positions_plausible(rows:&[(u8,i32,i32)])->bool{
+    if rows.len()<8{return false}
+    // Signed i16 relative reports reinterpreted as unsigned absolute positions
+    // produce a characteristic bimodal cloud near zero and 65535. True tablet
+    // coordinates may be high, but they do not normally alternate between the
+    // two ends of the u16 range from sample to sample.
+    for axis in 0..2{
+        let (mut low,mut high)=(0usize,0usize);
+        for row in rows{
+            let v=if axis==0{row.1}else{row.2};
+            if v<8192{low+=1}
+            if v>=32768{high+=1}
+        }
+        if high*20>rows.len()&&low*2>rows.len(){return false}
+    }
+    true
+}
+
 fn mouse_stream_interpretations(reports:&[(i64,Vec<u8>)])->Vec<(&'static str,Vec<MouseMoveEvent>)>{
     let mut boot=Vec::new();let mut rid=Vec::new();
+    let mut wide=Vec::new();let mut rid_wide=Vec::new();
+    let mut abs_rows=Vec::new();let mut rid_abs_rows=Vec::new();
     let mut boot_valid=0usize;let mut boot_total=0usize;
     let mut rid_valid=0usize;let mut rid_total=0usize;
+    let mut wide_total=0usize;let mut wide_valid=0usize;
+    let mut rid_wide_total=0usize;let mut rid_wide_valid=0usize;
+    let mut abs_total=0usize;let mut abs_valid=0usize;
+    let mut rid_abs_total=0usize;let mut rid_abs_valid=0usize;
     let mut first_values=std::collections::BTreeSet::new();
     for (_pn,p) in reports{
         if p.len()<3||p.len()>12{continue}
@@ -555,6 +605,20 @@ fn mouse_stream_interpretations(reports:&[(i64,Vec<u8>)])->Vec<(&'static str,Vec
                 rid.push(MouseMoveEvent{buttons:p[1],dx:p[2] as i8 as i32,dy:p[3] as i8 as i32});
             }
         }
+        if p.len()>=5{
+            wide_total+=1;if p[0]<=0x0f{wide_valid+=1}
+            let dx=le_i16_at(p,1);let dy=le_i16_at(p,3);
+            if dx!=0||dy!=0||p[0]!=0{wide.push(MouseMoveEvent{buttons:p[0],dx,dy});}
+            abs_total+=1;if p[0]<=0x0f{abs_valid+=1}
+            abs_rows.push((p[0],le_u16_at(p,1),le_u16_at(p,3)));
+        }
+        if p.len()>=6{
+            rid_wide_total+=1;if p[1]<=0x0f{rid_wide_valid+=1}
+            let dx=le_i16_at(p,2);let dy=le_i16_at(p,4);
+            if dx!=0||dy!=0||p[1]!=0{rid_wide.push(MouseMoveEvent{buttons:p[1],dx,dy});}
+            rid_abs_total+=1;if p[1]<=0x0f{rid_abs_valid+=1}
+            rid_abs_rows.push((p[1],le_u16_at(p,2),le_u16_at(p,4)));
+        }
     }
     let frac=|a:usize,b:usize|if b==0{0.0}else{a as f64/b as f64};
     let boot_button=frac(boot_valid,boot_total);let rid_button=frac(rid_valid,rid_total);
@@ -566,11 +630,19 @@ fn mouse_stream_interpretations(reports:&[(i64,Vec<u8>)])->Vec<(&'static str,Vec
     let prefer_rid=constant_id&&constant_value!=1&&rid_button>=0.9;
     if boot.len()>=8&&boot_button>=0.75&&!prefer_rid{out.push(("boot",boot))}
     // Report-ID layouts put a constant small report number before the button
-    // byte.  When that is ambiguous with a boot mouse, retain both candidates;
-    // the rendered artifacts are cheap and the wrong one is usually visibly noise.
-    if rid.len()>=8&&rid_button>=0.75&&(constant_id||rid_button>boot_button+0.15)&&!out.iter().any(|(_,v)|v.len()==rid.len()&&v.iter().zip(rid.iter()).all(|(a,b)|a.buttons==b.buttons&&a.dx==b.dx&&a.dy==b.dy)){
-        out.push(("report_id",rid));
+    // byte.  When ambiguous with a boot mouse, retain both candidates; the
+    // rendered artifacts are cheap and the wrong one is usually visibly noise.
+    if rid.len()>=8&&rid_button>=0.75&&(constant_id||rid_button>boot_button+0.15){
+        push_mouse_interpretation(&mut out,"report_id",rid);
     }
+    // High-resolution mice and many graphical tablets use 16-bit little-endian
+    // relative X/Y rather than boot-protocol i8 deltas. Tablets/digitizers
+    // instead carry absolute u16 coordinates; convert positions back into
+    // deltas so the same renderer can reconstruct them up to translation.
+    if frac(wide_valid,wide_total)>=0.75{push_mouse_interpretation(&mut out,"wide_i16",wide)}
+    if frac(abs_valid,abs_total)>=0.75&&absolute_positions_plausible(&abs_rows){push_mouse_interpretation(&mut out,"absolute_u16",absolute_mouse_events(abs_rows))}
+    if constant_id&&frac(rid_wide_valid,rid_wide_total)>=0.75{push_mouse_interpretation(&mut out,"report_id_wide_i16",rid_wide)}
+    if constant_id&&frac(rid_abs_valid,rid_abs_total)>=0.75&&absolute_positions_plausible(&rid_abs_rows){push_mouse_interpretation(&mut out,"report_id_absolute_u16",absolute_mouse_events(rid_abs_rows))}
     out
 }
 
@@ -883,15 +955,17 @@ impl PcapAnalyzer for UsbAnalyzer{
             if let serde_json::Value::Object(m)=&extra{if !m.is_empty(){detail["analysis"]=extra}}
             Ok(result(self.id,json!({"key_events":detail["events"].as_array().map(|x|x.len()).unwrap_or(0),"decoded_len":detail["decoded_keys"].as_str().map(|x|x.len()).unwrap_or(0),"flags":detail["analysis"]["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),detail))
         }else{
-            let mut trace_images=Vec::new();let mut seen_png=std::collections::BTreeSet::new();
+            let mut trace_images=Vec::new();let mut seen_png=std::collections::BTreeSet::new();let mut layout_debug=Vec::new();
             use sha2::Digest;
             for ((bus,device,endpoint),reports) in (if self.id=="usb_mouse"{mouse_raw}else{Default::default()}){
-                for (layout,events) in mouse_stream_interpretations(&reports){
+                let interpretations=mouse_stream_interpretations(&reports);
+                layout_debug.push(json!({"bus":bus,"device":device,"endpoint":endpoint,"reports":reports.len(),"layouts":interpretations.iter().map(|(layout,events)|json!({"layout":layout,"events":events.len(),"first_events":events.iter().take(8).map(|e|json!({"buttons":e.buttons,"dx":e.dx,"dy":e.dy})).collect::<Vec<_>>() })).collect::<Vec<_>>() }));
+                for (layout,events) in interpretations{
                     for trace_mode in [MouseTraceMode::Pen,MouseTraceMode::Continuous]{
                         for flip_y in [false,true]{
                             let Some((png,width,height,ink))=render_mouse_trace(&events,trace_mode,flip_y)else{continue};
                             let sha=hex::encode(sha2::Sha256::digest(&png));
-                            if !seen_png.insert(sha.clone()){continue}
+                            if !seen_png.insert(format!("{layout}:{sha}")){continue}
                             let mode=if trace_mode==MouseTraceMode::Pen{"pen"}else{"continuous"};
                             let orient=if flip_y{"yflip"}else{"normal"};
                             let name=format!("usb_mouse_trace_b{bus}_d{device}_e{endpoint:x}_{layout}_{mode}_{orient}.png");
@@ -901,7 +975,7 @@ impl PcapAnalyzer for UsbAnalyzer{
                     }
                 }
             }
-            Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks,"trace_images":trace_images.len()}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"trace_images":trace_images,"note":"boot/report-id 鼠标报告 dx/dy/buttons；左键按下轨迹和无按键连续移动轨迹都会重建为 PNG（含 y 轴翻转变体）"})))
+            Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks,"trace_images":trace_images.len()}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"trace_images":trace_images,"layout_debug":layout_debug,"note":"boot/report-id 鼠标报告 dx/dy/buttons；左键按下轨迹和无按键连续移动轨迹都会重建为 PNG（含 y 轴翻转变体）"})))
         }
     }
 }
@@ -2723,6 +2797,27 @@ mod usb_mass_storage_tests {
         assert!(w>=16&&h>=12&&ink>=24);
         let img=image::load_from_memory(&png).expect("png").to_luma8();
         assert!(img.as_raw().iter().any(|x|*x==0));
+    }
+
+    #[test]
+    fn infers_wide_and_absolute_mouse_layouts() {
+        let wide_reports=(0..12).map(|i|(i as i64,vec![1u8,0x2c,0x01,0x38,0xff])).collect::<Vec<_>>();
+        let wide_layouts=mouse_stream_interpretations(&wide_reports);
+        let wide=wide_layouts.iter().find(|x|x.0=="wide_i16").expect("wide layout");
+        assert!(wide.1.iter().any(|e|e.dx==300&&e.dy==-200));
+
+        let positions=[(100,100),(110,100),(110,120),(130,120),(130,100),(100,100),(110,100),(110,120),(130,120),(130,100)];
+        let abs_reports=positions.iter().enumerate().map(|(i,(x,y))|(i as i64,vec![1u8,*x as u8,0,(*y as u16).to_le_bytes()[0],(*y as u16).to_le_bytes()[1]])).collect::<Vec<_>>();
+        let abs_layouts=mouse_stream_interpretations(&abs_reports);
+        let abs=abs_layouts.iter().find(|x|x.0=="absolute_u16").expect("absolute layout");
+        assert!(abs.1.iter().any(|e|e.dx==10&&e.dy==0));
+        assert!(abs.1.iter().any(|e|e.dx==0&&e.dy==20));
+        let (png,_w,_h,ink)=render_mouse_trace(&abs.1,MouseTraceMode::Pen,false).expect("absolute png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n")&&ink>=24);
+
+        let rid_abs_reports=positions.iter().enumerate().map(|(i,(x,y))|(i as i64,vec![2u8,1,*x as u8,0,(*y as u16).to_le_bytes()[0],(*y as u16).to_le_bytes()[1]])).collect::<Vec<_>>();
+        let rid_abs_layouts=mouse_stream_interpretations(&rid_abs_reports);
+        assert!(rid_abs_layouts.iter().any(|x|x.0=="report_id_absolute_u16"));
     }
 
     #[test]
