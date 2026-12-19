@@ -21,6 +21,15 @@ async fn real_main() -> ls_core::Result<()> {
         println!("{}",serde_json::to_string_pretty(&result).unwrap());
         return Ok(());
     }
+    if command == "download-ocr-model" || command == "--download-ocr-model" {
+        let dir=args.next().map(std::path::PathBuf::from).unwrap_or_else(||{
+            let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(||std::path::PathBuf::from("."));
+            home.join(".local/share/lovelyspark-clone/ocrs")
+        });
+        let result=ls_ops::invoke_operation("download_ocr_model",json!({"dir":dir}))?;
+        println!("{}",serde_json::to_string_pretty(&result).unwrap());
+        return Ok(());
+    }
     if command == "--catalog" {
         let implemented = ls_analyzers::implemented_analyzer_ids();
         let catalog = ls_analyzers::analyzer_catalog().into_iter().map(|e| json!({

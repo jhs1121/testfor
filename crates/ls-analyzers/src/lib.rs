@@ -10,6 +10,7 @@ mod protocols;
 mod rdpclip;
 mod remaining;
 mod gtp;
+mod ocr;
 mod phporacle;
 mod srtp;
 mod tls13;
@@ -108,6 +109,8 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                     let mut seen=flags.data["flags"].as_array().map(|a|a.iter().filter_map(|x|x["value"].as_str().map(|s|s.to_string())).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
                     let mut arr=flags.data["flags"].as_array().cloned().unwrap_or_default();
                     let mut rowidx=0usize;
+                    let mut ocr_done=0usize;
+                    let mut ocr_seen=std::collections::BTreeSet::<String>::new();
                     while rowidx<rows.len(){
                         let (name,data)=rows[rowidx].clone();rowidx+=1;
                         let ext4_magic=data.get(1080..1082)==Some(&[0x53,0xef][..]);let iso_magic=data.get(32769..32774)==Some(b"CD001");let udf_magic=crate::remaining::is_udf_image(&data);let diskish=data.len()>=512&&data.len()<=64*1024*1024&&(data.get(3..11)==Some(b"EXFAT   ")||data.get(3..11)==Some(b"NTFS    ")||ext4_magic||iso_magic||udf_magic||(data[510]==0x55&&data[511]==0xaa));
@@ -124,6 +127,34 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                     let complete=captured_size as u64>=size;
                                     if db.store_file_artifact(session_id,"disk_image_file",&outname,None,&fdata,json!({"source_artifact":name,"name":fname,"filesystem":fs,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).is_ok()&&rows.len()<800{
                                         rows.push((outname,fdata));
+                                    }
+                                }
+                            }
+                        }
+                        let imageish=data.starts_with(b"\x89PNG\r\n\x1a\n")||data.starts_with(b"\xff\xd8\xff")||data.starts_with(b"BM");
+                        if imageish&&ocr_done<24{
+                            use sha2::Digest;
+                            let sha=hex::encode(sha2::Sha256::digest(&data));
+                            if ocr_seen.insert(sha){
+                                ocr_done+=1;
+                                if let Some(ocr)=crate::ocr::ocr_image(&data){
+                                    let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name).chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(56).collect::<String>();
+                                    let prefer_lowercase=!ocr.engines.iter().any(|x|x=="tesseract");
+                                    let repaired=crate::ocr::repaired_flag_lines_with_case_preference(&ocr.primary_text,prefer_lowercase);
+                                    let mut text=ocr.text.clone();
+                                    if !repaired.is_empty(){
+                                        text.push_str("\n[repaired_flag_candidates]\n");
+                                        text.push_str(&repaired.join("\n"));
+                                        text.push('\n');
+                                    }
+                                    let mut scan_text=crate::ocr::normalize_spaced_braces(&ocr.primary_text);
+                                    if !repaired.is_empty(){
+                                        scan_text.push('\n');
+                                        scan_text.push_str(&repaired.join("\n"));
+                                    }
+                                    let outname=format!("image_ocr_{stem}.txt");
+                                    if db.store_file_artifact(session_id,"image_ocr",&outname,Some("text/plain"),text.as_bytes(),json!({"source_artifact":name,"engines":ocr.engines,"repaired_candidates":repaired,"note":"offline OCR text; repaired candidates normalize OCR brace/underscore spacing errors"})).is_ok()&&rows.len()<800{
+                                        rows.push((outname,scan_text.into_bytes()));
                                     }
                                 }
                             }

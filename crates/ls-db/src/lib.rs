@@ -369,6 +369,7 @@ CREATE TABLE IF NOT EXISTS settings(
                     Some((head,n))
                 });
                 let is_wav=head.as_ref().map(|(h,n)|*n>=12&&&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
+                let is_image=head.as_ref().map(|(h,n)|*n>=3&&(((*n>=8&&&h[..8]==b"\x89PNG\r\n\x1a\n")||&h[..3]==b"\xff\xd8\xff")||(*n>=2&&&h[..2]==b"BM"))).unwrap_or(false);
                 let is_disk=head.as_ref().map(|(h,n)|{
                     let iso=*n>=32774&&&h[32769..32774]==b"CD001";
                     let mut udf=false;
@@ -383,7 +384,7 @@ CREATE TABLE IF NOT EXISTS settings(
                     }
                     *n>=512&&(&h[3..11]==b"EXFAT   "||&h[3..11]==b"NTFS    "||(*n>=1082&&h[1080]==0x53&&h[1081]==0xef)||iso||udf||(h[510]==0x55&&h[511]==0xaa))
                 }).unwrap_or(false);
-                if !is_wav&&!is_disk{continue}
+                if !is_wav&&!is_disk&&!is_image{continue}
             }
             if let Ok(data)=std::fs::read(&sp){out.push((name,data))}
         }

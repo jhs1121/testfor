@@ -163,5 +163,6 @@
 "artifact_bytes",
 "save_artifact",
 "follow_stream_segments",
-"render_usb_mouse"
+"render_usb_mouse",
+"download_ocr_model"
 ]

@@ -23,7 +23,7 @@
       </div>
       <input id="pcapPath" placeholder="也可以粘贴完整路径，回车分析" onkeydown="if(event.key==='Enter')analyzePcap()">
       <div class="pathbox" id="selectedPath">尚未选择文件</div><div class="filechips" id="recentFiles"></div>
-      <div class="row" style="margin-top:9px"><button class="primary" onclick="analyzePcap()">开始完整分析</button><button onclick="downloadAsrModel()" title="一次性下载约 64MB；之后分析完全离线">语音模型</button></div>
+      <div class="row" style="margin-top:9px"><button class="primary" onclick="analyzePcap()">开始完整分析</button><button onclick="downloadAsrModel()" title="一次性下载约 64MB；之后分析完全离线">语音模型</button><button onclick="downloadOcrModel()" title="一次性下载约 12MB；之后图片 OCR 完全离线">OCR 模型</button></div>
       <details class="advanced"><summary>日志 / EVTX 分析</summary><input id="logPath" placeholder="日志或 EVTX 路径"><button onclick="analyzeLog()">分析日志</button></details>
     </div>
     <div class="side-sec">
@@ -169,6 +169,7 @@ async function followStream(sid){try{const r=await invokeOp('follow_stream_segme
 async function saveArtifact(key,name){const out=prompt('保存到路径',name);if(!out)return;try{const r=await invokeOp('save_artifact',{...artifactLookup(key),output_path:out});alert('已保存: '+r.saved)}catch(e){alert('保存失败: '+e)}}
 async function copyText(t){try{await navigator.clipboard.writeText(t)}catch(e){}}
 async function downloadAsrModel(){if(!confirm('语音模型只需下载一次，约 64MB；下载后所有语音分析完全离线。现在下载？'))return;try{alert('开始下载语音模型，网络慢时可能需要几分钟；请不要关闭窗口。');const r=await invokeOp('download_asr_model',{});alert('语音模型已就绪：'+(r.model_dir||'本地目录')+'。后续分析会自动启用离线语音转写。')}catch(e){alert('语音模型下载失败：'+e)}}
+async function downloadOcrModel(){if(!confirm('OCR 模型只需下载一次，约 12MB；下载后图片文字识别完全离线。现在下载？'))return;try{alert('开始下载 OCR 模型；请不要关闭窗口。');const r=await invokeOp('download_ocr_model',{});alert('OCR 模型已就绪：'+(r.model_dir||'本地目录')+'。后续分析会自动离线识别图片中的 flag/文字。')}catch(e){alert('OCR 模型下载失败：'+e)}}
 init();
 </script>
 </body>

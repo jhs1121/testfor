@@ -41,6 +41,7 @@ target\release\lovelyspark-clone-app.exe
 | USB 游戏手柄 | `gamepad`：Switch Pro type-0x30 / Xbox One-GIP type-0x20 报告边沿检测，自动模拟字符网格方向移动、A 选择、X 重置并生成 `usb_gamepad_*` 文本；真实 DragonCTF PlayCAP 命中 `DrgnS{LetsPlayAGamepad}`，CrySyS 30FPS 类样本覆盖 `cd20{...}` 自定义前缀 |
 | VNC/RFB 远程桌面 | `vnc`：自动识别服务器方向、ServerInit/SetPixelFormat，可解开 noVNC/websockify WebSocket 二进制帧，Raw、CopyRect、RRE、Hextile、zlib、ZRLE、Tight（copy/palette/gradient/fill/JPEG、连续 zlib stream）重建最终屏幕 PNG；KeyEvent 自动恢复输入文本并进入 flag 扫描。真实 TigerVNC Raw、默认 Tight 与 noVNC/websockify 包装流量均已端到端验证 |
 | USB/磁盘/光盘镜像文件恢复 | `usb_mass_storage`：BOT/UAS、USBPcap/usbmon、SCSI READ/WRITE 稀疏重组；FAT/exFAT/ext4/NTFS/ADS、ISO9660/Joliet/Rock Ridge、物理分区 UDF 文件提取；HTTP/TFTP/压缩包传出的镜像也会递归展开 |
+| 图片中视觉 flag | 离线图片 OCR：PNG/JPEG/BMP artifact 自动 OCR；tesseract 优先、纯 Rust ocrs 模型 fallback；修复空格/下划线、错误花括号和跨行断行，UIUCTF RFCland 与 TG:HACK RDP 已自动出精确 flag |
 | RDP 剪贴板文件 | `rdp_clipboard`：PFX/PKCS#12 私钥解包 + static-RSA TLS 解密后解析 TPKT/MCS/cliprdr，重组 FileContents 分片文件并收割剪贴板密码；真实 TG:HACK Remote Digital Problem 自动提取 `secret.bmp`，图中可见 `TG20{rdp_transfer_is_wicked}` |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell/攻击 IP | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码；命中现在带 client/server IP 与端口归因，真实网鼎杯青龙 Misc-03 `c.pcap` 可定位 `hacker.php` 上传者 `39.168.5.60` |

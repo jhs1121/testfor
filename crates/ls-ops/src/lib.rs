@@ -19,7 +19,7 @@ pub fn implemented_operations() -> &'static [&'static str] {
         "list_packet_comments","get_packet_comment","set_packet_comment","archived_packet_comments",
         "open_log_preview","import_log_full","analyze_evtx","compute_file_carving","compute_traffic_stats","compute_entropy_analysis","compute_unified_extraction","compute_password_clues","compute_dns_subdomain_decode",
         "crypto_transform_text","decode_text","detect_encoding","extract_base64_strings","decrypt_shiro_rememberme","crack_shiro_rememberme","decrypt_webshell_payload","brute_force_behinder","recover_tls_session_keys","summarize_tls_keylog",
-        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","artifact_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat","export_wifi_handshake","sigma_scan","derive_ntlm_keys","smb_wireshark_keys","decrypt_smb2","crack_wpa","decrypt_wpa","crack_zip","download_asr_model"
+        "check_tshark","check_suricata","check_java","run_tshark","run_hashcat","run_john","python_ide_run","list_operations","search_analysis_results","search_pcap_strings","replay_payloads","replay_streams_bulk","mysql_playground_run","mysql_playground_tables","postgresql_playground_run","postgresql_playground_tables","mongodb_playground_run","mongodb_playground_tables","rule_engine_status","get_condition_schema","evaluate_condition","compute_archive_analysis","compute_pe_analysis","extract_archive_entry","export_archive_entry","export_archive_bytes","artifact_bytes","export_archive_to_file","extract_file_bytes","analyze_shiro_rememberme","brute_force_pfx","decompile_java_class","decode_as_add","decode_as_remove","decode_as_clear","decode_as_list","decode_as_supported_protocols","decode_field_series","load_field_catalog","search_field_catalog","list_protocol_fields","get_analysis_limits","set_analysis_limits","get_capture_workload","get_file_size","list_capture_protocols","resolve_pcap_cache_path","prepare_capture","query_pcap_filter_page","query_pcap_packet_view","get_pcap_slice_result","locate_pcap_packet_view","get_pcap_display_filter","start_pcap_display_filter","query_pcap_display_filter","load_http_request_body","export_http_request_body","load_http_response_body","export_http_response_body","export_decrypted_http_body","extract_http_for_ai","preview_http_decrypt_rule","follow_stream_decrypted","export_reverse_shell_transcript","export_udp_exfil_bytes","mysql_full_result_set","run_tshark_field_export","set_java_path","set_suricata_path","set_suricata_rules_path","set_tshark_path","webshell_analyze","webshell_saved_result","load_webshell_full_payload","extract_kerberos_session_keys","load_http_object_body","export_webshell_binary","export_webshell_binary_full","export_webshell_full_payload","export_xor_masked_file","export_field_rows_to_file","export_pcap_packet_view_csv","export_mail_item","export_mqtt_payload","export_bluetooth_audio_stream","export_rtp_media","export_usb_apdu_script","export_usb_msc_file","export_usb_msc_stream","export_video_stream","export_yinhu_artifact","export_smb_file","export_smb_files","export_smb_op_payload","export_tftp_file","extract_imap_bytes","extract_mms_files","query_websocket_session_artifacts","read_websocket_artifact_chunk","read_websocket_file_hit_chunk","export_tls_keylog","inspect_tls_key_recovery","list_extension_dirs","list_extension_packs","resolve_capture_names","compute_http_range_reassembly","export_http_range_resource","export_filtered_pcap","export_repaired_pcap","merge_pcaps_cmd","export_pcap_certificates","export_tls_recovery_bundle","decrypt_cs_beacon_metadata","match_cs_beacon_key","generate_kerberos_keytab_file","run_kerberos_decryption_preview","rdp_decrypt_with_key","decrypt_smb3_with_credentials","decrypt_domain_session","decrypt_nintendo_ldn","yara_scan","export_ntlm_hashcat","export_wifi_handshake","sigma_scan","derive_ntlm_keys","smb_wireshark_keys","decrypt_smb2","crack_wpa","decrypt_wpa","crack_zip","download_asr_model","download_ocr_model"
     ]
 }
 
@@ -62,6 +62,40 @@ fn download_asr_model_op(args:&serde_json::Value)->Result<serde_json::Value>{
         downloaded.push(f.name);
     }
     Ok(json!({"model_dir":dir,"downloaded":downloaded,"reused":reused,"model":"whisper-base.en quantized Q5_K_M","analysis_network":"none","note":"one-time explicit provisioning; subsequent capture analysis is offline"}))
+}
+
+fn download_ocr_model_op(args:&serde_json::Value)->Result<serde_json::Value>{
+    struct ModelFile{url:&'static str,name:&'static str,sha256:&'static str,size:u64}
+    let files=[
+        ModelFile{url:"https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx",name:"text-detection.onnx",sha256:"a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe",size:2_499_479},
+        ModelFile{url:"https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx",name:"text-recognition.onnx",sha256:"86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5",size:9_713_177},
+    ];
+    let dir=args["dir"].as_str().or(args["model_dir"].as_str()).map(std::path::PathBuf::from).unwrap_or_else(||{
+        let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(||std::path::PathBuf::from("."));
+        home.join(".local/share/lovelyspark-clone/ocrs")
+    });
+    std::fs::create_dir_all(&dir)?;
+    let mut downloaded=Vec::new();let mut reused=Vec::new();
+    for f in files{
+        let target=dir.join(f.name);
+        if target.is_file()&&sha256_file_local(&target)?==f.sha256{reused.push(f.name);continue}
+        if target.is_file(){
+            let backup=target.with_extension(format!("bak-{}",uuid::Uuid::new_v4()));
+            std::fs::rename(&target,&backup)?;
+        }
+        let tmp=target.with_extension("download");
+        let status=std::process::Command::new("curl")
+            .args(["-L","--fail","--silent","--show-error","--connect-timeout","15","--max-time","300","-o"])
+            .arg(&tmp).arg(f.url).status()?;
+        if !status.success(){let _=std::fs::remove_file(&tmp);return Err(CoreError::InvalidInput(format!("download failed for {}",f.url)))}
+        let len=std::fs::metadata(&tmp)?.len();
+        if len!=f.size{let _=std::fs::remove_file(&tmp);return Err(CoreError::InvalidInput(format!("size mismatch for {}: got {}, expected {}",f.name,len,f.size)))}
+        let actual=sha256_file_local(&tmp)?;
+        if actual!=f.sha256{let _=std::fs::remove_file(&tmp);return Err(CoreError::InvalidInput(format!("sha256 mismatch for {}: got {}, expected {}",f.name,actual,f.sha256)))}
+        std::fs::rename(&tmp,&target)?;
+        downloaded.push(f.name);
+    }
+    Ok(json!({"model_dir":dir,"downloaded":downloaded,"reused":reused,"model":"ocrs text detection/recognition ONNX","analysis_network":"none","note":"one-time explicit provisioning; subsequent capture analysis is offline"}))
 }
 
 fn artifact_bytes_op(args:&serde_json::Value)->Result<serde_json::Value>{
@@ -799,6 +833,7 @@ pub fn invoke_operation(name:&str,args:serde_json::Value)->Result<serde_json::Va
         "decrypt_wpa"=>decrypt_wpa_op(&args),
         "crack_zip"=>crack_zip_op(&args),
         "download_asr_model"=>download_asr_model_op(&args),
+        "download_ocr_model"=>download_ocr_model_op(&args),
         "rule_engine_status"=>Ok(json!({"yara":"yara-x 1.x full engine","sigma":"builtin_subset_planned","suricata":ls_tools::detect_tool("suricata"),"simple_conditions":"available","offline":true})),
         "get_condition_schema"=>Ok(json!({"schema":{"type":"object","examples":["module:sqli hits>0","module:webshell exists","payload contains password"]}})),
         "evaluate_condition"=>evaluate_condition(&args),

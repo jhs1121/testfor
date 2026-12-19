@@ -72,6 +72,8 @@ candle-transformers = "0.11.1"
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 byteorder = "1"
 orion-sdr = "0.0.74"
+ocrs = { version = "0.14.0", default-features = false, features = ["onnx"] }
+rten = "0.28.0"
 num-complex = "0.4"
 rustfft = "6.4"
 ext4-view = "1.0"
