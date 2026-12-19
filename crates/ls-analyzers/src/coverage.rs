@@ -2244,6 +2244,60 @@ impl PcapAnalyzer for IkePskAnalyzer{
 
 
 
+
+pub struct RadiusCrackAnalyzer;
+impl PcapAnalyzer for RadiusCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"radius_crack",name:"RADIUS 口令解密",group:AnalyzerGroup::Threat,description:"RADIUS User-Password XOR-MD5 解密(共享密钥字典爆破)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // User-Password = pw_padded XOR md5(secret+RA) chain; crack secret via wordlist, check printable
+        let packets=db.packets_by_protocol(session_id,"udp").unwrap_or_default();
+        let mut found=Vec::new();
+        for (_pn,_ts,_summary,payload) in &packets{
+            // payload is L4 data (udp payload); RADIUS hdr: code(1) id(1) len(2) RA(16) attrs
+            if payload.len()<40{continue}
+            if payload[0]!=1{continue} // Access-Request
+            let plen=u16::from_be_bytes([payload[2],payload[3]]) as usize;
+            if plen!=payload.len()&&plen+8!=payload.len(){}
+            let ra=&payload[4..20];
+            // walk attrs
+            let mut pos=20usize;
+            while pos+2<=payload.len()&&pos+2<=plen.min(payload.len()){
+                let atype=payload[pos];let alen=payload[pos+1] as usize;
+                if alen<2||pos+alen>payload.len(){break}
+                if atype==2&&alen>16{
+                    let enc=&payload[pos+2..pos+alen];
+                    if enc.len()%16==0{
+                        // try secrets
+                        let mut wordlist:Vec<String>=["secret","testing123","password","admin","radius","123456","cisco","secret123","sharedsecret","test"].iter().map(|x|x.to_string()).collect();
+                        wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                        for sec in &wordlist{
+                            let mut out=Vec::new();let mut prev=ra.to_vec();
+                            let mut ok=true;
+                            for chunk in enc.chunks(16){
+                                let mut inp=sec.as_bytes().to_vec();inp.extend_from_slice(&prev);
+                                let m=md5::compute(&inp).0;
+                                let block:Vec<u8>=chunk.iter().zip(m.iter()).map(|(a,b)|a^b).collect();
+                                out.extend_from_slice(&block);
+                                prev=chunk.to_vec();
+                            }
+                            // must be >=4 printable chars followed by all-zero padding
+                            let trimmed:Vec<u8>=out.iter().take_while(|b|**b!=0).cloned().collect();
+                            let pad_ok=out[trimmed.len()..].iter().all(|b|*b==0);
+                            if trimmed.len()>=4&&pad_ok&&trimmed.iter().all(|b|b.is_ascii_graphic()||*b==b' '){ok=true;}else{ok=false}
+                            if ok{
+                                found.push(json!({"secret":sec,"password":String::from_utf8_lossy(&trimmed).to_string()}));
+                                break
+                            }
+                        }
+                    }
+                }
+                pos+=alen;
+            }
+        }
+        Ok(result("radius_crack",json!({"decrypted":found.len()}),json!({"decrypted_passwords":found})))
+    }
+}
+
 pub struct Mschapv2CrackAnalyzer;
 impl PcapAnalyzer for Mschapv2CrackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mschapv2_crack",name:"MSCHAPv2 认证爆破",group:AnalyzerGroup::Threat,description:"MSCHAPv2/EAP-MSCHAPv2 挑战响应离线爆破(PPTP/802.1X)",default_enabled:true,heavy:false}}
@@ -2515,7 +2569,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
