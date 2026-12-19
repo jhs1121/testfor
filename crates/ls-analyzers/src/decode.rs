@@ -304,6 +304,22 @@ fn try_zlib(b: &[u8]) -> Option<Vec<u8>> {
         };
         if ok && out.len() >= 8 { return Some(out) }
     }
+    // Truncated captures (CTF ping-pong exfil) cut streams mid-deflate.  An
+    // incremental decompressor keeps the partial output instead of failing
+    // wholesale; require a recognizable magic or readable text so random bytes
+    // do not emit garbage artifacts.
+    for gz in [false,true]{
+        let mut out=Vec::with_capacity(b.len()*3);
+        let mut buf=[0u8;8192];
+        if gz{
+            let mut dec=flate2::read::GzDecoder::new(b);
+            loop{match dec.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>out.extend_from_slice(&buf[..n])}}
+        }else{
+            let mut dec=flate2::read::ZlibDecoder::new(b);
+            loop{match dec.read(&mut buf){Ok(0)|Err(_)=>break,Ok(n)=>out.extend_from_slice(&buf[..n])}}
+        }
+        if out.len()>=64&&(crate::detect_file_magic_pub(&out).is_some()||printable_ratio(&out)>0.6){return Some(out)}
+    }
     None
 }
 
