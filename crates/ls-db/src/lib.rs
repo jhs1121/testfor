@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS settings(
                     Some((head,n))
                 });
                 let is_wav=head.as_ref().map(|(h,n)|*n>=12&&&h[..4]==b"RIFF" && &h[8..12]==b"WAVE").unwrap_or(false);
-                let is_disk=head.as_ref().map(|(h,n)|*n>=512&&(&h[3..11]==b"EXFAT   "||(*n>=1082&&h[1080]==0x53&&h[1081]==0xef)||(h[510]==0x55&&h[511]==0xaa))).unwrap_or(false);
+                let is_disk=head.as_ref().map(|(h,n)|*n>=512&&(&h[3..11]==b"EXFAT   "||&h[3..11]==b"NTFS    "||(*n>=1082&&h[1080]==0x53&&h[1081]==0xef)||(h[510]==0x55&&h[511]==0xaa))).unwrap_or(false);
                 if !is_wav&&!is_disk{continue}
             }
             if let Ok(data)=std::fs::read(&sp){out.push((name,data))}

@@ -107,9 +107,9 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                     let mut rowidx=0usize;
                     while rowidx<rows.len(){
                         let (name,data)=rows[rowidx].clone();rowidx+=1;
-                        let ext4_magic=data.get(1080..1082)==Some(&[0x53,0xef][..]);let diskish=data.len()>=512&&data.len()<=64*1024*1024&&(data.get(3..11)==Some(b"EXFAT   ")||ext4_magic||(data[510]==0x55&&data[511]==0xaa));
+                        let ext4_magic=data.get(1080..1082)==Some(&[0x53,0xef][..]);let diskish=data.len()>=512&&data.len()<=64*1024*1024&&(data.get(3..11)==Some(b"EXFAT   ")||data.get(3..11)==Some(b"NTFS    ")||ext4_magic||(data[510]==0x55&&data[511]==0xaa));
                         if diskish&&!name.starts_with("usb_mass_storage_"){
-                            for (fs,files) in [("fat",crate::remaining::extract_fat_files(&data).0),("exfat",crate::remaining::extract_exfat_files(&data).0),("ext4",crate::remaining::extract_ext4_files(&data).0)]{
+                            for (fs,files) in [("fat",crate::remaining::extract_fat_files(&data).0),("exfat",crate::remaining::extract_exfat_files(&data).0),("ext4",crate::remaining::extract_ext4_files(&data).0),("ntfs",crate::remaining::extract_ntfs_files(&data).0)]{
                                 for (fname,fdata,size,deleted) in files.into_iter().take(40){
                                     if fdata.is_empty()||fdata.len()>32*1024*1024{continue}
                                     let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name).chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(32).collect::<String>();

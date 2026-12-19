@@ -1444,6 +1444,124 @@ pub(crate) fn extract_exfat_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Ve
 }
 
 
+fn ntfs_magic_at(img:&[u8],off:usize)->bool{
+    off.checked_add(11).map(|end|end<=img.len()&&img.get(off+3..off+11)==Some(b"NTFS    ")).unwrap_or(false)
+}
+
+fn ntfs_declared_len(attr:&ntfs_core::Attribute)->u64{
+    match attr.body{
+        ntfs_core::AttributeBody::Resident{content_length,..}=>u64::from(content_length),
+        ntfs_core::AttributeBody::NonResident{real_size,..}=>real_size,
+    }
+}
+
+fn parse_ntfs_dirs<R:std::io::Read+std::io::Seek>(fs:&ntfs_core::NtfsFs<R>,record_number:u64,prefix:&str,depth:usize,out:&mut Vec<serde_json::Value>,files:&mut Vec<(String,Vec<u8>,u64,bool)>){
+    use ntfs_core::{parse_attributes,MftRecordHeader};
+    const NTFS_DATA:u32=0x80;
+    const NTFS_DIRECTORY:u32=0x1000_0000;
+    if depth>8||files.len()>=128{return}
+    let record=match fs.read_record(record_number){Ok(x)=>x,Err(e)=>{out.push(json!({"status":"ntfs_record_error","record":record_number,"error":e.to_string()}));return}};
+    let entries=match fs.directory_entries(&record){Ok(x)=>x,Err(e)=>{out.push(json!({"status":"ntfs_readdir_error","record":record_number,"error":e.to_string()}));return}};
+    for entry in entries{
+        let Some(fname)=entry.file_name.as_ref()else{continue};
+        if fname.is_dos_namespace(){continue}
+        let name=fname.name.as_str();
+        if name=="."||name==".."||name.starts_with('$'){continue}
+        let display=if prefix.is_empty(){name.to_string()}else{format!("{prefix}/{name}")};
+        let child=entry.file_reference.record_number;
+        if fname.flags&NTFS_DIRECTORY!=0{
+            parse_ntfs_dirs(fs,child,&display,depth+1,out,files);
+        }else{
+            let max=32*1024*1024;
+            let mut emitted_default=false;
+            if fname.real_size>0&&fname.real_size<=max as u64{
+                if let Ok(data)=fs.read_data_by_record(child,None,max as u64){
+                    if !data.is_empty(){
+                        files.push((display.clone(),data,fname.real_size,false));
+                        emitted_default=true;
+                    }
+                }
+            }
+            // NTFS alternate data streams are a classic hiding place.  They are
+            // not represented as separate directory entries, so inspect the
+            // file record's named $DATA attributes explicitly.
+            if let Ok(file_record)=fs.read_record(child){
+                if let Ok(header)=MftRecordHeader::parse(&file_record){
+                    if let Ok(attrs)=parse_attributes(&file_record,header.first_attribute_offset as usize){
+                        for attr in attrs.iter().filter(|a|a.type_code==NTFS_DATA){
+                            let Some(stream)=attr.name.as_deref()else{continue};
+                            let declared=ntfs_declared_len(attr);
+                            if declared==0||declared>max as u64{continue}
+                            if let Ok(data)=fs.read_data_by_record(child,Some(stream),max as u64){
+                                if !data.is_empty(){
+                                    files.push((format!("{display}:{stream}"),data,declared,false));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !emitted_default&&fname.real_size>0&&fname.real_size<=max as u64{
+                out.push(json!({"name":display,"status":"ntfs_unreadable_or_empty"}));
+            }
+        }
+        if files.len()>=128{break}
+    }
+}
+
+fn extract_ntfs_files_at(img:&[u8],base:usize)->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let mut files=Vec::new();let mut notes=Vec::new();
+    if base>=img.len()||!ntfs_magic_at(img,base){return (files,notes)}
+    let part=&img[base..];
+    let fs=match ntfs_core::NtfsFs::open(std::io::Cursor::new(part.to_vec())){
+        Ok(x)=>x,
+        Err(e)=>{notes.push(json!({"status":"ntfs_load_error","offset":base,"error":e.to_string()}));return (files,notes)}
+    };
+    notes.push(json!({"status":"ntfs_mounted","offset":base,"cluster_size":fs.boot().cluster_size(),"serial":format!("{:016x}",fs.boot().volume_serial)}));
+    parse_ntfs_dirs(&fs,5,"",0,&mut notes,&mut files);
+    (files,notes)
+}
+
+pub(crate) fn extract_ntfs_files(img:&[u8])->(Vec<(String,Vec<u8>,u64,bool)>,Vec<serde_json::Value>){
+    let direct=extract_ntfs_files_at(img,0);
+    if !direct.0.is_empty(){return direct}
+    let mut candidates=Vec::<usize>::new();
+    if img.len()>=512&&img[510]==0x55&&img[511]==0xaa{
+        for i in 0..4{
+            let ent=446+i*16;
+            if img[ent+4]==0x07{
+                let lba=u32::from_le_bytes([img[ent+8],img[ent+9],img[ent+10],img[ent+11]])as usize;
+                let off=lba.saturating_mul(512);
+                if lba>0&&off+512<=img.len(){candidates.push(off)}
+            }
+        }
+        // GPT Windows/basic-data partitions vary in practice; validate each
+        // plausible first LBA by NTFS OEM magic instead of trusting a GUID.
+        if img.get(512..520)==Some(b"EFI PART"){
+            let entry_lba=u64::from_le_bytes(img[512+72..512+80].try_into().unwrap_or([0;8]));
+            let count=u32::from_le_bytes(img[512+80..512+84].try_into().unwrap_or([0;4])).min(128);
+            let esz=u32::from_le_bytes(img[512+84..512+88].try_into().unwrap_or([0;4])) as usize;
+            if (128..=1024).contains(&esz){
+                for i in 0..count as u64{
+                    let Some(pos)=entry_lba.checked_mul(512).and_then(|x|x.checked_add(i.checked_mul(esz as u64).unwrap_or(0))).and_then(|x|usize::try_from(x).ok()) else{continue};
+                    if pos+48>img.len()||img[pos..pos+16].iter().all(|x|*x==0){continue}
+                    let first=u64::from_le_bytes(img[pos+32..pos+40].try_into().unwrap_or([0;8]));
+                    if let Some(off)=first.checked_mul(512).and_then(|x|usize::try_from(x).ok()){
+                        if off+512<=img.len()&&ntfs_magic_at(img,off){candidates.push(off)}
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();candidates.dedup();
+    for off in candidates{
+        let part=extract_ntfs_files_at(img,off);
+        if !part.0.is_empty(){return part}
+    }
+    direct
+}
+
+
 fn ext4_magic_at(img:&[u8],off:usize)->bool{
     off.checked_add(1082).map(|end|end<=img.len()&&img[off+1080]==0x53&&img[off+1081]==0xef).unwrap_or(false)
 }
@@ -1750,6 +1868,16 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"ext4","artifact":artifact}));
             }
             for note in enotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
+            let (nf,nnotes)=extract_ntfs_files(&img);
+            for (name,data,size,deleted) in nf.into_iter().take(100){
+                let clean=name.rsplit(['/', '\\', ':']).next().unwrap_or("file").chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(100).collect::<String>();
+                let outname=format!("usb_ntfs_bus{bus}_dev{device}_{clean}");
+                let captured_size=data.len();
+                let complete=captured_size as u64>=size;
+                let artifact=db.store_file_artifact(session_id,"usb_ntfs_file",&outname,None,&data,json!({"bus":bus,"device":device,"name":name,"declared_size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                fat_files.push(json!({"bus":bus,"device":device,"name":name,"size":size,"captured_size":captured_size,"complete":complete,"deleted":deleted,"filesystem":"ntfs","artifact":artifact}));
+            }
+            for note in nnotes.into_iter().take(20){fat_files.push(json!({"bus":bus,"device":device,"status_note":note}))}
             // Raw carving across the reconstructed sectors.  ZIP/PNG/JPEG/PDF endings are trimmed;
             // other formats remain useful as contiguous-prefix artifacts for the recursive decoder.
             let scan_limit=img.len().saturating_sub(4).min(16*1024*1024);
@@ -1769,7 +1897,7 @@ impl PcapAnalyzer for UsbMassStorageAnalyzer{
                 pos+=1;
             }
         }
-        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32、exFAT 与 ext2/3/4 目录/删除项，同时支持捕获截断时的不完整数据"})))
+        Ok(result("usb_mass_storage",json!({"cbw_commands":cbw_count,"csw_responses":csw_count,"uas_commands":uas_commands,"uas_completions":uas_completions,"operations":operations.len(),"images":images.len(),"fat_files":fat_files.len(),"carved_files":carved_files.len(),"incomplete_operations":incomplete}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"fat_files":fat_files,"carved_files":carved_files,"note":"按 USB BOT CBW/CSW 或 UAS tag/sense 配对，READ/WRITE 6/10/12/16 根据 LBA 稀疏重组；解析 FAT12/16/32、exFAT、ext2/3/4 与 NTFS 目录/删除项/ADS，同时支持捕获截断时的不完整数据"})))
     }
 }
 
@@ -2061,6 +2189,12 @@ mod usb_mass_storage_tests {
         let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
     }
 
+    fn ntfs_fixture()->Vec<u8>{
+        use std::io::Read;
+        let mut d=flate2::read::GzDecoder::new(&include_bytes!("../testdata/ntfs_flag_ads.img.gz")[..]);
+        let mut out=Vec::new();d.read_to_end(&mut out).unwrap();out
+    }
+
     #[test]
     fn extracts_ext4_files_from_real_mkfs_image() {
         let img=ext4_fixture();
@@ -2070,6 +2204,45 @@ mod usb_mass_storage_tests {
         let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin").expect("inner.bin");
         assert_eq!(inner.1.len(),768);
         assert_eq!(inner.1[..16],(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn extracts_ntfs_files_and_ads_from_real_mkntfs_image() {
+        let img=ntfs_fixture();
+        assert_eq!(&img[3..11],b"NTFS    ");
+        let (files,notes)=extract_ntfs_files(&img);
+        assert!(notes.iter().any(|x|x["status"]=="ntfs_mounted"),"{notes:?}");
+        assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{ntfs_ok}\n"),"files {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
+        let ads=files.iter().find(|(n,_,_,_)|n=="flag.txt:secret").unwrap_or_else(||panic!("missing ADS: {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>()));
+        assert_eq!(ads.1.len(),768);
+        assert_eq!(&ads.1[..16],&(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn follows_mbr_and_gpt_to_ntfs_volume() {
+        let volume=ntfs_fixture();
+        for gpt in [false,true]{
+            let mut disk=vec![0u8;2048*512+volume.len()];
+            disk[510]=0x55;disk[511]=0xaa;
+            if gpt{
+                disk[512..520].copy_from_slice(b"EFI PART");
+                disk[512+72..512+80].copy_from_slice(&2u64.to_le_bytes());
+                disk[512+80..512+84].copy_from_slice(&1u32.to_le_bytes());
+                disk[512+84..512+88].copy_from_slice(&128u32.to_le_bytes());
+                let ent=1024;
+                disk[ent..ent+16].copy_from_slice(&[1u8;16]);
+                disk[ent+32..ent+40].copy_from_slice(&2048u64.to_le_bytes());
+                disk[ent+40..ent+48].copy_from_slice(&(2048u64+volume.len()as u64/512).to_le_bytes());
+            }else{
+                disk[446+4]=0x07;
+                disk[446+8..446+12].copy_from_slice(&2048u32.to_le_bytes());
+                disk[446+12..446+16].copy_from_slice(&(volume.len()as u32/512).to_le_bytes());
+            }
+            disk[2048*512..].copy_from_slice(&volume);
+            let (files,_notes)=extract_ntfs_files(&disk);
+            assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt"&&d==b"flag{ntfs_ok}\n"),"gpt {gpt} files {:?}",files.iter().map(|x|x.0.clone()).collect::<Vec<_>>());
+            assert!(files.iter().any(|(n,d,_,_)|n=="flag.txt:secret"&&d.len()==768));
+        }
     }
 
     #[test]
