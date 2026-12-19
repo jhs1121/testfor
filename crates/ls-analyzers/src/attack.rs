@@ -26,6 +26,67 @@ fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>,
     Ok(out)
 }
 
+fn split_http_messages(blob:&[u8],is_req:bool)->Vec<Vec<u8>>{
+    let text=String::from_utf8_lossy(blob);
+    if !is_req{
+        // Responses must be framed by Content-Length: keep-alive bodies do not
+        // end at a line boundary, so a bare `^HTTP/` split merges messages.
+        // Status-line shape avoids matching "HTTP/" inside bodies; messages are
+        // adjacent, so no leading newline is required.
+        let re=regex::Regex::new(r"HTTP/\d(?:\.\d)?\s+\d{3}").unwrap();
+        let clre=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();
+        let mut out=Vec::new();let mut search_from=0usize;
+        loop{
+            let Some(m)=re.find_at(&text,search_from) else{break};
+            let pos=m.start();
+            let hdr_end=text[pos..].find("\r\n\r\n").map(|x|pos+x+4);
+            let Some(he)=hdr_end else{out.push(text[pos..].as_bytes().to_vec());break};
+            let headers=&text[pos..he];
+            let clen=clre.captures(headers).and_then(|c|c.get(1)).and_then(|m|m.as_str().parse::<usize>().ok());
+            let end=clen.map(|c|(he+c).min(text.len())).unwrap_or(he);
+            out.push(text[pos..end].as_bytes().to_vec());
+            search_from=end;
+        }
+        if out.is_empty()&&!blob.is_empty(){out.push(blob.to_vec())}
+        return out
+    }
+    let re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+[^\s]+\s+HTTP/").unwrap();
+    let positions=re.find_iter(&text).map(|m|m.start()).collect::<Vec<_>>();
+    let mut out=Vec::new();
+    for (i,pos) in positions.iter().enumerate(){
+        let end=positions.get(i+1).copied().unwrap_or(text.len());
+        if end>*pos{out.push(text[*pos..end].as_bytes().to_vec())}
+    }
+    if out.is_empty()&&!blob.is_empty(){out.push(blob.to_vec())}
+    out
+}
+
+/// Per-transaction HTTP pairs: (stream_id, request, response, client…server tuple)
+fn http_transactions(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>,String,i64,String,i64)>>{
+    let streams=db.list_streams(session_id)?;let mut out=Vec::new();
+    let req_re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+([^\s]+)\s+HTTP/").unwrap();
+    if let Some(arr)=streams.as_array(){for s in arr{
+        let sid=s["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
+        let mut dirs=[Vec::new(),Vec::new()];
+        for (d,p) in chunks.iter(){if (*d as usize)<2{dirs[*d as usize].extend_from_slice(p)}}
+        let text0=lossy_preview(&dirs[0],16384);let text1=lossy_preview(&dirs[1],16384);
+        let server_dir=if [80,8080,8000,8081,8888].contains(&(s["port_a"].as_i64().unwrap_or(0) as u16)){0}else if [80,8080,8000,8081,8888].contains(&(s["port_b"].as_i64().unwrap_or(0) as u16)){1}else if req_re.is_match(&text0)&&!req_re.is_match(&text1){1}else{0};
+        let req_dir=1-server_dir;
+        let reqs=split_http_messages(&dirs[req_dir],true);
+        let resps=split_http_messages(&dirs[server_dir],false);
+        if reqs.is_empty(){continue}
+        let endpoint_a=s["endpoint_a"].as_str().unwrap_or("").to_string();let port_a=s["port_a"].as_i64().unwrap_or(0);
+        let endpoint_b=s["endpoint_b"].as_str().unwrap_or("").to_string();let port_b=s["port_b"].as_i64().unwrap_or(0);
+        let (client,client_port,server,server_port)=if req_dir==0{(endpoint_a,port_a,endpoint_b,port_b)}else{(endpoint_b,port_b,endpoint_a,port_a)};
+        for (i,rq) in reqs.iter().enumerate(){
+            let resp=resps.get(i).cloned().or_else(||resps.last().cloned()).unwrap_or_default();
+            let text=String::from_utf8_lossy(rq).chars().take(16384).collect::<String>();
+            out.push((sid,text,resp,client.clone(),client_port,server.clone(),server_port))
+        }
+    }}
+    Ok(out)
+}
+
 pub struct RegexAttackAnalyzer{
     pub id:&'static str,pub name:&'static str,pub pattern:&'static str,pub label:&'static str
 }
@@ -188,7 +249,7 @@ impl PcapAnalyzer for SqliAnalyzer{
         let blind_re=regex::Regex::new(r"(?i)ascii\(substr\((.*),\s*(\d+)\s*,\s*1\s*\)\)\s*>\s*(\d+)").unwrap();
         let len_re=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();let space_re=regex::Regex::new(r"\s+").unwrap();
         let mut hits=Vec::new();let mut observations=Vec::new();
-        for (sid,text,resp,client,client_port,server,server_port) in http_requests(db,session_id)?{
+        for (sid,text,resp,client,client_port,server,server_port) in http_transactions(db,session_id)?{
             for m in re.find_iter(&text).take(10){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}
             let first=text.split("\r\n").next().unwrap_or("");let parts=first.split_whitespace().collect::<Vec<_>>();if parts.len()<2{continue}
             let url=url_decode(parts[1]);
@@ -199,7 +260,16 @@ impl PcapAnalyzer for SqliAnalyzer{
                 observations.push((sid,expr,pos,threshold,content_len));
             }
         }
-        let blind=infer_blind_sqli(&observations);
+        let mut blind=infer_blind_sqli(&observations);
+        if let Some(arr)=blind["extractions"].as_array(){
+            for (i,e) in arr.iter().enumerate(){
+                let text=e["text"].as_str().unwrap_or("");
+                if text.len()>=4{
+                    db.store_file_artifact(session_id,"blind_sqli",&format!("blind_sqli_{i}.txt"),Some("text/plain"),text.as_bytes(),json!({"expression":e["expression"]})).ok();
+                }
+            }
+        }
+        if let Some(obj)=blind.as_object_mut(){obj.remove("lengths");}
         Ok(result("sqli",json!({"hits":hits.len(),"blind_positions":blind["extractions"].as_array().map(|x|x.iter().map(|e|e["positions"].as_array().map(|p|p.len()).unwrap_or(0)).sum::<usize>()).unwrap_or(0),"recovered_flags":blind["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),json!({"hits":hits,"blind_injection":blind})))
     }
 }
@@ -218,28 +288,44 @@ fn url_decode(s:&str)->String{
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn infer_blind_sqli(obs:&[(i64,String,u32,u32,u64)])->serde_json::Value{
-    let mut lengths=std::collections::BTreeMap::<u64,(u64,u64)>::new();
-    for (_,_,_,threshold,len) in obs{let e=lengths.entry(*len).or_default();e.0+=1;e.1+=*threshold as u64}
-    let mut ordered=lengths.iter().map(|(len,(count,sum))|(*len,*count,*sum as f64/(*count).max(1) as f64)).collect::<Vec<_>>();
-    ordered.sort_by_key(|x|x.0);
-    if ordered.len()<2{return json!({"positions":[],"flags":[],"note":"response length oracle did not converge to two states"})}
-    let true_len=ordered.iter().min_by(|a,b|a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)).map(|x|x.0).unwrap_or(ordered[0].0);
-    let false_len=ordered.iter().filter(|x|x.0!=true_len).max_by_key(|x|x.1).map(|x|x.0).unwrap_or(ordered[ordered.len()-1].0);
+fn blind_extract(obs:&[(i64,String,u32,u32,u64)],true_len:u64)->std::collections::BTreeMap<String,(Vec<serde_json::Value>,String,usize,usize)>{
     let mut by_pos=std::collections::BTreeMap::<(String,u32),Vec<(u32,bool)>>::new();
     for (_,expr,pos,threshold,len) in obs{if *pos>0{by_pos.entry((expr.clone(),*pos)).or_default().push((*threshold,*len==true_len))}}
-    let mut extractions=std::collections::BTreeMap::<String,(Vec<serde_json::Value>,String)>::new();
+    let mut extractions=std::collections::BTreeMap::<String,(Vec<serde_json::Value>,String,usize,usize)>::new();
     for ((expr,pos),tests) in by_pos{
         let mut lower=1u32;let mut upper=255u32;
         for (threshold,is_true) in tests{if is_true{lower=lower.max(threshold+1)}else{upper=upper.min(threshold)}}
-        if lower<=upper{let value=if lower==upper{lower}else{(lower+upper)/2};if (32..=126).contains(&value){let ch=(value as u8) as char;let e=extractions.entry(expr).or_default();e.0.push(json!({"position":pos,"char":ch,"ascii":value,"lower":lower,"upper":upper,"exact":lower==upper}));e.1.push(ch)}}
+        if lower<=upper{let value=if lower==upper{lower}else{(lower+upper)/2};if (32..=126).contains(&value){let ch=(value as u8) as char;let e=extractions.entry(expr).or_default();e.0.push(json!({"position":pos,"char":ch,"ascii":value,"lower":lower,"upper":upper,"exact":lower==upper}));e.1.push(ch);if lower==upper{e.2+=1}e.3+=1}}
     }
+    extractions
+}
+
+fn infer_blind_sqli(obs:&[(i64,String,u32,u32,u64)])->serde_json::Value{
+    let mut lengths=std::collections::BTreeMap::<u64,u64>::new();
+    for (_,_,_,_,len) in obs{*lengths.entry(*len).or_insert(0)+=1}
+    if lengths.len()<2{return json!({"positions":[],"flags":[],"note":"response length oracle did not converge to two states"})}
+    // The true/false assignment is ambiguous from lengths alone: try every
+    // length as the "true" oracle and keep the extraction whose characters
+    // converge exactly and look printable.
+    let mut best=None::<(i64,u64,std::collections::BTreeMap<String,(Vec<serde_json::Value>,String,usize,usize)>)>;
+    for (cand,_) in lengths.iter(){
+        let ext=blind_extract(obs,*cand);
+        let mut score=0i64;
+        for (_,(_,text,exact,total)) in ext.iter(){
+            let printable=text.chars().filter(|c|c.is_ascii_graphic()||*c==' ').count() as i64;
+            score+=(*exact as i64)*10+printable+(*total as i64);
+            if text.contains("flag")||text.contains("ctf"){score+=200}
+        }
+        if best.as_ref().map(|b|score>b.0).unwrap_or(true){best=Some((score,*cand,ext))}
+    }
+    let Some((_,true_len,extractions))=best else{return json!({"positions":[],"flags":[],"note":"no oracle candidate"})};
+    let false_len=lengths.iter().filter(|x|*x.0!=true_len).max_by_key(|x|x.1).map(|x|*x.0).unwrap_or(true_len);
     let flag_re=regex::Regex::new(r"(?i)\b[a-z0-9_]*(?:ctf|flag|key)\{[\x20-\x7a\x7c\x7e]{4,256}\}").unwrap();
     let mut flags=Vec::new();let mut extraction_json=Vec::new();
-    for (expr,(positions,text)) in extractions{
+    for (expr,(positions,text,exact,total)) in extractions{
         let found=flag_re.find_iter(&text).map(|m|m.as_str().to_string()).collect::<Vec<_>>();flags.extend(found.clone());
-        extraction_json.push(json!({"expression":expr,"text":text,"positions":positions,"flags":found}));
+        extraction_json.push(json!({"expression":expr,"text":text,"positions":positions,"flags":found,"exact":exact,"total":total}));
     }
     extraction_json.sort_by(|a,b|b["positions"].as_array().map(|x|x.len()).unwrap_or(0).cmp(&a["positions"].as_array().map(|x|x.len()).unwrap_or(0)));
-    json!({"true_length":true_len,"false_length":false_len,"extractions":extraction_json,"flags":flags,"observations":obs.len()})
+    json!({"lengths":lengths,"true_length":true_len,"false_length":false_len,"extractions":extraction_json,"flags":flags,"observations":obs.len()})
 }
