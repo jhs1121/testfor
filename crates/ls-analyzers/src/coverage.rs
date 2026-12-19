@@ -453,6 +453,19 @@ impl PcapAnalyzer for NtlmAnalyzer{
     }
 }
 
+fn hmac_sha1_local(key:&[u8],data:&[u8])->Vec<u8>{
+    use sha1::Digest as _;
+    let mut k=key.to_vec();
+    if k.len()>64{k=sha1::Sha1::digest(&k).to_vec()}
+    k.resize(64,0);
+    let ipad=k.iter().map(|b|b^0x36).collect::<Vec<_>>();
+    let opad=k.iter().map(|b|b^0x5c).collect::<Vec<_>>();
+    let mut inner=ipad;inner.extend_from_slice(data);
+    let ih=sha1::Sha1::digest(&inner);
+    let mut outer=opad;outer.extend_from_slice(&ih);
+    sha1::Sha1::digest(&outer).to_vec()
+}
+
 fn ntlm_secbuf(msg:&[u8],off:usize)->Option<Vec<u8>>{
     if off+8>msg.len(){return None}
     let len=u16::from_le_bytes([msg[off],msg[off+1]]) as usize;let pos=u32::from_le_bytes([msg[off+4],msg[off+5],msg[off+6],msg[off+7]]) as usize;
@@ -2059,9 +2072,99 @@ impl PcapAnalyzer for DigestCrackAnalyzer{
     }
 }
 
+
+pub struct IkePskAnalyzer;
+impl PcapAnalyzer for IkePskAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ike_psk",name:"IKE PSK 爆破",group:AnalyzerGroup::Threat,description:"IKEv1 aggressive mode 预共享密钥离线爆破(HMAC-MD5/SHA1)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // IKEv1 aggressive mode: SKEYID=HMAC(psk,Ni|Nr); HASH_I=HMAC(SKEYID,gxi|gxr|CKYI|CKYR|SAi|IDii)
+        // capture the initiator first message (SA/KE/Ni/IDii) plus any message
+        // carrying a HASH payload, then dictionary-verify.
+        let streams=db.list_streams(session_id)?;
+        let mut handshakes=Vec::new();let mut cracked=Vec::new();
+        fn parse_isakmp(d:&[u8])->Option<(Vec<u8>,Vec<u8>,u8,Vec<(u8,Vec<u8>)>)>{
+            if d.len()<28{return None}
+            let ckylen=8usize;
+            let ckyi=d[0..ckylen].to_vec();let ckyr=d[8..16].to_vec();
+            let exch=d[18];
+            let total=u32::from_be_bytes([d[24],d[25],d[26],d[27]]) as usize;
+            if total>d.len()||total<28{return None}
+            let mut pos=28;let mut next=d[16];let mut pls=Vec::new();
+            while pos+4<=total&&next!=0{
+                let l=u16::from_be_bytes([d[pos+2],d[pos+3]]) as usize;
+                if l<4||pos+l>total{break}
+                let body=d[pos+4..pos+l].to_vec();
+                let following=d[pos];
+                pls.push((next,(vec![following],body.clone()).1));
+                pos+=l;next=following;
+            }
+            Some((ckyi,ckyr,exch,pls))
+        }
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=500&&pb!=500&&pa!=4500&&pb!=4500{continue}
+            let chunks=db.stream_payloads(session_id,sid)?;
+            let mut init:Option<(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)>=None; // ke,ni,sa,idii bodies raw incl hdr? use body
+            let mut hashmsg:Option<(Vec<u8>,Vec<u8>,Vec<u8>)>=None; // ckyi,ckyr,hash bytes + raw elements
+            let mut ckyi_g=Vec::new();let mut ckyr_g=Vec::new();
+            let mut gxr=Vec::new();let mut nr=Vec::new();let mut idir=Vec::new();
+            let mut hdr_i=None;let mut hdr_r=None;
+            for (dir,data) in merge_direction_chunks(&chunks){
+                // ISAKMP messages may concat in one udp payload segment; scan offsets
+                let mut pos=0usize;
+                while pos+28<=data.len(){
+                    if data[pos+17]&0xf0!=0x10{pos+=1;continue} // version 1.x
+                    let total=u32::from_be_bytes([data[pos+24],data[pos+25],data[pos+26],data[pos+27]]) as usize;
+                    if total<28||pos+total>data.len(){pos+=1;continue}
+                    if let Some((ckyi,ckyr,exch,pls))=parse_isakmp(&data[pos..pos+total]){
+                        if exch==2||exch==4{ // aggressive or base
+                            let getp=|t:u8|->Vec<u8>{pls.iter().find(|(x,_)|*x==t).map(|(_,b)|b.clone()).unwrap_or_default()};
+                            let sa=getp(1);let ke=getp(4);let nonce=getp(10);let id=getp(5);let hash=getp(8);
+                            if !sa.is_empty()&&!ke.is_empty()&&!nonce.is_empty()&&!id.is_empty()&&init.is_none(){
+                                init=Some((ke,nonce,sa,id));ckyi_g=ckyi.clone();ckyr_g=ckyr.clone();hdr_i=Some(dir);
+                            }else if !ke.is_empty()&&!nonce.is_empty()&&!hash.is_empty(){
+                                gxr=ke;nr=nonce;idir=id;ckyr_g=ckyr.clone();
+                                hashmsg=Some((ckyi.clone(),ckyr.clone(),hash));hdr_r=Some(dir);
+                            }else if !hash.is_empty()&&hashmsg.is_none(){
+                                hashmsg=Some((ckyi.clone(),ckyr.clone(),hash));
+                            }
+                        }
+                    }
+                    pos+=total.max(1);
+                }
+            }
+            let Some((kei,ni,sai,idii))=init.clone() else{continue};
+            let Some((_,_,hashbytes))=hashmsg.clone() else{continue};
+            if hashbytes.len()<16{continue}
+            handshakes.push(json!({"stream_id":sid,"hash_len":hashbytes.len()}));
+            let use_sha=hashbytes.len()>16;
+            let hmac=|key:&[u8],msg:&[u8]|->Vec<u8>{
+                if use_sha{hmac_sha1_local(key,msg)}else{hmac_md5_local(key,msg)}
+            };
+            let mut wordlist:Vec<String>=["password","123456","secret","test","admin","12345678","vpn123","cisco","password123"].iter().map(|x|x.to_string()).collect();
+            wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+            for pw in &wordlist{
+                let mut nb=ni.clone();nb.extend_from_slice(&nr);
+                let skeyid=hmac(pw.as_bytes(),&nb);
+                // try HASH_R form: gxr|gxi|CKYR|CKYI|SAi|IDir(approximated by idii) and HASH_I form
+                let rid=if idir.is_empty(){&idii}else{&idir};
+                let mut m1=gxr.clone();m1.extend_from_slice(&kei);m1.extend_from_slice(&ckyr_g);m1.extend_from_slice(&ckyi_g);m1.extend_from_slice(&sai);m1.extend_from_slice(rid);
+                let mut m2=kei.clone();m2.extend_from_slice(&gxr);m2.extend_from_slice(&ckyi_g);m2.extend_from_slice(&ckyr_g);m2.extend_from_slice(&sai);m2.extend_from_slice(&idii);
+                let c1=hmac(&skeyid,&m1);let c2=hmac(&skeyid,&m2);
+                if c1[..hashbytes.len().min(c1.len())]==hashbytes[..]||c2[..hashbytes.len().min(c2.len())]==hashbytes[..]{
+                    cracked.push(json!({"stream_id":sid,"psk":pw}));
+                    break
+                }
+            }
+        }}
+        Ok(result("ike_psk",json!({"handshakes":handshakes.len(),"cracked":cracked.len()}),json!({"handshakes":handshakes,"cracked_psks":cracked,"note":"IKEv1 aggressive/base mode PSK HMAC-MD5/SHA1 爆破"})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
