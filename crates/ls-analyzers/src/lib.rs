@@ -406,6 +406,26 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
             }
         }
     }
+    // final quality ordering across all collection passes: candidates carrying
+    // digits/word separators first, gibberish noise sinks to the bottom.
+    if let Some(fp)=out.iter().position(|r|r.module_id=="flags"){
+        if let Some(arr)=out[fp].data["flags"].as_array().cloned(){
+            let quality=|v:&str|->u8{
+                let inner=&v[v.find('{').map(|i|i+1).unwrap_or(0)..v.len().saturating_sub(1)];
+                let mut q=0u8;
+                if inner.chars().any(|c|c.is_ascii_digit()){q+=2}
+                if inner.contains('_')||inner.contains('-'){q+=2}
+                let prefix=&v[..v.find('{').unwrap_or(v.len())];
+                if !prefix.is_empty()&&prefix.chars().all(|c|c.is_lowercase()||c.is_ascii_digit()||c=='_'){q+=1}
+                q
+            };
+            let mut idx:Vec<usize>=(0..arr.len()).collect();
+            idx.sort_by_key(|i|std::cmp::Reverse(quality(arr[*i]["value"].as_str().unwrap_or(""))));
+            let sorted:Vec<serde_json::Value>=idx.into_iter().map(|i|arr[i].clone()).collect();
+            out[fp].data["flags"]=serde_json::Value::Array(sorted);
+            let _=db.save_module_result(session_id,&out[fp]);
+        }
+    }
     Ok(out)
 }
 
@@ -2557,6 +2577,21 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 }
             }
         }
+        // quality ordering: noise from xor/bruteforce layers tends to be short
+        // vowel-less mixed-case gibberish; real flags almost always carry digits
+        // or word separators. Stable sort keeps extraction order within a tier.
+        let quality=|f:&serde_json::Value|->u8{
+            let v=f["value"].as_str().unwrap_or("");
+            let inner=&v[v.find('{').map(|i|i+1).unwrap_or(0)..v.len().saturating_sub(1)];
+            let mut q=0u8;
+            if inner.chars().any(|c|c.is_ascii_digit()){q+=2}
+            if inner.contains('_')||inner.contains('-'){q+=2}
+            if v.starts_with(|c:char|c.is_lowercase())||v[..v.find('{').unwrap_or(0)].chars().all(|c|c.is_lowercase()||c.is_ascii_digit()||c=='_'){q+=1}
+            q
+        };
+        let mut idx:Vec<usize>=(0..flags.len()).collect();
+        idx.sort_by_key(|i|std::cmp::Reverse(quality(&flags[*i])));
+        let flags:Vec<serde_json::Value>=idx.into_iter().map(|i|flags[i].clone()).collect();
         Ok(result("flags", json!({"flags":flags.len()}), json!({"flags":flags})))
     }
 }
