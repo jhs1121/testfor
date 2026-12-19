@@ -102,5 +102,9 @@
  "morse_test.pcap": {
   "expect_module": "http_objects",
   "expect": "objects"
+ },
+ "dcc_test.pcap": {
+  "expect_module": "irc_dcc",
+  "expect": "files"
  }
 }

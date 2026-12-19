@@ -1334,6 +1334,51 @@ fn preexpand_container_artifact(db:&SessionDb,session_id:&str,rows:&mut Vec<(Str
 
 
 
+
+pub struct IrcDccAnalyzer;
+impl PcapAnalyzer for IrcDccAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"irc_dcc",name:"IRC DCC 文件重组",group:AnalyzerGroup::Files,description:"IRC DCC SEND 协商解析+端口关联重组传输文件",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let re=regex::Regex::new(r"(?i)\x01DCC SEND ([^\s]+) (\d+) (\d+) (\d+)\x01").unwrap();
+        let mut saved=Vec::new();
+        if let Some(arr)=streams.as_array(){
+            // scan all text streams for DCC offers
+            let mut offers=Vec::new();
+            for st in arr{
+                let sid=st["stream_id"].as_i64().unwrap_or(0);
+                let chunks=db.stream_payloads(session_id,sid)?;
+                for (_d,data) in merge_iscsi_chunks(&chunks){
+                    let txt=String::from_utf8_lossy(&data);
+                    for c in re.captures_iter(&txt){
+                        let port:i64=c[3].parse().unwrap_or(0);
+                        offers.push((c[1].to_string(),port,c[4].parse::<i64>().unwrap_or(0)));
+                    }
+                }
+            }
+            for (fname,port,_size) in &offers{
+                if *port<1024{continue}
+                for st in arr{
+                    let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+                    if pa!=*port&&pb!=*port{continue}
+                    let sid=st["stream_id"].as_i64().unwrap_or(0);
+                    let chunks=db.stream_payloads(session_id,sid)?;
+                    let mut best:Vec<u8>=Vec::new();
+                    for (_d,data) in merge_iscsi_chunks(&chunks){
+                        if data.len()>best.len(){best=data;}
+                    }
+                    if best.len()<8{continue}
+                    let clean=fname.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>();
+                    let outname=format!("dcc_{sid}_{clean}");
+                    let artifact=db.store_file_artifact(session_id,"irc_dcc",&outname,Some("application/octet-stream"),&best,json!({"filename":fname,"port":port,"bytes":best.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                    saved.push(json!({"filename":fname,"port":port,"bytes":best.len(),"artifact":artifact}));
+                }
+            }
+        }
+        Ok(result("irc_dcc",json!({"files":saved.len()}),json!({"files":saved})))
+    }
+}
+
 pub struct FtpDataAnalyzer;
 impl PcapAnalyzer for FtpDataAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ftp_data",name:"FTP 数据通道重组",group:AnalyzerGroup::Files,description:"FTP 控制通道 PASV/PORT/RETR/STOR 关联数据连接,按文件名重组传输文件",default_enabled:true,heavy:true}}
@@ -2675,7 +2720,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),Box::new(IrcDccAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
