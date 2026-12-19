@@ -492,8 +492,26 @@ impl PcapAnalyzer for UdpExfilAnalyzer{
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,src,dst,sport,dport,length(payload),payload FROM packets WHERE session_id=?1 AND protocol='udp'").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,i64>(5)?,r.get::<_,Vec<u8>>(6)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
-        let mut items=Vec::new();for r in rows{let (packet_no,src,dst,sport,dport,len,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;let long_label=String::from_utf8_lossy(&payload).split(|c:char|!c.is_ascii_alphanumeric()&&c!='-'&&c!='.').any(|x|x.len()>=32);if len>=512||long_label{items.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"sport":sport,"dport":dport,"len":len,"long_label":long_label}))}}
-        Ok(result("udp_exfil",json!({"items":items.len()}),json!({"items":items})))
+        let mut items=Vec::new();
+        // Generic UDP flow reassembly: exfil/challenge data split across datagrams
+        // reassembles into files/flags only after concatenation in packet order.
+        let mut flows=std::collections::BTreeMap::<(String,String,i64,i64),(Vec<u8>,usize)>::new();
+        for r in rows{let (packet_no,src,dst,sport,dport,len,payload)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;let long_label=String::from_utf8_lossy(&payload).split(|c:char|!c.is_ascii_alphanumeric()&&c!='-'&&c!='.').any(|x|x.len()>=32);if len>=512||long_label{items.push(json!({"packet_no":packet_no,"src":src,"dst":dst,"sport":sport,"dport":dport,"len":len,"long_label":long_label}))}
+            let sp=sport.unwrap_or(0);let dp=dport.unwrap_or(0);
+            if sp==53||dp==53||sp==123||dp==123{continue}
+            if payload.is_empty(){continue}
+            let key=(src.clone().unwrap_or_default(),dst.clone().unwrap_or_default(),sp,dp);
+            let e=flows.entry(key).or_default();
+            e.0.extend_from_slice(&payload);e.1+=1;
+        }
+        let mut reassembled=0usize;
+        for ((src,dst,sp,dp),(blob,count)) in flows.iter(){
+            if *count<4||blob.len()<64||blob.len()>64*1024*1024{continue}
+            let clean=|x:&str|x.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'_'}).take(24).collect::<String>();
+            let name=format!("udpflow_{}_{}_{}_{}.bin",clean(src),clean(dst),sp,dp);
+            if db.store_file_artifact(session_id,"udp_flow_reassembly",&name,None,blob,json!({"src":src,"dst":dst,"sport":sp,"dport":dp,"packets":count})).is_ok(){reassembled+=1}
+        }
+        Ok(result("udp_exfil",json!({"items":items.len(),"reassembled_flows":reassembled}),json!({"items":items})))
     }
 }
 
