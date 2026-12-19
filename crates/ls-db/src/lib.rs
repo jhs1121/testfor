@@ -267,6 +267,16 @@ CREATE TABLE IF NOT EXISTS settings(
         let rc=Arc::new(out);self.payload_cache.borrow_mut().insert(session_id.to_string(),rc.clone());Ok(rc)
     }
 
+    pub fn packets_by_protocol(&self, session_id: &str, protocol_like: &str) -> Result<Vec<(u64,i64,serde_json::Value,Vec<u8>)>> {
+        let mut stmt=self.conn.prepare("SELECT packet_no,ts_ns,summary_json,payload FROM packets WHERE session_id=?1 AND protocol LIKE ?2 ORDER BY packet_no LIMIT 20000").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(params![session_id,protocol_like],|r|{
+            let summary:String=r.get(2)?;
+            Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)?,serde_json::from_str::<serde_json::Value>(&summary).unwrap_or(json!({})),r.get::<_,Vec<u8>>(3)?))
+        }).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut out=Vec::new();for row in rows{out.push(row.map_err(|e|ls_core::CoreError::Database(e.to_string()))?)}
+        Ok(out)
+    }
+
     pub fn query_packets(&self, session_id: &str, page: u32, page_size: u32, protocol_filter: Option<&str>, ip_filter: Option<&str>) -> Result<serde_json::Value> {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 1000);

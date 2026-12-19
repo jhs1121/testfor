@@ -101,10 +101,25 @@ fn linux_dialog_available() -> bool {
 }
 
 #[tauri::command]
+fn probe_input_file(path: String) -> String {
+    let input=std::path::PathBuf::from(&path);
+    let ext=input.extension().map(|x|x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext=="evtx"{return "log".into()}
+    if let Ok(mut file)=std::fs::File::open(&input){
+        use std::io::Read;
+        let mut data=vec![0u8;8192];
+        if let Ok(n)=file.read(&mut data){
+            if ls_pcap::is_candump_sample(&data[..n]){return "traffic".into()}
+        }
+    }
+    if ext=="log"{"log".into()}else{"traffic".into()}
+}
+
+#[tauri::command]
 fn pick_input_file() -> Option<String> {
     if linux_dialog_available() { return fallback_file_dialog(false,""); }
     rfd::FileDialog::new()
-        .add_filter("流量 / 日志", &["pcap","pcapng","cap","btsnoop","snoop","log","evtx"])
+        .add_filter("流量 / 日志", &["pcap","pcapng","cap","btsnoop","snoop","log","candump","evtx"])
         .add_filter("所有文件", &["*"])
         .pick_file()
         .map(|p|p.to_string_lossy().to_string())
@@ -131,6 +146,7 @@ fn main() {
             query_packets,
             get_packet_hex_dump,
             export_report,
+            probe_input_file,
             pick_input_file,
             pick_report_path
         ])

@@ -18,6 +18,8 @@ pub fn parse_capture(path: &std::path::Path) -> Result<CaptureData> {
         parse_btsnoop(&data)
     } else if data.starts_with(b"RTSS") || data.starts_with(b"GMBU") {
         parse_netmon(&data)
+    } else if let Ok(cap)=parse_candump(&data) {
+        Ok(cap)
     } else {
         parse_pcap(&data)
     }
@@ -45,6 +47,75 @@ fn netmon_linktype(network: u16) -> Option<u32> {
         7 | 8 | 9 => Some(101),
         _ => None,
     }
+}
+
+fn hex_nibble(c:u8)->Option<u8>{
+    match c{b'0'..=b'9'=>Some(c-b'0'),b'a'..=b'f'=>Some(c-b'a'+10),b'A'..=b'F'=>Some(c-b'A'+10),_=>None}
+}
+
+fn decode_hex_ascii(s:&str)->Option<Vec<u8>>{
+    let b=s.as_bytes();if b.len()%2!=0{return None}
+    let mut out=Vec::with_capacity(b.len()/2);
+    for pair in b.chunks_exact(2){out.push((hex_nibble(pair[0])?<<4)|hex_nibble(pair[1])?)}
+    Some(out)
+}
+
+fn candump_timestamp_ns(tok:&str)->i64{
+    let t=tok.trim_matches(|c|c=='('||c==')');
+    let Some((sec,frac))=t.split_once('.')else{return t.parse::<i64>().unwrap_or(0)*1_000_000_000};
+    let sec=sec.parse::<i64>().unwrap_or(0);
+    let mut frac=frac.as_bytes().iter().filter(|c|c.is_ascii_digit()).copied().collect::<Vec<_>>();
+    frac.truncate(9);while frac.len()<9{frac.push(b'0')}
+    sec*1_000_000_000+String::from_utf8_lossy(&frac).parse::<i64>().unwrap_or(0)
+}
+
+pub fn is_candump_sample(data:&[u8])->bool{
+    parse_candump(data).is_ok()
+}
+
+fn parse_candump(data:&[u8])->Result<CaptureData>{
+    let Ok(text)=std::str::from_utf8(data)else{return Err(CoreError::Parse("not candump text".into()))};
+    if text.len()>64*1024*1024{return Err(CoreError::Parse("candump log too large".into()))}
+    let mut packets=Vec::new();
+    for (line_no,line) in text.lines().enumerate(){
+        let line=line.trim();if line.is_empty()||line.starts_with('#')||line.starts_with("//"){continue}
+        let parts=line.split_whitespace().collect::<Vec<_>>();
+        let (ts_ns,frame_idx)=if parts.len()>=3&&parts[0].starts_with('('){
+            (candump_timestamp_ns(parts[0]),2usize)
+        }else if parts.len()>=3&&parts[0].chars().next().map(|c|c.is_ascii_digit()).unwrap_or(false)&&parts[0].contains('.'){
+            (candump_timestamp_ns(parts[0]),2usize)
+        }else if parts.len()>=2{(line_no as i64*1_000_000,1usize)}else{continue};
+        if frame_idx>=parts.len(){continue}
+        let mut owned_frame=String::new();
+        let mut frame_tok=parts[frame_idx];
+        // candump's human-readable terminal form: `can0 7E8 [8] 10 0E ...`.
+        if frame_idx+2<parts.len()&&parts[frame_idx+1].starts_with('[')&&parts[frame_idx+1].ends_with(']'){
+            if let Ok(dlen)=parts[frame_idx+1].trim_matches(|c|c=='['||c==']').parse::<usize>(){
+                if parts.len()>=frame_idx+2+dlen{
+                    let datahex=parts[frame_idx+2..frame_idx+2+dlen].concat();
+                    owned_frame=if dlen>8{format!("{}##0{datahex}",parts[frame_idx])}else{format!("{}#{datahex}",parts[frame_idx])};
+                    frame_tok=&owned_frame;
+                }
+            }
+        }
+        let (idhex,datahex,fd)=if let Some((a,b))=frame_tok.split_once("##"){(a,b.get(1..).unwrap_or(""),true)}else if let Some((a,b))=frame_tok.split_once('#'){(a,b,false)}else{continue};
+        if idhex.is_empty()||idhex.len()>8||!idhex.bytes().all(|c|hex_nibble(c).is_some()){continue}
+        let can_id=u32::from_str_radix(idhex,16).map_err(|_|CoreError::Parse("bad candump can id".into()))?;
+        let remote=datahex.starts_with('R')||datahex.starts_with('r');
+        let payload=if remote{Vec::new()}else{decode_hex_ascii(datahex).ok_or_else(||CoreError::Parse("bad candump data hex".into()))?};
+        if payload.len()>64{continue}
+        let max_len=if fd{64}else{8};
+        let wire_id=if remote{can_id|0x40000000}else{can_id};
+        let mut frame=wire_id.to_be_bytes().to_vec();
+        frame.push(payload.len() as u8);frame.push(if fd{4}else{0});frame.push(0);frame.push(0);
+        frame.extend_from_slice(&payload);frame.resize(8+max_len,0);
+        let mut p=parse_frame(&frame,227)?;
+        p.packet_no=packets.len() as u64+1;p.ts_ns=ts_ns;p.captured_len=frame.len() as u32;p.original_len=frame.len() as u32;p.linktype=227;p.raw_frame=frame;
+        p.summary["candump_line"]=json!(line_no+1);
+        packets.push(p);
+    }
+    if packets.is_empty(){return Err(CoreError::Parse("no candump frames decoded".into()))}
+    Ok(CaptureData{linktype:227,packets,metadata:json!({"format":"candump"})})
 }
 
 fn parse_btsnoop(data: &[u8]) -> Result<CaptureData> {
@@ -443,6 +514,25 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
         }
         return Ok(PacketRecord{protocol:"usb".into(),payload:Vec::new(),summary:json!({"error":"short usbmon frame"}),..Default::default()})
     }
+    if linktype==227{
+        // LINKTYPE_CAN_SOCKETCAN. Classical/FD frames use an 8-byte pseudo-header;
+        // XL uses a different header distinguished by the high bit in octet 5.
+        if frame.len()<8{return Ok(PacketRecord{protocol:"can".into(),payload:frame.to_vec(),summary:json!({"error":"short socketcan frame"}),..Default::default()})}
+        if frame[4]&0x80!=0{
+            let payload_len=if frame.len()>=8{u16::from_be_bytes([frame[6],frame[7]]) as usize}else{0};
+            let payload_end=(12+payload_len).min(frame.len());
+            return Ok(PacketRecord{protocol:"canxl".into(),payload:frame.get(12..payload_end).unwrap_or(&[]).to_vec(),summary:json!({"can_xl":true,"payload_len":payload_len,"sdu_type":frame[5]}),..Default::default()})
+        }
+        let id_flags=u32::from_be_bytes([frame[0],frame[1],frame[2],frame[3]]);
+        let can_id=id_flags&0x1fffffff;
+        let payload_len=frame[4] as usize;
+        let fd_flags=frame[5];
+        let payload_end=(8+payload_len).min(frame.len());
+        let fd=frame.len()>=72||fd_flags&0x04!=0||payload_len>8;
+        return Ok(PacketRecord{protocol:if fd{"canfd"}else{"can"}.into(),payload:frame.get(8..payload_end).unwrap_or(&[]).to_vec(),summary:json!({
+            "can_id":format!("0x{can_id:x}"),"can_id_num":can_id,"extended_can_id":id_flags&0x80000000!=0,"remote_frame":id_flags&0x40000000!=0,"error_frame":id_flags&0x20000000!=0,"payload_len":payload_len,"fd":fd,"fd_flags":fd_flags,"len8_dlc":frame[7]
+        }),..Default::default()})
+    }
     if linktype==105||linktype==127{
         let mut body=frame;
         let mut rt=serde_json::json!(null);
@@ -683,4 +773,32 @@ mod tests{
         let cap=parse_netmon(&f).unwrap();
         assert_eq!(cap.packets.len(),1);assert_eq!(cap.packets[0].protocol,"udp");assert_eq!(cap.packets[0].payload,payload);
     }
+
+#[test]
+fn parses_socketcan_classical_frame(){
+    let frame=[0x00,0x00,0x01,0x23,4,0,0,0,b'f',b'l',b'a',b'g',0,0,0,0];
+    let p=parse_frame(&frame,227).unwrap();
+    assert_eq!(p.protocol,"can");
+    assert_eq!(p.summary["can_id_num"],0x123);
+    assert_eq!(p.payload,b"flag");
+}
+
+
+#[test]
+fn parses_candump_log(){
+    let text=b"(1700000000.000001) can0 123#666c6167\n(1700000000.000002) can0 123#7b6f6b7d\n";
+    let cap=parse_candump(text).unwrap();
+    assert_eq!(cap.linktype,227);
+    assert_eq!(cap.packets.len(),2);
+    assert_eq!(cap.packets[0].payload,b"flag");
+    assert_eq!(cap.packets[0].summary["can_id_num"],0x123);
+    let cap=parse_candump(b"can0  7E8   [4]  66 6C 61 67\ncan0  7E8   [4]  7B 6F 6B 7D\n").unwrap();
+    assert_eq!(cap.packets.len(),2);
+    assert_eq!(cap.packets[0].payload,b"flag");
+    let cap=parse_candump(b"can0  123   [11]  66 6C 61 67 7B 66 64 5F 6F 6B 7D\n").unwrap();
+    assert_eq!(cap.packets.len(),1);
+    assert_eq!(cap.packets[0].payload,b"flag{fd_ok}");
+    assert_eq!(cap.packets[0].summary["fd"],true);
+}
+
 }

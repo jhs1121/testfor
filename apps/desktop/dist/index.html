@@ -96,17 +96,19 @@ async function init(){
   if(window.__TAURI__?.event?.listen){
     window.__TAURI__.event.listen('tauri://drag-drop',ev=>{
       const p=ev.payload?.paths?.[0];if(!p)return;
-      if(isLogPath(p)){document.getElementById('logPath').value=p;analyzeLog()}else{document.getElementById('pcapPath').value=p;updateSelectedPath();analyzePcap()}
+      routeInputFile(p,true)
     }).catch(()=>{});
   }
 }
 function recentFiles(){try{return JSON.parse(localStorage.getItem('recentFiles')||'[]')}catch(e){return[]}}
 function rememberFile(p){if(!p)return;const rows=[p,...recentFiles().filter(x=>x!==p)].slice(0,6);localStorage.setItem('recentFiles',JSON.stringify(rows));renderRecentFiles()}
 function renderRecentFiles(){const el=document.getElementById('recentFiles');if(!el)return;const rows=recentFiles();el.innerHTML=rows.length?'<span class="small">最近文件</span>'+rows.map(p=>`<button title="${esc(p)}" onclick="useRecentFile(decodeURIComponent('${jsq(p)}'))">${esc(p.split('\\').pop().split('/').pop())}</button>`).join(''):''}
-function useRecentFile(p){if(isLogPath(p)){document.getElementById('logPath').value=p}else{document.getElementById('pcapPath').value=p;updateSelectedPath()}}
+function useRecentFile(p){routeInputFile(p,false)}
 function updateSelectedPath(){const p=document.getElementById('pcapPath').value.trim();document.getElementById('selectedPath').textContent=p||'尚未选择文件'}
 function isLogPath(p){return /\.(log|evtx)$/i.test(p||'')}
-async function pickInputFile(){try{const p=await call('pick_input_file',{});if(p){if(isLogPath(p)){document.getElementById('logPath').value=p;analyzeLog()}else{document.getElementById('pcapPath').value=p;updateSelectedPath();analyzePcap()}}}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
+async function inputKind(p){try{return await call('probe_input_file',{path:p})}catch(e){return isLogPath(p)?'log':'traffic'}}
+async function routeInputFile(p,autostart=true){const kind=await inputKind(p);if(kind==='log'){document.getElementById('logPath').value=p;if(autostart)analyzeLog()}else{document.getElementById('pcapPath').value=p;updateSelectedPath();if(autostart)analyzePcap()}}
+async function pickInputFile(){try{const p=await call('pick_input_file',{});if(p)await routeInputFile(p,true)}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function pickReportPath(){try{const p=await call('pick_report_path',{format:'html'});if(p)document.getElementById('exportPath').value=p}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function analyzePcap(){try{updateSelectedPath();setOut('<div class="warn">正在解析流量并运行全部分析器，请稍候...</div><div class="progress-note">大文件会先建立本地 SQLite 缓存，后续打开会更快。</div>');const r=await call('analyze_pcap',{path:document.getElementById('pcapPath').value.trim()});rememberFile(document.getElementById('pcapPath').value.trim());state={result:r,tab:'overview',packets:null,packetHex:null,modulesOpen:{},catalog:state.catalog};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}
 async function analyzeLog(){try{setOut('<div class="warn">正在导入日志并运行日志模块...</div>');const r=await call('analyze_log',{path:document.getElementById('logPath').value.trim()});rememberFile(document.getElementById('logPath').value.trim());state={result:r,tab:'modules',packets:null,packetHex:null,modulesOpen:{},catalog:state.catalog};render()}catch(e){setOut(`<pre class="err">${esc(e)}</pre>`)}}

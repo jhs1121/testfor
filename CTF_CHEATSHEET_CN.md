@@ -78,6 +78,7 @@ target\release\ls-cli.exe --catalog   :: 查全部 164 个 op
 |---|---|
 | Modbus 数据外泄（fc15/16/6 写寄存器/线圈藏数据） | `modbus` 模块 `exfil` 节：自动聚合作弊写入、环回去重、`base64_decode` 偏移爆破解码、`deep_decode` 递归多层解码；按功能码+寄存器地址拆分 covert stream，0/1 寄存器值自动 MSB bit-pack，low-byte 通道落盘；真实 Huntress Bussing Around 已自动恢复 ZIP、密码和 flag |
 | Modbus 扫描/侦察题 | `modbus` transactions：功能码分布、异常功能码、扫描节奏 |
+| CAN/车辆总线隐写 | SocketCAN linktype 227 与 candump `.log`/终端文本直接导入；自动提取 ID 低字节、ID LSB bitstream、载荷首字节/整流、时间差低字节，重组 ISO-TP/UDS；H7CTF Kick the CAN 已自动命中精确 flag |
 | S7 / IEC104 题 | `s7comm`/`iec104` 模块：DB 读写、遥测 interrogation |
 
 **多层编码通用心法**：流量里的外泄数据常见编码链 base64→xor单字节、hex→base64、base64→zlib。`deep_decode` 自动尝试这些链并给出转换链标注（如 `["base64","xor_55"]`），artifact 落盘解码结果；解不出来的多层自定义编码属于题目人工环节——拿 artifact 去 CyberChef 接力。

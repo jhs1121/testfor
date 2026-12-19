@@ -635,7 +635,7 @@
   "id": "can_pcap",
   "name": "CAN bus (PCAP)",
   "group": "ics_iot",
-  "description": "SocketCAN linktype 227-229, UDS/OBD-II + ECU Reset + 总线泛洪",
+  "description": "SocketCAN linktype 227/CC/FD/XL 与 candump 文本日志；CAN ID/载荷/时序隐写流、ISO-TP/UDS 重组、ECU Reset 与总线泛洪",
   "default_enabled": true,
   "heavy": false
  },

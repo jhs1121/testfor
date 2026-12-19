@@ -4,6 +4,7 @@ use serde_json::json;
 
 mod asr;
 mod attack;
+mod can;
 mod coverage;
 pub mod decode;
 mod protocols;
