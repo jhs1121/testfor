@@ -395,6 +395,179 @@ fn scan_private_key_blob(name: &str, data: &[u8], depth: usize, keys: &mut BTree
     }
 }
 
+// ---- Weak RSA key recovery (VolgaCTF KeyGreed style): extract certificate
+// moduli from TLS handshakes, factor them by pairwise GCD, and rebuild usable
+// private keys so the existing RSA decryption chain picks them up.
+
+fn der_tlv(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
+    if pos + 2 > data.len() { return None }
+    let tag = data[pos];
+    let mut len = data[pos + 1] as usize;
+    let mut hdr = 2usize;
+    if len & 0x80 != 0 {
+        let n = len & 0x7f;
+        if n == 0 || n > 3 || pos + 2 + n > data.len() { return None }
+        len = 0;
+        for i in 0..n { len = (len << 8) | data[pos + 2 + i] as usize }
+        hdr = 2 + n;
+    }
+    if pos + hdr + len > data.len() { return None }
+    Some((tag, pos + hdr, len))
+}
+
+/// Locate RSA modulus/exponent inside a certificate DER: find the rsaEncryption
+/// OID, then the following BIT STRING wrapping SEQUENCE(INTEGER n, INTEGER e).
+fn rsa_pubkey_from_cert(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let oid = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    let pos = der.windows(oid.len()).position(|w| w == oid)?;
+    let mut scan = pos + oid.len();
+    while scan + 4 < der.len() {
+        if der[scan] == 0x03 {
+            if let Some((_, content, blen)) = der_tlv(der, scan) {
+                let bits = &der[content..content + blen];
+                if bits.len() > 10 && bits[0] == 0x00 {
+                    let inner = &bits[1..];
+                    if inner.first() == Some(&0x30) {
+                        if let Some((_, seq_content, _)) = der_tlv(inner, 0) {
+                            if let Some((t1, n_off, n_len)) = der_tlv(inner, seq_content) {
+                                if t1 == 0x02 && n_len >= 96 {
+                                    let mut nb = inner[n_off..n_off + n_len].to_vec();
+                                    while nb.first() == Some(&0) { nb.remove(0); }
+                                    if let Some((t2, e_off, e_len)) = der_tlv(inner, n_off + n_len) {
+                                        if t2 == 0x02 && e_len <= 8 {
+                                            return Some((nb, inner[e_off..e_off + e_len].to_vec()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scan += 1;
+        if scan > pos + 600 { break }
+    }
+    None
+}
+
+fn cert_moduli_from_stream(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    // TLS record: 0x16 0x03 xx len(2); handshake Certificate type 0x0b len(3)
+    while pos + 9 < data.len() {
+        if data[pos] == 0x16 && data[pos + 1] == 0x03 {
+            let rec_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+            let body = pos + 5;
+            if body + rec_len <= data.len() && rec_len >= 4 && data[body] == 0x0b {
+                let hs_len = ((data[body + 1] as usize) << 16) | ((data[body + 2] as usize) << 8) | data[body + 3] as usize;
+                let hs = &data[body + 4..(body + 4 + hs_len).min(body + rec_len)];
+                if hs.len() >= 3 {
+                    let total = ((hs[0] as usize) << 16) | ((hs[1] as usize) << 8) | hs[2] as usize;
+                    let mut cp = 3usize;
+                    while cp + 3 <= hs.len() && cp < 3 + total + 3 {
+                        let clen = ((hs[cp] as usize) << 16) | ((hs[cp + 1] as usize) << 8) | hs[cp + 2] as usize;
+                        if cp + 3 + clen > hs.len() { break }
+                        let cert = &hs[cp + 3..cp + 3 + clen];
+                        if let Some((n, e)) = rsa_pubkey_from_cert(cert) {
+                            if !out.iter().any(|(en, _)| *en == n) { out.push((n, e)) }
+                        }
+                        cp += 3 + clen;
+                    }
+                }
+            }
+            pos = body + rec_len;
+        } else { pos += 1 }
+    }
+    out
+}
+
+fn biguint_gcd(a: &rsa::BigUint, b: &rsa::BigUint) -> rsa::BigUint {
+    let zero = rsa::BigUint::default();
+    let mut x = a.clone();
+    let mut y = b.clone();
+    while y != zero {
+        let r = x % y.clone();
+        x = y;
+        y = r;
+    }
+    x
+}
+
+fn biguint_modinv(e: &rsa::BigUint, m: &rsa::BigUint) -> Option<rsa::BigUint> {
+    use num_bigint_dig::BigInt;
+    use num_bigint_dig::Sign::Plus;
+    let to_bi = |x: &rsa::BigUint| BigInt::from_biguint(Plus, x.clone());
+    let mut old_r = to_bi(e);
+    let mut r = to_bi(m);
+    let mut old_s = BigInt::from(1u32);
+    let mut s = BigInt::from(0u32);
+    let zero = BigInt::from(0u32);
+    while r != zero {
+        let q = old_r.clone() / r.clone();
+        let tmp_r = old_r.clone() - q.clone() * r.clone();
+        old_r = r.clone();
+        r = tmp_r;
+        let tmp_s = old_s.clone() - q * s.clone();
+        old_s = s.clone();
+        s = tmp_s;
+    }
+    let mbi = to_bi(m);
+    let mut v = old_s % mbi.clone();
+    if v < zero { v += mbi }
+    v.to_biguint()
+}
+
+/// Returns (evidence entries). Inserts recovered keys into `keys` by modulus.
+fn recover_weak_rsa_keys(db: &SessionDb, session_id: &str, keys: &mut BTreeMap<Vec<u8>, (String, rsa::RsaPrivateKey)>) -> Vec<serde_json::Value> {
+    let mut moduli = Vec::<(Vec<u8>, Vec<u8>, String)>::new();
+    if let Ok(streams) = db.list_streams(session_id) {
+        if let Some(arr) = streams.as_array() {
+            for st in arr.iter().filter(|s| s["transport"].as_str() == Some("tcp")) {
+                let Some(sid) = st["stream_id"].as_i64() else { continue };
+                let Ok(chunks) = db.stream_payloads(session_id, sid) else { continue };
+                let mut directions = BTreeMap::<u8, Vec<u8>>::new();
+                for (dir, data) in chunks.iter() { directions.entry(*dir).or_default().extend_from_slice(data) }
+                for (dir, joined) in directions {
+                    for (n, e) in cert_moduli_from_stream(&joined) {
+                        if !moduli.iter().any(|(en, _, _)| *en == n) {
+                            moduli.push((n, e, format!("tcp_stream_{sid}_dir{dir}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut evidence = Vec::new();
+    for i in 0..moduli.len() {
+        for j in (i + 1)..moduli.len() {
+            let (n1, e1, src1) = &moduli[i];
+            let (n2, _, src2) = &moduli[j];
+            let a = rsa::BigUint::from_bytes_be(n1);
+            let b = rsa::BigUint::from_bytes_be(n2);
+            let g = biguint_gcd(&a, &b);
+            let one = rsa::BigUint::from(1u32);
+            if g > one && g < a {
+                let p = g.clone();
+                let q = a.clone() / g.clone();
+                let phi = (p.clone() - rsa::BigUint::from(1u32)) * (q.clone() - rsa::BigUint::from(1u32));
+                let eb = rsa::BigUint::from_bytes_be(e1);
+                if let Some(d) = biguint_modinv(&eb, &phi) {
+                    if let Ok(key) = rsa::RsaPrivateKey::from_components(a.clone(), eb.clone(), d, vec![p.clone(), q.clone()]) {
+                        insert_rsa_private_key(keys, "rsa_gcd_factor", key);
+                        evidence.push(serde_json::json!({
+                            "shared_factor_hex": hex::encode(p.to_bytes_be()),
+                            "modulus_hex_head": hex::encode(&n1[..n1.len().min(16)]),
+                            "sources": [src1, src2],
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    evidence
+}
+
 fn collect_tls_private_keys(db: &SessionDb, session_id: &str) -> BTreeMap<Vec<u8>, (String, rsa::RsaPrivateKey)> {
     let mut keys = BTreeMap::new();
     if let Ok(Some(meta)) = db.get_setting(&format!("capture_meta:{session_id}")) {
@@ -421,6 +594,10 @@ fn collect_tls_private_keys(db: &SessionDb, session_id: &str) -> BTreeMap<Vec<u8
     }
     if let Ok(rows) = db.list_artifacts_for_flags(session_id) {
         for (name, data) in rows { scan_private_key_blob(&name, &data, 0, &mut keys) }
+    }
+    let weak = recover_weak_rsa_keys(db, session_id, &mut keys);
+    if !weak.is_empty() {
+        eprintln!("recovered {} weak RSA keys by gcd factoring", weak.len());
     }
     keys
 }

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 md5.workspace = true
+num-bigint-dig.workspace = true
 ls-core = { path = "../ls-core" }
 ls-db = { path = "../ls-db" }
 ls-pcap = { path = "../ls-pcap" }
