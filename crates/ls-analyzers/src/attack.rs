@@ -260,12 +260,81 @@ impl PcapAnalyzer for SqliAnalyzer{
                 observations.push((sid,expr,pos,threshold,content_len));
             }
         }
+        // Time-based blind injection: `if(cond,sleep(N),0)` probes encode the
+        // oracle in response latency rather than content.  Group consecutive
+        // same-direction packets per HTTP flow and measure request→response gaps.
+        let mut time_obs=Vec::<(i64,String,u32,u32,u64)>::new();
+        if let Ok(mut tstmt)=db.conn.prepare("SELECT ts_ns,sport,dport,payload FROM packets WHERE session_id=?1 AND protocol='tcp' ORDER BY ts_ns LIMIT 200000"){
+            if let Ok(trows)=tstmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Vec<u8>>(3)?))){
+                let mut flows=std::collections::BTreeMap::<(i64,i64),Vec<(i64,bool,Vec<u8>)>>::new();
+                for row in trows.flatten(){
+                    let (ts,sport,dport,payload)=row;
+                    if payload.is_empty(){continue}
+                    let is_http_port=|p:Option<i64>|matches!(p,Some(x) if x==80||x==8080||(8000..=9999).contains(&x));
+                    if !(is_http_port(sport)||is_http_port(dport)){continue}
+                    let to_server=is_http_port(dport)&&!is_http_port(sport);
+                    let key=(if to_server{sport.unwrap_or(0)}else{dport.unwrap_or(0)},if to_server{dport.unwrap_or(0)}else{sport.unwrap_or(0)});
+                    flows.entry(key).or_default().push((ts,to_server,payload));
+                }
+                for (_,pkts) in flows{
+                    let mut i=0usize;
+                    while i<pkts.len(){
+                        let (ts,to_server,payload)=&pkts[i];
+                        if !to_server{i+=1;continue}
+                        let text=String::from_utf8_lossy(payload);
+                        if !(text.starts_with("GET ")||text.starts_with("POST ")){i+=1;continue}
+                        let first=text.split("\r\n").next().unwrap_or("");
+                        let parts=first.split_whitespace().collect::<Vec<_>>();
+                        let url=if parts.len()>=2{url_decode(parts[1])}else{String::new()};
+                        let mut j=i+1;let mut resp_ts=None;
+                        while j<pkts.len(){if !pkts[j].1{resp_ts=Some(pkts[j].0);j+=1}else{break}}
+                        if let Some(rt)=resp_ts{
+                            let delay_ms=((rt-*ts)/1_000_000).max(0) as u64;
+                            let has_sleep=url.to_ascii_lowercase().contains("sleep(")||url.to_ascii_lowercase().contains("benchmark(");
+                            if has_sleep{
+                                if let Some(c)=blind_re.captures(&url){
+                                    let expr=space_re.replace_all(c[1].trim()," ").to_string();
+                                    let pos=c[2].parse::<u32>().unwrap_or(0);
+                                    let threshold=c[3].parse::<u32>().unwrap_or(0);
+                                    time_obs.push((0,expr,pos,threshold,delay_ms));
+                                }
+                            }
+                        }
+                        i+=1;
+                    }
+                }
+            }
+        }
+        // Latencies are continuous; split into short/long at the largest gap so
+        // the two-state oracle inference sees a clean binary channel.
+        if !time_obs.is_empty(){
+            let mut delays=time_obs.iter().map(|x|x.4).collect::<Vec<_>>();
+            delays.sort();
+            let mut cut=None::<u64>;let mut best_gap=0u64;
+            for w in delays.windows(2){let g=w[1]-w[0];if g>best_gap{best_gap=g;cut=Some(w[0]+g/2)}}
+            if let Some(c)=cut{
+                for o in time_obs.iter_mut(){o.4=if o.4>c{1}else{0}}
+            }
+        }
         let mut blind=infer_blind_sqli(&observations);
+        let time_blind=infer_blind_sqli(&time_obs);
+        if time_blind["extractions"].as_array().map(|x|!x.is_empty()).unwrap_or(false){
+            if let Some(obj)=blind.as_object_mut(){obj.insert("time_based".into(),time_blind);}
+            else{blind=time_blind}
+        }
         if let Some(arr)=blind["extractions"].as_array(){
             for (i,e) in arr.iter().enumerate(){
                 let text=e["text"].as_str().unwrap_or("");
                 if text.len()>=4{
                     db.store_file_artifact(session_id,"blind_sqli",&format!("blind_sqli_{i}.txt"),Some("text/plain"),text.as_bytes(),json!({"expression":e["expression"]})).ok();
+                }
+            }
+        }
+        if let Some(arr)=blind["time_based"]["extractions"].as_array(){
+            for (i,e) in arr.iter().enumerate(){
+                let text=e["text"].as_str().unwrap_or("");
+                if text.len()>=4{
+                    db.store_file_artifact(session_id,"blind_sqli",&format!("blind_sqli_time_{i}.txt"),Some("text/plain"),text.as_bytes(),json!({"expression":e["expression"],"oracle":"time"})).ok();
                 }
             }
         }
