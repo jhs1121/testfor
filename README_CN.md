@@ -27,6 +27,10 @@
 - Bluetooth HCI：HCI H4/H4-with-PHDR/Linux Monitor 与 btsnoop(H1/H4/Linux Monitor)、macOS/Frontline .pklg PacketLogger 解析；L2CAP CID/ATT handle 统计，BTHID DATA 与 BLE ATT notification 键盘报告（含紧凑 7 字节报告）自动按键重建并落盘 decoded keys；A2DP RTP/SBC 音频自动重组并解码为 WAV artifact。
 - RTP/VoIP：SSLKEYLOGFILE（pcapng DSB 或 FTP/HTTP 诊断包内 tar/gzip）驱动的 TLS 1.3 AES-GCM/ChaCha20 与 TLS 1.2 AES-GCM/ChaCha20/AES-CBC（含 encrypt-then-MAC）记录解密；也能从流量/附件/压缩包中恢复 PEM/DER RSA 私钥，解密 TLS1.0–1.2 static-RSA 握手（EMS、TLS1.1 explicit IV、TLS1.0 implicit IV、CBC EtM/classic、RC4、AES-GCM），明文 SIP/SDP 再进入 SDES `AES_CM_128/256_HMAC_SHA1_80/32` SRTP 自动解密（不输出密钥材料）；统一接入 G.711/G.722 WAV、音频内 DTMF、RFC2833、H264/Opus 和 Bell103 FSK 提取链，多路 SDES key 按 SSRC 认证自动匹配。
 - 离线语音识别：`speech_asr` 使用本地 Whisper base.en 量化模型（Candle 纯 Rust 推理，无 Python/外部服务）转写 RTP/PCMU/PCMA/G.722/SRTP 解密后生成的 WAV；自动解析口述字母、NATO phonetic、数字、open/close brace（含 ASR 常见的 race 误识别）、underscore/dash 和大小写提示，生成 transcript artifact 并把候选 flag 送入全局 flags 重扫。模型只在用户显式点击/命令时下载并固定 SHA256，分析过程绝不联网。
+- 认证离线爆破全家桶（全部接入内置 4 万 rockyou 字典并行爆破）：NetNTLMv1（DES 三段）/NetNTLMv2（HMAC-MD5）/Kerberos etype23 RC4-HMAC 与 etype17/18 AES-CTS-HMAC-SHA1（自实现 RFC3961 nfold 反码进位+PBKDF2+kerberos 常量派生+CTS 末两块交换，impacket 交叉验证）/HTTP+SIP Digest MD5/PostgreSQL md5/MySQL native sha1-XOR/VNC DES bit-reverse/MSCHAPv2（PPTP+802.1X，sha1 挑战混合）/Cisco LEAP（MSCHAPv1）/IKEv1 aggressive PSK/WPA-PSK/WEP PTW+Klein/PMKID/ZIP/RDP PFX；RADIUS User-Password XOR-MD5 共享密钥爆破直接还原明文密码（可打印+零填充双校验）；MSSQL TDS Login7 密码 XOR0xA5 半字节交换直接解混淆。
+- QUIC：RFC9001 v1 Initial 公开派生密钥离线解密（HKDF-SHA256→AES-ECB 头保护解除→AES-GCM 解密→CRYPTO 帧重组，无需 keylog），密钥派生逐字节对照 RFC9001 附录 A 官方测试向量；Handshake/Application 走 TLS1.3 keylog 链。
+- 文件传输通道：HTTP 对象、FTP PASV/PORT 数据通道关联（含 RETR/STOR 文件名）、IRC DCC SEND 端口关联、TFTP、明文 SMB2/3 WRITE 按 offset+READ 按 FileId 重组、iSCSI ITT 配对按 LBA 稀疏重组磁盘、USB Mass Storage、RDP/VNC 剪贴板、MAVLink FTP、MIME 邮件附件、git smart-http packfile（纯 Rust delta 链解包+carve+OCR）。
+- 持久化合成回归：`tests/synthetic_regression.py` + 28 个考题 fixture（认证爆破/盲注/隐写/webshell/邮件/文件重组/IKE/PMKID/morse/QUIC 等），当前 28/28 通过。
 - operation registry：165 个 traffic/CLI/MCP operation 名称注册并可分派。
 - 日志模块：25 个通用日志模块；EVTX 按 7 类 Windows 安全/系统事件聚合。
 
