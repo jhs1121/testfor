@@ -2226,6 +2226,59 @@ impl PcapAnalyzer for IkePskAnalyzer{
 
 
 
+
+pub struct VncCrackAnalyzer;
+impl VncCrackAnalyzer{
+    fn vnc_key(pw:&str)->[u8;8]{
+        let mut k=[0u8;8];
+        for (i,b) in pw.as_bytes().iter().take(8).enumerate(){k[i]=b.reverse_bits();}
+        k
+    }
+}
+impl PcapAnalyzer for VncCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"vnc_crack",name:"VNC 认证爆破",group:AnalyzerGroup::Threat,description:"VNC 挑战响应 DES 离线爆破(bit-reversed 密钥)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // server sends "RFB x.y\n", sec types, then 16-byte challenge; client replies 16-byte DES(challenge)
+        let streams=db.list_streams(session_id)?;
+        let mut auths=Vec::new();let mut cracked=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=5900&&pb!=5900&&!(5900..=5910).contains(&pa)&&!(5900..=5910).contains(&pb){continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            let server_port=if (5900..=5910).contains(&pa){pa}else{pb};
+            let server_dir=if pa==server_port{0u8}else{1u8};
+            let mut challenge=Vec::new();let mut response=Vec::new();
+            for (dir,data) in merge_direction_chunks(&chunks){
+                if dir==server_dir{
+                    // find 16-byte challenge after "RFB" banner/security handshake: take last 16-byte-ish window before client reply; heuristic: scan for the banner, then any subsequent 16-byte aligned blob
+                    if challenge.is_empty(){
+                        if let Some(rfb)=data.windows(3).position(|w|w==b"RFB"){
+                            let rest=&data[rfb..];
+                            // challenge is the final 16 bytes of server stream
+                            if rest.len()>=16{challenge=rest[rest.len()-16..].to_vec();}
+                        }
+                    }
+                }else if response.is_empty(){
+                    if data.len()>=16{response=data[data.len()-16..].to_vec();}
+                }
+            }
+            if challenge.len()==16&&response.len()==16{
+                auths.push(json!({"stream_id":sid}));
+                let mut wordlist:Vec<String>=["password","123456","admin","secret","test","vnc","letmein","password123","changeme","qwerty"].iter().map(|x|x.to_string()).collect();
+                wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                for pw in &wordlist{
+                    if ls_crypto::vnc_des_check(pw,&challenge,&response){
+                        cracked.push(json!({"stream_id":sid,"password":pw}));
+                        break
+                    }
+                }
+            }
+        }}
+        Ok(result("vnc_crack",json!({"vnc_auths":auths.len(),"cracked":cracked.len()}),json!({"auths":auths,"cracked_passwords":cracked})))
+    }
+}
+
 pub struct MysqlCrackAnalyzer;
 impl MysqlCrackAnalyzer{
     fn mysql_sha1(data:&[u8])->[u8;20]{use sha1::{Sha1,Digest};let mut h=Sha1::new();h.update(data);let r=h.finalize();let mut o=[0u8;20];o.copy_from_slice(&r);o}
@@ -2381,7 +2434,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),

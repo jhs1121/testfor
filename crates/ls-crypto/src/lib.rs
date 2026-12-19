@@ -789,3 +789,19 @@ pub fn ntlmv1_check(password:&str,challenge:&[u8],response:&[u8])->bool{
     }
     true
 }
+
+pub fn vnc_des_check(password:&str,challenge:&[u8],response:&[u8])->bool{
+    use des::{Des,cipher::{KeyInit,BlockEncrypt}};
+    use des::cipher::generic_array::GenericArray;
+    if challenge.len()<16||response.len()<16{return false}
+    let mut key=[0u8;8];
+    for (i,b) in password.as_bytes().iter().take(8).enumerate(){key[i]=b.reverse_bits();}
+    let cipher=Des::new(GenericArray::from_slice(&key));
+    let mut ct=Vec::new();
+    for half in 0..2{
+        let mut blk=GenericArray::clone_from_slice(&challenge[half*8..half*8+8]);
+        cipher.encrypt_block(&mut blk);
+        ct.extend_from_slice(&blk);
+    }
+    ct==response[..16]
+}
