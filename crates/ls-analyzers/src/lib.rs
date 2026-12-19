@@ -8,6 +8,7 @@ mod can;
 mod coverage;
 pub mod decode;
 mod protocols;
+mod zigbee;
 mod rdpclip;
 mod remaining;
 mod gtp;

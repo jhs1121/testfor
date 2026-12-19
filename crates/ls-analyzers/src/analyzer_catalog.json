@@ -499,7 +499,7 @@
   "id": "zigbee",
   "name": "Zigbee / 802.15.4",
   "group": "ics_iot",
-  "description": "智能家居无线抓包(DLT 195/215/230/283, 不走 IP): 802.15.4 MAC 与 Zigbee NWK/APS/ZCL/ZDP 全层解码, 用网络密钥做 AES-CCM* 解密(密钥可手填、自动读取抓包同目录的 key.txt, 或从空中传输的 Transport Key 里恢复), 还原设备清单与角色、开关/亮度/色温/温湿度等属性时间线、门锁 PIN、Touchlink 与帧计数器倒退(重放)痕迹; 同时识别 Thread / 6LoWPAN",
+  "description": "智能家居无线抓包(DLT 195/215/230 与 ethertype 0x809a, 不走 IP): 802.15.4 MAC 与 Zigbee NWK/APS/ZCL 解码, FCS 校验/单字节修复, 提取 ZCL 字符串与属性报告流; 支持 AES-CCM* NWK/APS 解密、常见/明文泄露密钥、Transport Key/Key-Load Hash 派生密钥恢复和 legacy ENC-only 强证据验证解密",
   "default_enabled": true,
   "heavy": false
  },

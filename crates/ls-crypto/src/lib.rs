@@ -631,6 +631,57 @@ pub(crate) fn strip_fcs(frame:&[u8])->&[u8]{
     }else{frame}
 }
 
+
+use ccm::consts::U4;
+type Aes128CcmZigbee32 = ccm::Ccm<aes::Aes128,U4,U13>;
+type Aes128CcmZigbee64 = ccm::Ccm<aes::Aes128,U8,U13>;
+type Aes128CcmZigbee128 = ccm::Ccm<aes::Aes128,U16,U13>;
+
+/// Decrypt a ZigBee CCM* ciphertext carrying its encrypted MIC/tag.
+/// `mic_len` is normally 4 for ZigBee PRO ENC-MIC32. A zero-length MIC uses
+/// the CCM* encryption-only counter arrangement (message encryption starts at counter block 1).
+pub fn zigbee_ccm_decrypt(key:&[u8],nonce:&[u8;13],aad:&[u8],ciphertext_with_mic:&[u8],mic_len:usize)->Option<Vec<u8>>{
+    if key.len()!=16{return None}
+    match mic_len{
+        4=>{let c=Aes128CcmZigbee32::new_from_slice(key).ok()?;c.decrypt(nonce.into(),Payload{msg:ciphertext_with_mic,aad}).ok()}
+        8=>{let c=Aes128CcmZigbee64::new_from_slice(key).ok()?;c.decrypt(nonce.into(),Payload{msg:ciphertext_with_mic,aad}).ok()}
+        16=>{let c=Aes128CcmZigbee128::new_from_slice(key).ok()?;c.decrypt(nonce.into(),Payload{msg:ciphertext_with_mic,aad}).ok()}
+        0=>{
+            let mut out=ciphertext_with_mic.to_vec();
+            let mut block=[0u8;16];block[0]=1;block[1..14].copy_from_slice(nonce);block[15]=1;
+            let key16:[u8;16]=key.try_into().ok()?;aes128_ctr_crypt(&mut out,&key16,&block);
+            Some(out)
+        }
+        _=>None,
+    }
+}
+
+/// ZigBee Matyas-Meyer-Oseas hash used by the trust-center key-transport/key-load key hashes.
+pub fn zigbee_mmo_hash(input:&[u8])->[u8;16]{
+    use aes::cipher::{BlockEncrypt,KeyInit};
+    let mut out=[0u8;16];
+    let mut padded=input.to_vec();
+    padded.push(0x80);
+    while padded.len()%16!=14{padded.push(0)}
+    let bits=(input.len()*8)as u16;
+    padded.push((bits>>8)as u8);padded.push(bits as u8);
+    for chunk in padded.chunks_exact(16){
+        let cipher=aes::Aes128::new((&out).into());
+        let mut block=aes::cipher::generic_array::GenericArray::from_slice(chunk).clone();cipher.encrypt_block(&mut block);
+        let encrypted:[u8;16]=block.into();
+        for j in 0..16{out[j]=encrypted[j]^chunk[j]}
+    }
+    out
+}
+
+/// ZigBee keyed hash: key-transport uses input 0x00, key-load uses 0x02.
+pub fn zigbee_key_hash(key:&[u8;16],input:u8)->[u8;16]{
+    let mut inner=Vec::with_capacity(17);for b in key{inner.push(*b^0x36)}inner.push(input);
+    let ih=zigbee_mmo_hash(&inner);
+    let mut outer=Vec::with_capacity(32);for b in key{outer.push(*b^0x5c)}outer.extend_from_slice(&ih);
+    zigbee_mmo_hash(&outer)
+}
+
 pub fn wpa_ccmp_decrypt(frame:&[u8],tk:&[u8])->Option<(Vec<u8>,Option<u16>)>{
     let frame=strip_fcs(frame);
     if frame.len()<32{return None}
@@ -682,4 +733,27 @@ pub fn wpa_try_password(password:&str,ssid:&str,aa:&[u8],sa:&[u8],anonce:&[u8],s
         if wpa_mic(&ptk,eapol_zeroed,wpa2)==expected_mic{return true}
     }
     false
+}
+
+#[cfg(test)]
+mod zigbee_tests{
+    use super::*;
+
+    #[test]
+    fn zigbee_nwk_ccm_matches_reference_frame(){
+        let nwk=hex::decode("0912fcff000001d158c50d00006f0d00280100000058c50d00006f0d00004015cd19ab20").unwrap();
+        let mut aad=nwk[..30].to_vec();aad[16]=0x2d;
+        let mut nonce=[0u8;13];nonce[..8].copy_from_slice(&nwk[21..29]);nonce[8..12].copy_from_slice(&nwk[17..21]);nonce[12]=0x2d;
+        let out=zigbee_ccm_decrypt(b"ember EM250 chip",&nonce,&aad,&nwk[30..],4).unwrap();
+        assert_eq!(out,hex::decode("0860").unwrap());
+    }
+
+    #[test]
+    fn zigbee_nwk_ccm_matches_longer_reference_frame(){
+        let nwk=hex::decode("4802fdff4d2c1e7b2800000000072000ffffda1c000031316d646805adc32b8eafa8e32b726e3bb5a52e9376f9f8").unwrap();
+        let mut aad=nwk[..22].to_vec();aad[8]=0x2d;
+        let mut nonce=[0u8;13];nonce[..8].copy_from_slice(&nwk[13..21]);nonce[8..12].copy_from_slice(&nwk[9..13]);nonce[12]=0x2d;
+        let out=zigbee_ccm_decrypt(b"ember EM250 chip",&nonce,&aad,&nwk[22..],4).unwrap();
+        assert_eq!(out,hex::decode("0800130000000000004d2c072000ffffda1c000e").unwrap());
+    }
 }

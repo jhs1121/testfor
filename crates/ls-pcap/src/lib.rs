@@ -53,6 +53,10 @@ fn hex_nibble(c:u8)->Option<u8>{
     match c{b'0'..=b'9'=>Some(c-b'0'),b'a'..=b'f'=>Some(c-b'a'+10),b'A'..=b'F'=>Some(c-b'A'+10),_=>None}
 }
 
+fn hex_encode_ascii(data:&[u8])->String{
+    data.iter().map(|b|format!("{b:02x}")).collect()
+}
+
 fn decode_hex_ascii(s:&str)->Option<Vec<u8>>{
     let b=s.as_bytes();if b.len()%2!=0{return None}
     let mut out=Vec::with_capacity(b.len()/2);
@@ -454,7 +458,191 @@ fn parse_hci_packet(typ:u8, body:&[u8], direction:Option<u32>, adapter:Option<u1
     PacketRecord{protocol,payload,summary,..Default::default()}
 }
 
+
+fn le_u16_at(data:&[u8],pos:usize)->Option<u16>{
+    data.get(pos..pos+2).map(|x|u16::from_le_bytes([x[0],x[1]]))
+}
+
+fn zbee_addr(data:&[u8],pos:usize,mode:u8)->Option<(String,usize)>{
+    match mode{
+        2=>le_u16_at(data,pos).map(|v|(format!("0x{v:04x}"),2)),
+        3=>data.get(pos..pos+8).map(|x|(x.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(":"),8)),
+        _=>Some(("".into(),0)),
+    }
+}
+
+fn ieee802154_crc16(data:&[u8])->u16{
+    let mut crc=0u16;
+    for &byte in data{
+        let mut ch=byte;
+        for _ in 0..8{
+            if ((crc&1)!=0)^((ch&1)!=0){crc=(crc>>1)^0x8408}else{crc>>=1}
+            ch>>=1;
+        }
+    }
+    crc
+}
+
+fn zcl_fixed_type_len(typ:u8)->Option<usize>{
+    match typ{
+        0x08|0x10|0x18|0x20|0x28|0x30|0x38|0xe8|0xf0=>Some(1),
+        0x09|0x19|0x21|0x29|0x31|0x39|0xe9|0xf1=>Some(2),
+        0x0a|0x1a|0x22|0x2a|0x32|0x3a=>Some(3),
+        0x0b|0x1b|0x23|0x2b|0x33|0x3b|0xea=>Some(4),
+        0x0c|0x1c|0x24|0x2c|0x34|0x3c=>Some(5),
+        0x0d|0x1d|0x25|0x2d|0x35|0x3d=>Some(6),
+        0x0e|0x1e|0x26|0x2e|0x36|0x3e|0xeb=>Some(7),
+        0x0f|0x1f|0x27|0x2f|0x37|0x3f=>Some(8),
+        _=>None,
+    }
+}
+
+fn zcl_value_len(data:&[u8],pos:usize,typ:u8)->Option<usize>{
+    if let Some(n)=zcl_fixed_type_len(typ){return data.get(pos..pos+n).map(|_|n)}
+    match typ{
+        0x41|0x42|0x43|0x44=>{let n=*data.get(pos)?as usize;data.get(pos+1..pos+1+n).map(|_|1+n)}
+        0x4a|0x4b=>{let n=le_u16_at(data,pos)?as usize;data.get(pos+2..pos+2+n).map(|_|2+n)}
+        _=>None,
+    }
+}
+
+pub fn parse_zcl_report_records(data:&[u8])->Vec<serde_json::Value>{
+    let mut out=Vec::new();let mut pos=0usize;
+    while pos+3<=data.len()&&out.len()<12{
+        let attr=le_u16_at(data,pos).unwrap_or(0);let typ=data[pos+2];pos+=3;
+        let Some(vlen)=zcl_value_len(data,pos,typ)else{break};
+        let value=&data[pos..pos+vlen];
+        out.push(json!({"attribute":format!("0x{attr:04x}"),"attribute_num":attr,"type":format!("0x{typ:02x}"),"type_num":typ,"value_hex":hex_encode_ascii(value),"value_preview":String::from_utf8_lossy(value).chars().take(80).collect::<String>()}));
+        pos+=vlen;
+    }
+    out
+}
+
+fn parse_zigbee_frame(frame:&[u8],has_fcs:bool)->Result<PacketRecord>{
+    let mut fcs_note=serde_json::Value::Null;
+    let mut work=frame;
+    if has_fcs&&frame.len()>=4{
+        let body=&frame[..frame.len()-2];
+        let expected=ieee802154_crc16(body);
+        let actual=le_u16_at(frame,frame.len()-2).unwrap_or(0);
+        fcs_note=json!({"present":true,"valid":expected==actual,"expected":format!("0x{expected:04x}"),"actual":format!("0x{actual:04x}")});
+        work=body;
+    }
+    if work.len()<3{return Ok(PacketRecord{protocol:"ieee802154".into(),payload:work.to_vec(),summary:json!({"error":"short 802.15.4 frame"}),..Default::default()})}
+    let fcf=u16::from_le_bytes([work[0],work[1]]);
+    let frame_type=(fcf&7)as u8;let mac_security=fcf&0x0008!=0;let pan_compression=fcf&0x0040!=0;
+    let dst_mode=((fcf>>10)&3)as u8;let version=((fcf>>12)&3)as u8;let src_mode=((fcf>>14)&3)as u8;
+    let mac_seq=work[2];let mut pos=3usize;
+    let mut dst_pan=None;let mut src_pan=None;let mut dst_addr=None;let mut src_addr=None;
+    if dst_mode!=0{
+        if let Some(pan)=le_u16_at(work,pos){dst_pan=Some(pan);pos+=2}
+        if let Some((addr,used))=zbee_addr(work,pos,dst_mode){if !addr.is_empty(){dst_addr=Some(addr)}pos+=used}
+    }
+    if src_mode!=0{
+        if pan_compression{src_pan=dst_pan}else if let Some(pan)=le_u16_at(work,pos){src_pan=Some(pan);pos+=2}
+        if let Some((addr,used))=zbee_addr(work,pos,src_mode){if !addr.is_empty(){src_addr=Some(addr)}pos+=used}
+    }
+    if pos>work.len(){return Ok(PacketRecord{protocol:"ieee802154".into(),payload:work.to_vec(),summary:json!({"error":"truncated 802.15.4 addressing","fcf":format!("0x{fcf:04x}")}),..Default::default()})}
+    if mac_security{
+        // IEEE 802.15.4 auxiliary security header: control, frame counter, optional key identifier.
+        if work.len()<pos+5{return Ok(PacketRecord{protocol:"ieee802154".into(),payload:Vec::new(),summary:json!({"error":"truncated mac security header","mac_seq":mac_seq}),..Default::default()})}
+        let sc=work[pos];pos+=5;
+        let key_mode=(sc>>3)&3;
+        if key_mode==2{pos+=5}else if key_mode==3{pos+=9}
+    }
+    let mac_payload=work.get(pos..).unwrap_or(&[]);
+    let mut summary=json!({
+        "fcf":format!("0x{fcf:04x}"),"frame_type":frame_type,"frame_type_name":match frame_type{0=>"beacon",1=>"data",2=>"ack",3=>"mac_command",5=>"multipurpose",_=>"reserved"},
+        "mac_seq":mac_seq,"dst_pan":dst_pan.map(|x|format!("0x{x:04x}")),"src_pan":src_pan.map(|x|format!("0x{x:04x}")),"dst_addr":dst_addr,"src_addr":src_addr,"pan_compression":pan_compression,"frame_version":version,"mac_security":mac_security,"mac_payload_offset":pos
+    });
+    if !fcs_note.is_null(){summary["fcs"]=fcs_note}
+    let mut payload=mac_payload.to_vec();
+    let mut protocol="ieee802154".to_string();
+    // Zigbee NWK header. Extended source/destination and source-route fields precede security/payload.
+    if frame_type==1&&mac_payload.len()>=8{
+        let nfcf=le_u16_at(mac_payload,0).unwrap_or(0);
+        let nframe_type=(nfcf&3)as u8;let proto_version=((nfcf>>2)&0xf)as u8;
+        if (2..=3).contains(&proto_version){
+            let ndst=le_u16_at(mac_payload,2).unwrap_or(0);let nsrc=le_u16_at(mac_payload,4).unwrap_or(0);
+            let radius=mac_payload[6];let nseq=mac_payload[7];let mut npos=8usize;
+            let discover=((nfcf>>6)&3)as u8;let multicast=nfcf&0x0100!=0;let security=nfcf&0x0200!=0;let source_route=nfcf&0x0400!=0;
+            let ext_dst=nfcf&0x0800!=0;let ext_src=nfcf&0x1000!=0;
+            if ext_dst&&mac_payload.len()>=npos+8{summary["nwk_ext_dst"]=json!(mac_payload[npos..npos+8].iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(":"));npos+=8}
+            if ext_src&&mac_payload.len()>=npos+8{summary["nwk_ext_src"]=json!(mac_payload[npos..npos+8].iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(":"));npos+=8}
+            if source_route&&mac_payload.len()>=npos+2{
+                let relay_count=mac_payload[npos]as usize;summary["nwk_relay_count"]=json!(relay_count);npos+=2+relay_count.saturating_mul(2);
+            }
+            summary["nwk"]=json!({"fcf":format!("0x{nfcf:04x}"),"frame_type":nframe_type,"protocol_version":proto_version,"dst":format!("0x{ndst:04x}"),"dst_num":ndst,"src":format!("0x{nsrc:04x}"),"src_num":nsrc,"radius":radius,"seq":nseq,"discover_route":discover,"multicast":multicast,"security":security,"source_route":source_route});
+            let mut encrypted=false;
+            if security&&mac_payload.len()>=npos+5{
+                let aux_offset=npos;
+                let sc=mac_payload[npos];let sec_level=sc&7;let key_mode=(sc>>3)&3;let ext_nonce=sc&0x20!=0;
+                let fc32=u32::from_le_bytes([mac_payload[npos+1],mac_payload[npos+2],mac_payload[npos+3],mac_payload[npos+4]]);
+                npos+=5;
+                let mut ext_src=None;
+                if ext_nonce&&mac_payload.len()>=npos+8{ext_src=Some(hex_encode_ascii(&mac_payload[npos..npos+8]));npos+=8}
+                let mut key_seq=None;
+                if key_mode==1&&mac_payload.len()>=npos+1{key_seq=Some(mac_payload[npos]);summary["nwk_key_sequence"]=json!(key_seq);npos+=1}
+                summary["nwk_security"]=json!({"control":format!("0x{sc:02x}"),"control_num":sc,"security_level":sec_level,"key_id_mode":key_mode,"extended_nonce":ext_nonce,"extended_source_hex":ext_src,"frame_counter":fc32,"key_sequence":key_seq,"aux_offset":aux_offset,"ciphertext_offset":npos,"nwk_frame_len":mac_payload.len()});
+                encrypted=true;
+            }
+            if npos<=mac_payload.len(){
+                let npayload=&mac_payload[npos..];
+                payload=npayload.to_vec();
+                protocol="zigbee".into();
+                summary["nwk_payload_len"]=json!(npayload.len());
+                summary["nwk_encrypted"]=json!(encrypted);
+                if !encrypted&&nframe_type==1&&!npayload.is_empty(){summary["nwk_command"]=json!({"command":format!("0x{:02x}",npayload[0]),"command_num":npayload[0]});}
+                if !encrypted&&nframe_type==0&&npayload.len()>=7{
+                    // Zigbee APS data header for normal unicast delivery.
+                    let afc=npayload[0];let aps_frame_type=afc&3;let delivery=(afc>>2)&3;let aps_security=afc&0x20!=0;
+                    if aps_frame_type==0&&(delivery==0||delivery==2)&&!aps_security{
+                        let dst_ep=npayload[1];let cluster=le_u16_at(npayload,2).unwrap_or(0);let profile=le_u16_at(npayload,4).unwrap_or(0);let src_ep=npayload[6];let counter=npayload.get(7).copied().unwrap_or(0);
+                        let zpos=8.min(npayload.len());
+                        payload=npayload[zpos..].to_vec();
+                        summary["aps"]=json!({"control":format!("0x{afc:02x}"),"delivery_mode":delivery,"dst_endpoint":dst_ep,"src_endpoint":src_ep,"cluster":format!("0x{cluster:04x}"),"cluster_num":cluster,"profile":format!("0x{profile:04x}"),"profile_num":profile,"counter":counter});
+                        if payload.len()>=3{
+                            let zfc=payload[0];let mut zp=1usize;let mut manufacturer=None;
+                            if zfc&0x04!=0&&payload.len()>=zp+2{manufacturer=Some(le_u16_at(&payload,zp).unwrap_or(0));zp+=2}
+                            if payload.len()>=zp+2{
+                                let tsn=payload[zp];let cmd=payload[zp+1];zp+=2;
+                                let zpayload=&payload[zp.min(payload.len())..];
+                                let reports=if cmd==0x0a{parse_zcl_report_records(zpayload)}else{Vec::new()};
+                                summary["zcl"]=json!({"control":format!("0x{zfc:02x}"),"frame_type":zfc&3,"manufacturer_specific":zfc&4!=0,"manufacturer_code":manufacturer.map(|x|format!("0x{x:04x}")),"manufacturer_code_num":manufacturer,"direction_server_to_client":zfc&8!=0,"tsn":tsn,"command":format!("0x{cmd:02x}"),"command_num":cmd,"reports":reports});
+                                payload=zpayload.to_vec();
+                                protocol="zigbee_zcl".into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(PacketRecord{
+        protocol,payload,
+        src:summary["nwk"]["src"].as_str().map(str::to_string).or_else(||summary["src_addr"].as_str().map(str::to_string)),
+        dst:summary["nwk"]["dst"].as_str().map(str::to_string).or_else(||summary["dst_addr"].as_str().map(str::to_string)),
+        sport:summary["aps"]["src_endpoint"].as_u64().map(|x|x as u16),dport:summary["aps"]["dst_endpoint"].as_u64().map(|x|x as u16),
+        summary,..Default::default()
+    })
+}
+
 pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
+    if linktype==195{return parse_zigbee_frame(frame,true)}
+    if linktype==215{
+        // NONASK_PHY carries preamble(4)+SFD(1)+PHR(usually 1) before the MAC frame.
+        for skip in [6usize,7]{
+            if frame.len()>skip+8{
+                let mut rec=parse_zigbee_frame(&frame[skip..],true)?;
+                if rec.protocol!="ieee802154"||rec.summary["error"].is_null(){
+                    rec.summary["phy_header_len"]=json!(skip);rec.summary["wpan_offset"]=json!(skip);
+                    return Ok(rec)
+                }
+            }
+        }
+        return parse_zigbee_frame(frame,true)
+    }
+    if linktype==230{return parse_zigbee_frame(frame,false)}
     if linktype==276{
         // LINKTYPE_LINUX_SLL2: 20-byte header, proto(2) res(2) ifindex(4) hatype(2) pkttype(1) halen(1) addr(8)
         if frame.len()<20{return Ok(PacketRecord{protocol:"sll2".into(),payload:frame.to_vec(),summary:json!({"error":"short sll2"}),..Default::default()})}
@@ -553,6 +741,11 @@ pub fn parse_frame(frame: &[u8], linktype: u32) -> Result<PacketRecord> {
             if cur.len() < pos + 4 { return Err(CoreError::Parse("short vlan frame".into())); }
             ethertype = u16::from_be_bytes(cur[pos+2..pos+4].try_into().unwrap());
             pos += 4;
+        }
+        if ethertype == 0x809a {
+            let mut rec=parse_zigbee_frame(&cur[pos..],true)?;
+            rec.summary["ethertype"]=json!(ethertype);rec.summary["wpan_offset"]=json!(pos);
+            return Ok(rec)
         }
         if ethertype == 0x0806 {
             let arp=&cur[pos..];
