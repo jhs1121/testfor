@@ -805,3 +805,118 @@ pub fn vnc_des_check(password:&str,challenge:&[u8],response:&[u8])->bool{
     }
     ct==response[..16]
 }
+
+fn krb5_gcd(a:usize,b:usize)->usize{if b==0{a}else{krb5_gcd(b,a%b)}}
+pub fn krb5_nfold(input:&[u8],outlen:usize)->Vec<u8>{
+    let inlen=input.len();
+    let lcm=inlen*outlen/krb5_gcd(inlen,outlen);
+    // build bigstr: copies rotated right by 13*i bits
+    let mut bigstr=Vec::new();
+    for rep in 0..(lcm/inlen){
+        let nbits=inlen*8;
+        let rot=(13*rep)%nbits;
+        let mut rb=vec![0u8;inlen];
+        for i in 0..nbits{
+            let bit=(input[i/8]>>(7-(i%8)))&1;
+            let j=(i+rot)%nbits;
+            rb[j/8]|=bit<<(7-(j%8));
+        }
+        bigstr.extend_from_slice(&rb);
+    }
+    // add slices of outlen as big-endian ones' complement integers
+    let mut acc=vec![0u8;outlen];
+    for chunk in bigstr.chunks(outlen){
+        // big-endian addition with end-around carry
+        let mut carry=1u32; // ones complement: add then fold carry; start by plain add
+        carry=0;
+        for i in (0..outlen).rev(){
+            let s=acc[i] as u32+chunk[i] as u32+carry;
+            acc[i]=(s&0xff) as u8;
+            carry=s>>8;
+        }
+        while carry>0{
+            let mut c2=carry;carry=0;
+            for i in (0..outlen).rev(){
+                let s=acc[i] as u32+(c2&0xff)+carry;
+                acc[i]=(s&0xff) as u8;
+                carry=s>>8;
+                c2>>=8;
+            }
+        }
+    }
+    acc
+}
+pub fn krb5_aes_dk(base:&[u8],constant:&[u8],keylen:usize)->Vec<u8>{
+    use aes::cipher::{KeyInit,BlockEncrypt,generic_array::GenericArray};
+    // DR: encrypt nfold(constant,16) repeatedly
+    let seed=krb5_nfold(constant,16);
+    let mut out=Vec::new();
+    let mut blk=seed.clone();
+    while out.len()<keylen{
+        let mut g=GenericArray::clone_from_slice(&blk);
+        if base.len()==16{
+            let a=aes::Aes128::new(GenericArray::from_slice(base));
+            a.encrypt_block(&mut g);
+        }else{
+            let a=aes::Aes256::new(GenericArray::from_slice(base));
+            a.encrypt_block(&mut g);
+        }
+        let mut enc=[0u8;16];enc.copy_from_slice(&g);
+        out.extend_from_slice(&enc);
+        blk=enc.to_vec();
+    }
+    out.truncate(keylen);
+    out
+}
+pub fn krb5_aes_cts_decrypt(key:&[u8],cipher:&[u8])->Option<Vec<u8>>{
+    use aes::cipher::{KeyInit,BlockDecrypt,generic_array::GenericArray};
+    if cipher.len()<16{return None}
+    let dec_blk=|blk:&[u8]|->[u8;16]{
+        let mut g=GenericArray::clone_from_slice(blk);
+        if key.len()==16{let a=aes::Aes128::new(GenericArray::from_slice(key));a.decrypt_block(&mut g);}else{let a=aes::Aes256::new(GenericArray::from_slice(key));a.decrypt_block(&mut g);}
+        let mut o=[0u8;16];o.copy_from_slice(&g);o
+    };
+    if cipher.len()==16{return Some(dec_blk(cipher).to_vec())}
+    let mut blocks:Vec<Vec<u8>>=Vec::new();
+    let mut p=0usize;
+    while p<cipher.len(){blocks.push(cipher[p..cipher.len().min(p+16)].to_vec());p+=16;}
+    if blocks.len()<2{return None}
+    let lastlen=blocks.last().unwrap().len();
+    let mut plaintext=Vec::new();
+    let mut prev=vec![0u8;16];
+    for bb in &blocks[..blocks.len()-2]{
+        let d=dec_blk(bb);
+        for i in 0..16{plaintext.push(d[i]^prev[i]);}
+        prev=bb.clone();
+    }
+    let bb=dec_blk(&blocks[blocks.len()-2]);
+    let mut lastplaintext=Vec::new();
+    for i in 0..lastlen{lastplaintext.push(bb[i]^blocks[blocks.len()-1][i]);}
+    let omitted=&bb[lastlen..];
+    let mut padded=blocks[blocks.len()-1].clone();padded.extend_from_slice(omitted);
+    let d2=dec_blk(&padded);
+    for i in 0..16{plaintext.push(d2[i]^prev[i]);}
+    plaintext.extend_from_slice(&lastplaintext);
+    Some(plaintext)
+}
+pub fn krb5_aes_check(password:&str,salt:&[u8],etype:i64,usage:u32,cipher:&[u8])->bool{
+    use hmac::{Hmac,Mac};
+    if cipher.len()<32{return false}
+    let keylen=if etype==17{16}else{32};
+    let mut tkey=vec![0u8;keylen];
+    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password.as_bytes(),salt,4096,&mut tkey);
+    // constants: usage(4B BE) | 0xAA for encryption key, 0x99 for checksum
+    let mut enc_const=usage.to_be_bytes().to_vec();enc_const.push(0xAA);
+    let mut mac_const=usage.to_be_bytes().to_vec();mac_const.push(0x55);
+    let base=krb5_aes_dk(&tkey,b"kerberos",keylen);
+    let ke=krb5_aes_dk(&base,&enc_const,keylen);
+    let kc=krb5_aes_dk(&base,&mac_const,keylen);
+    let body=&cipher[..cipher.len()-12];
+    let expect_hmac=&cipher[cipher.len()-12..];
+    let plain=match krb5_aes_cts_decrypt(&ke,body){Some(p)=>p,None=>return false};
+    type HmacSha1=Hmac<sha1::Sha1>;
+    let mut mac=<HmacSha1 as Mac>::new_from_slice(&kc).unwrap();
+    mac.update(&plain);
+    let tag=mac.finalize().into_bytes();
+    &tag[..12]==expect_hmac
+}

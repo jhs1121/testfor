@@ -736,6 +736,7 @@ impl PcapAnalyzer for KerberosAnalyzer{
             if packets.len()<100{packets.push(json!({"packet_no":pn,"origin":origin,"msg_type":found_type,"etypes":et,"strings":strings.into_iter().filter(|x|x.len()<=64).take(15).collect::<Vec<_>>() ,"kerberoast":roast}))}
         }
         let mut hashcat=Vec::new();let mut roast_blobs=Vec::<(String,Vec<u8>,Vec<u8>,String,String)>::new();
+        let mut aes_roast_blobs=Vec::<(Vec<u8>,String,String)>::new();
         for pk in &packets{
             if let Some(r)=pk.get("kerberoast").and_then(|x|if x.is_null(){None}else{Some(x)}){
                 let realm=realms.iter().next().cloned().unwrap_or_default();
@@ -744,7 +745,11 @@ impl PcapAnalyzer for KerberosAnalyzer{
                 if r["etype"].as_i64()==Some(23){
                     let csum_b=hex::decode(r["checksum16"].as_str().unwrap_or("")).unwrap_or_default();
                     let edata_b=hex::decode(r["edata"].as_str().unwrap_or("")).unwrap_or_default();
-                    if csum_b.len()==16&&!edata_b.is_empty(){roast_blobs.push((r["kind"].as_str().unwrap_or("").to_string(),csum_b,edata_b,user.clone(),realm.clone()))}
+                    if csum_b.len()==16&&!edata_b.is_empty(){roast_blobs.push((r["kind"].as_str().unwrap_or("").to_string(),csum_b.clone(),edata_b.clone(),user.clone(),realm.clone()))}
+                    if [17,18].contains(&r["etype"].as_i64().unwrap_or(0)){
+                        let mut full=csum_b.clone();full.extend_from_slice(&edata_b);
+                        aes_roast_blobs.push((full,user.clone(),realm.clone()));
+                    }
                     if r["kind"].as_str()==Some("TGS-REP"){
                         hashcat.push(format!("$krb5tgs$23$*{}${}${}*${}${}",user,realm,spn,r["checksum16"].as_str().unwrap_or(""),r["edata"].as_str().unwrap_or("")))
                     }else{
@@ -769,6 +774,17 @@ impl PcapAnalyzer for KerberosAnalyzer{
                 let verify=hmac_md5_local(&k1,&plain);
                 if verify[..16]==csum[..]{
                     krb_cracked.push(json!({"kind":kind,"user":user,"realm":realm,"password":pw}));
+                    break
+                }
+            }
+        }
+        for (cipher,user,realm) in &aes_roast_blobs{
+            let salt=format!("{realm}{user}").into_bytes();
+            let mut wordlist:Vec<String>=["password","password123","admin","123456","test","nighthawk","secret"].iter().map(|x|x.to_string()).collect();
+            wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+            for pw in &wordlist{
+                if ls_crypto::krb5_aes_check(pw,&salt,17,3,cipher)||ls_crypto::krb5_aes_check(pw,&salt,18,3,cipher)||ls_crypto::krb5_aes_check(pw,&salt,17,8,cipher)||ls_crypto::krb5_aes_check(pw,&salt,18,8,cipher){
+                    krb_cracked.push(json!({"kind":"aes","user":user,"realm":realm,"password":pw}));
                     break
                 }
             }
