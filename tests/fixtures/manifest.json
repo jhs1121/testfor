@@ -114,5 +114,9 @@
  "h2_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{h2_hpack_ok}"
+ },
+ "smb1_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{smb1_file_ok}"
  }
 }

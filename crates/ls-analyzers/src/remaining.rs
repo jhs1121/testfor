@@ -1554,6 +1554,8 @@ impl PcapAnalyzer for SmbFileAnalyzer{
             let chunks=db.stream_payloads(session_id,sid)?;
             // fileid -> accumulated write/read data keyed by fileid hex
             let mut regions:std::collections::BTreeMap<String,Vec<(u64,Vec<u8>)>>=std::collections::BTreeMap::new();
+            let mut smb1_names:std::collections::BTreeMap<String,String>=std::collections::BTreeMap::new();
+            let mut create_queue:Vec<String>=Vec::new();
             for (_dir,data) in merge_iscsi_chunks(&chunks){
                 // parse NetBIOS session framing: 4-byte len prefix per message
                 let mut pos=0usize;
@@ -1586,6 +1588,70 @@ impl PcapAnalyzer for SmbFileAnalyzer{
                             }
                         }
                     }
+                    if msg.len()>=33&&&msg[..4]==b"\xffSMB"{
+                        let cmd=msg[4];
+                        let is_resp=msg[9]&0x80!=0;
+                        let unicode=u16::from_le_bytes([msg[10],msg[11]])&0x8000!=0;
+                        let wc=msg[32] as usize;
+                        let pstart=33usize;
+                        let mid=u16::from_le_bytes([msg[28],msg[29]]);
+                        let _=mid;
+                        if cmd==0xa2&&!is_resp{
+                            // NT_CREATE_ANDX request: filename after params+bytecount
+                            let bcpos=pstart+wc*2;
+                            if bcpos+2<=msg.len(){
+                                let namestart=bcpos+2;
+                                if namestart<msg.len(){
+                                    let namebytes=&msg[namestart..];
+                                    let fname=if unicode{
+                                        let mut u16s=Vec::new();
+                                        let mut i=if (namestart%2)==1&&namebytes.len()>=2&&namebytes[0]==0{1}else{0};
+                                        while i+1<namebytes.len(){
+                                            let c=u16::from_le_bytes([namebytes[i],namebytes[i+1]]);
+                                            if c==0{break}
+                                            u16s.push(c);i+=2;
+                                        }
+                                        String::from_utf16_lossy(&u16s)
+                                    }else{
+                                        let end=namebytes.iter().position(|b|*b==0).unwrap_or(namebytes.len());
+                                        String::from_utf8_lossy(&namebytes[..end.min(255)]).to_string()
+                                    };
+                                    let base=fname.rsplit(|c|c=='\\'||c=='/').next().unwrap_or("");
+                                    if !base.is_empty(){create_queue.push(base.to_string());}
+                                }
+                            }
+                        }else if cmd==0xa2&&is_resp&&wc>=3{
+                            // response: fid at pstart+1 (after oplock byte)
+                            if pstart+3<=msg.len(){
+                                let fid=u16::from_le_bytes([msg[pstart+1],msg[pstart+2]]);
+                                if let Some(name)=create_queue.first().cloned(){
+                                    smb1_names.insert(format!("smb1_{fid}"),name);
+                                    create_queue.remove(0);
+                                }
+                            }
+                        }else if cmd==0x2f&&!is_resp&&wc>=6{
+                            // WRITE_ANDX request
+                            let fid=u16::from_le_bytes([msg[pstart],msg[pstart+1]]);
+                            let foff=u32::from_le_bytes([msg[pstart+2],msg[pstart+3],msg[pstart+4],msg[pstart+5]]) as u64;
+                            let dlen=u16::from_le_bytes([msg[pstart+16],msg[pstart+17]]) as usize;
+                            let doff=u16::from_le_bytes([msg[pstart+18],msg[pstart+19]]) as usize;
+                            if doff<=msg.len()&&dlen>0{
+                                let take=dlen.min(msg.len()-doff);
+                                if take>0{regions.entry(format!("smb1_{fid}")).or_default().push((foff,msg[doff..doff+take].to_vec()));}
+                            }
+                        }else if cmd==0x2e&&is_resp&&wc>=5{
+                            // READ_ANDX response
+                            let dlen=u16::from_le_bytes([msg[pstart+6],msg[pstart+7]]) as usize;
+                            let doff=u16::from_le_bytes([msg[pstart+8],msg[pstart+9]]) as usize;
+                            if doff<=msg.len()&&dlen>0{
+                                let take=dlen.min(msg.len()-doff);
+                                if take>0{
+                                    // fid unknown in response; lump into catch-all keyed by length signature
+                                    regions.entry("smb1_read".to_string()).or_default().push((0u64,msg[doff..doff+take].to_vec()));
+                                }
+                            }
+                        }
+                    }
                     pos+=4+mlen;
                 }
             }
@@ -1603,7 +1669,8 @@ impl PcapAnalyzer for SmbFileAnalyzer{
                     img
                 };
                 if blob.len()<8||!blob.iter().any(|b|*b!=0){continue}
-                let fname=format!("smb_file_{sid}_{}.bin",&fid[..8.min(fid.len())]);
+                let dispname=smb1_names.get(&fid).cloned();
+                let fname=if let Some(n)=&dispname{let cl=n.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>();format!("smb_{sid}_{cl}")}else{format!("smb_file_{sid}_{}.bin",&fid[..8.min(fid.len())])};
                 let artifact=db.store_file_artifact(session_id,"smb_file",&fname,Some("application/octet-stream"),&blob,json!({"file_id":fid,"stream_id":sid,"bytes":blob.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
                 files.push(json!({"stream_id":sid,"file_id":fid,"bytes":blob.len(),"artifact":artifact}));
             }
