@@ -2352,6 +2352,48 @@ impl PcapAnalyzer for RadiusCrackAnalyzer{
     }
 }
 
+
+pub struct LeapCrackAnalyzer;
+impl PcapAnalyzer for LeapCrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"leap_crack",name:"LEAP 认证爆破",group:AnalyzerGroup::Threat,description:"Cisco LEAP/MSCHAPv1 8字节挑战 3DES 响应离线爆破",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // LEAP==MSCHAPv1: response24 = ntlmv1-style 3DES of the raw 8-byte challenge (no sha1 mixing)
+        let payloads=db.payloads(session_id)?;
+        let mut challenges=Vec::new();let mut responses=Vec::new();
+        for data in payloads.iter(){
+            for i in 0..data.len().saturating_sub(12){
+                // loose: eap-leap request: type17 ver res count(8?) challenge8 name...
+                // challenge packet: after type17: version(1) reserved(1) count(1)=8 challenge(8)
+                if data[i]==17&&data[i+3]==8&&i+12<=data.len(){
+                    let cand=&data[i+4..i+12];
+                    if cand.iter().any(|b|*b!=0){challenges.push(cand.to_vec());}
+                }
+                // response packet: count(1)=24 response(24) then name
+                if data[i]==17&&data[i+3]==24&&i+28<=data.len(){
+                    let cand=&data[i+4..i+28];
+                    if cand.iter().any(|b|*b!=0){responses.push(cand.to_vec());}
+                }
+            }
+        }
+        let mut cracked=Vec::new();
+        if !challenges.is_empty()&&!responses.is_empty(){
+            let mut wordlist:Vec<String>=["password","password123","admin","123456","test","nighthawk","secret","letmein","cisco"].iter().map(|x|x.to_string()).collect();
+            wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+            for resp in responses.iter().take(4){
+                'outer: for ch in challenges.iter().take(4){
+                    for pw in &wordlist{
+                        if ls_crypto::ntlmv1_check(pw,ch,resp){
+                            cracked.push(json!({"password":pw}));
+                            break 'outer
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result("leap_crack",json!({"challenges":challenges.len(),"responses":responses.len(),"cracked":cracked.len()}),json!({"cracked_passwords":cracked,"note":"Cisco LEAP=EAP type17 MSCHAPv1;与 MSCHAPv2 差别仅在无 sha1 挑战混合"})))
+    }
+}
+
 pub struct Mschapv2CrackAnalyzer;
 impl PcapAnalyzer for Mschapv2CrackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mschapv2_crack",name:"MSCHAPv2 认证爆破",group:AnalyzerGroup::Threat,description:"MSCHAPv2/EAP-MSCHAPv2 挑战响应离线爆破(PPTP/802.1X)",default_enabled:true,heavy:false}}
@@ -2623,7 +2665,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),

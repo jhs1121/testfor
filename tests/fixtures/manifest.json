@@ -94,5 +94,9 @@
  "icmp2_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{icmp_data_two_chars_hidden_ok}"
+ },
+ "leap_test.pcap": {
+  "expect_module": "leap_crack",
+  "expect": "nighthawk"
  }
 }
