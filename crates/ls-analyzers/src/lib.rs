@@ -12,6 +12,7 @@ mod gtp;
 mod phporacle;
 mod srtp;
 mod tls13;
+mod vnc;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalyzerCatalogEntry {
@@ -51,7 +52,7 @@ pub fn core_analyzers() -> Vec<Box<dyn PcapAnalyzer>> {
         Box::new(FlagsAnalyzer),
         Box::new(CovertChannelAnalyzer),
     ];
-    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).chain([Box::new(phporacle::PhpFilterOracleAnalyzer) as Box<dyn PcapAnalyzer>,Box::new(asr::SpeechAsrAnalyzer)]).collect()
+    base.into_iter().chain(protocols::generic_protocol_analyzers()).chain(attack::attack_analyzers()).chain(coverage::coverage_analyzers()).chain(remaining::remaining_analyzers()).chain(gtp::gtp_analyzers()).chain([Box::new(phporacle::PhpFilterOracleAnalyzer) as Box<dyn PcapAnalyzer>,Box::new(asr::SpeechAsrAnalyzer),Box::new(vnc::VncAnalyzer)]).collect()
 }
 
 pub fn run_analyzers(db: &SessionDb, session_id: &str) -> Result<Vec<ModuleResult>> {
@@ -216,7 +217,7 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             }
                         }
                         let decode_start=std::time::Instant::now();
-                        let decoded_chain=if name.starts_with("usb_mouse_trace"){None}else{crate::decode::decode_chain(&data,4)};
+                        let decoded_chain=if name.starts_with("usb_mouse_trace")||name.starts_with("vnc_screen"){None}else{crate::decode::decode_chain(&data,4)};
                         let decode_ms=decode_start.elapsed().as_millis();
                         if decode_ms>20{eprintln!("postpass artifact {name} {} bytes decode_chain {decode_ms}ms",data.len())}
                         if let Some(dd)=decoded_chain{
