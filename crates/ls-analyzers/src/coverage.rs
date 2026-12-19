@@ -1268,7 +1268,7 @@ fn render_mavlink_path(points:&[(f64,f64,f64)],flip_y:bool)->Option<(Vec<u8>,usi
 
 pub struct MavlinkAnalyzer;
 impl PcapAnalyzer for MavlinkAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mavlink",name:"MAVLink",group:AnalyzerGroup::IcsIot,description:"MAVLink v1/v2 UDP 遥测解析：STATUSTEXT 拼接、参数/命令/ACK、GPS/GLOBAL_POSITION_INT CSV 与航迹 PNG、危险空中指令识别",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mavlink",name:"MAVLink",group:AnalyzerGroup::IcsIot,description:"MAVLink v1/v2 UDP 遥测解析：STATUSTEXT 拼接、参数/命令/ACK、GPS/GLOBAL_POSITION_INT CSV 与航迹 PNG、危险空中指令识别、FTP 文件重组",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,sport,dport FROM packets WHERE session_id=?1 AND protocol='udp' AND (sport IN (14550,14580) OR dport IN (14550,14580)) ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,i64>(2).unwrap_or(0),r.get::<_,i64>(3).unwrap_or(0)))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
@@ -1276,10 +1276,16 @@ impl PcapAnalyzer for MavlinkAnalyzer{
         let mut statustexts=Vec::<(i64,u8,u8,String,u16,u8)>::new();let mut params=Vec::new();let mut commands=Vec::new();let mut acks=Vec::new();
         let mut positions=std::collections::BTreeMap::<u8,Vec<(i64,f64,f64,f64,String)>>::new();let mut mission_positions=std::collections::BTreeMap::<u8,Vec<(u16,i64,f64,f64,f64,String,u16)>>::new();
         let mut heartbeats=Vec::new();
+        // FILE_TRANSFER_PROTOCOL (110) reassembly state: session -> current open path,
+        // (session,path) -> sparse offset chunks. FTP inner header: seq u16le@0,
+        // session@2, opcode@3, size@4, req_opcode@5, burst@6, pad@7, offset u32le@8, data@12.
+        let mut ftp_paths=std::collections::BTreeMap::<u8,String>::new();
+        let mut ftp_chunks=std::collections::BTreeMap::<(u8,String),std::collections::BTreeMap<u32,Vec<u8>>>::new();
+        let mut ftp_ops=std::collections::BTreeMap::<String,u64>::new();
         for r in rows{
             let (pn,payload,sport,dport)=r.map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
             for f in parse_mavlink_datagram(&payload){
-                let msg_name=match f.msgid{0=>"HEARTBEAT",1=>"SYS_STATUS",20=>"PARAM_REQUEST_READ",21=>"PARAM_REQUEST_LIST",22=>"PARAM_VALUE",23=>"PARAM_SET",24=>"GPS_RAW_INT",30=>"ATTITUDE",33=>"GLOBAL_POSITION_INT",39=>"MISSION_ITEM",42=>"MISSION_CURRENT",62=>"NAV_CONTROLLER_OUTPUT",73=>"MISSION_ITEM_INT",74=>"VFR_HUD",76=>"COMMAND_LONG",77=>"COMMAND_ACK",105=>"HIGH_LATENCY",253=>"STATUSTEXT",_=>"other"};
+                let msg_name=match f.msgid{0=>"HEARTBEAT",1=>"SYS_STATUS",20=>"PARAM_REQUEST_READ",21=>"PARAM_REQUEST_LIST",22=>"PARAM_VALUE",23=>"PARAM_SET",24=>"GPS_RAW_INT",30=>"ATTITUDE",33=>"GLOBAL_POSITION_INT",39=>"MISSION_ITEM",42=>"MISSION_CURRENT",62=>"NAV_CONTROLLER_OUTPUT",73=>"MISSION_ITEM_INT",74=>"VFR_HUD",76=>"COMMAND_LONG",77=>"COMMAND_ACK",105=>"HIGH_LATENCY",110=>"FILE_TRANSFER_PROTOCOL",253=>"STATUSTEXT",_=>"other"};
                 *type_counts.entry(format!("{}({})",msg_name,f.msgid)).or_insert(0)+=1;
                 let direction=if dport==14550||dport==14580{"to_vehicle"}else if sport==14550||sport==14580{"from_vehicle"}else{"unknown"};
                 let mut row=json!({"packet_no":pn,"direction":direction,"version":f.version,"sequence":f.seq,"system":f.sysid,"component":f.compid,"message_id":f.msgid,"message":msg_name,"payload_len":f.payload.len()});
@@ -1355,6 +1361,29 @@ impl PcapAnalyzer for MavlinkAnalyzer{
                         row["severity"]=json!(severity);row["text"]=json!(text);row["chunk_id"]=json!(chunk_id);row["chunk_seq"]=json!(chunk_seq);
                         if !text.is_empty(){statustexts.push((pn,f.sysid,severity,text,chunk_id,chunk_seq))}
                     },
+                    110=>{
+                        if f.payload.len()>=15{
+                            let ftp=&f.payload[3..];
+                            let seq_no=u16::from_le_bytes([ftp[0],ftp[1]]);
+                            let session=ftp[2];let opcode=ftp[3];let size=ftp[4] as usize;let req_op=ftp[5];
+                            let offset=u32::from_le_bytes([ftp[8],ftp[9],ftp[10],ftp[11]]);
+                            let dend=ftp.len().min(12+size);let data=if dend>12{&ftp[12..dend]}else{&[]};
+                            let opname=match opcode{1=>"terminate",2=>"reset",3=>"list_dir",4=>"open_ro",5=>"read",6=>"create",7=>"write",8=>"remove",9=>"mkdir",10=>"rmdir",11=>"open_wo",13=>"rename",14=>"crc32",15=>"burst_read",128=>"ack",129=>"nak",_=>"other"};
+                            *ftp_ops.entry(format!("{}({})",opname,opcode)).or_insert(0)+=1;
+                            row["ftp_session"]=json!(session);row["ftp_opcode"]=json!(opname);row["ftp_offset"]=json!(offset);row["ftp_size"]=json!(size);row["ftp_seq"]=json!(seq_no);
+                            let text=mavlink_text(data);
+                            if matches!(opcode,3|4|6|11|13)&&!text.is_empty(){
+                                row["ftp_path"]=json!(text);
+                                ftp_paths.insert(session,text.clone());
+                            }
+                            let carries_file_data=opcode==7||(opcode==128&&matches!(req_op,5|7|15))||(opcode==128&&req_op==3);
+                            if carries_file_data&&!data.is_empty(){
+                                let path=if opcode==128&&req_op==3{format!("@listing_s{}",session)}else{ftp_paths.get(&session).cloned().unwrap_or_else(||format!("@unknown_s{}",session))};
+                                ftp_chunks.entry((session,path)).or_default().insert(offset,data.to_vec());
+                            }
+                            if opcode==129&&!text.is_empty(){row["ftp_error"]=json!(text)}
+                        }
+                    },
                     _=>{}
                 }
                 if frames_out.len()<800{frames_out.push(row)}
@@ -1425,7 +1454,36 @@ impl PcapAnalyzer for MavlinkAnalyzer{
             position_summaries.push(json!({"system":sys,"points":pts.len(),"mission":true,"first":pts.first().map(|p|json!({"lat":p.2,"lon":p.3,"alt_m":p.4,"seq":p.0})).unwrap_or(json!(null)),"last":pts.last().map(|p|json!({"lat":p.2,"lon":p.3,"alt_m":p.4,"seq":p.0})).unwrap_or(json!(null)),"path_images":paths}));
         }
         let dangerous=commands.iter().filter(|c|((c["command"].as_u64()==Some(400)&&c["param1"].as_f64().unwrap_or(1.0).abs()<0.1)||c["command"].as_u64()==Some(246))&&(c["airborne_evidence"].as_bool().unwrap_or(false)||c["force_magic"].as_bool().unwrap_or(false))).cloned().collect::<Vec<_>>();
-        Ok(result("mavlink",json!({"frames":type_counts.values().sum::<u64>(),"statustexts":statustexts.len(),"positions":position_summaries.iter().map(|x|x["points"].as_u64().unwrap_or(0)).sum::<u64>(),"commands":commands.len(),"dangerous_commands":dangerous.len()}),json!({"frames":frames_out,"message_counts":type_counts,"statustexts":statustexts.iter().map(|(pn,sys,sev,text,cid,cseq)|json!({"packet_no":pn,"system":sys,"severity":sev,"text":text,"chunk_id":cid,"chunk_seq":cseq})).collect::<Vec<_>>() ,"params":params,"positions":position_summaries,"heartbeats":heartbeats.into_iter().take(100).collect::<Vec<_>>() ,"commands":commands,"acks":acks,"dangerous_commands":dangerous,"artifacts":artifacts.into_iter().map(|a|a["name"].clone()).collect::<Vec<_>>() ,"note":"MAVLink v1/v2 UDP 14550/14580；STATUSTEXT 逐帧与拼接文本均落盘，位置流生成 CSV 和航迹 PNG（north_up 变体更接近 matplotlib 纬度向上视图）"})))
+        // Reassemble FTP file transfers: sort sparse chunks by offset, trim overlaps,
+        // skip leading gaps, cap at 8 MiB, and store each recovered file as an artifact.
+        let mut ftp_files=Vec::new();
+        for ((session,path),chunks) in ftp_chunks{
+            let mut out=Vec::<u8>::new();let mut end=0u32;let mut started=false;let mut truncated=false;
+            for (off,data) in chunks{
+                if out.len()>=8*1024*1024{truncated=true;break}
+                if !started{
+                    if off>4096{continue} // implausible first offset, ignore straggler chunks
+                    if off>0{out.extend(std::iter::repeat(0u8).take(off as usize))}
+                    end=off;started=true;
+                }
+                if off>end+65536{continue} // wild gap: likely unrelated generation
+                let skip=(end as i64-off as i64).clamp(0,data.len() as i64) as usize;
+                if off<end&&skip>=data.len(){continue}
+                let piece=&data[if off<end{skip}else{0}..];
+                if off>end{out.extend(std::iter::repeat(0u8).take((off-end) as usize))}
+                out.extend_from_slice(piece);end=end.max(off+data.len() as u32);
+            }
+            if out.len()>=4{
+                let base=path.rsplit('/').next().unwrap_or(&path).trim_start_matches('@');
+                let safe=base.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'-'|'_'){c}else{'_'}).collect::<String>();
+                let name=if safe.is_empty(){format!("mavlink_ftp_s{session}.bin")}else if path.starts_with("@listing"){format!("mavlink_ftp_listing_s{session}.txt")}else{format!("mavlink_ftp_{safe}")};
+                let mime=if name.ends_with(".txt")||path.starts_with("@listing"){Some("text/plain")}else{None};
+                if let Ok(a)=db.store_file_artifact(session_id,"mavlink_ftp",&name,mime,&out,json!({"session":session,"path":path,"bytes":out.len(),"truncated":truncated})){
+                    artifacts.push(a);ftp_files.push(json!({"session":session,"path":path,"artifact":name,"bytes":out.len(),"truncated":truncated}));
+                }
+            }
+        }
+        Ok(result("mavlink",json!({"frames":type_counts.values().sum::<u64>(),"statustexts":statustexts.len(),"positions":position_summaries.iter().map(|x|x["points"].as_u64().unwrap_or(0)).sum::<u64>(),"commands":commands.len(),"dangerous_commands":dangerous.len(),"ftp_files":ftp_files.len()}),json!({"frames":frames_out,"message_counts":type_counts,"ftp_files":ftp_files,"ftp_op_counts":ftp_ops,"statustexts":statustexts.iter().map(|(pn,sys,sev,text,cid,cseq)|json!({"packet_no":pn,"system":sys,"severity":sev,"text":text,"chunk_id":cid,"chunk_seq":cseq})).collect::<Vec<_>>() ,"params":params,"positions":position_summaries,"heartbeats":heartbeats.into_iter().take(100).collect::<Vec<_>>() ,"commands":commands,"acks":acks,"dangerous_commands":dangerous,"artifacts":artifacts.into_iter().map(|a|a["name"].clone()).collect::<Vec<_>>() ,"note":"MAVLink v1/v2 UDP 14550/14580；STATUSTEXT 逐帧与拼接文本均落盘，位置流生成 CSV 和航迹 PNG（north_up 变体更接近 matplotlib 纬度向上视图）"})))
     }
 }
 
