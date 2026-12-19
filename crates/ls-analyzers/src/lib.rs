@@ -136,6 +136,15 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                                         rows.push((outname,decoded));
                                     }
                                 }
+                                for (kind,func) in [("rtty_audio",crate::decode::try_wav_rtty as fn(&[u8])->Option<Vec<u8>>),("psk31_audio",crate::decode::try_wav_psk31 as fn(&[u8])->Option<Vec<u8>>)]{
+                                    if let Some(decoded)=func(&data){
+                                        let stem=name.rsplit_once('.').map(|x|x.0).unwrap_or(&name);
+                                        let outname=format!("{kind}_{stem}.txt");
+                                        if db.store_file_artifact(session_id,kind,&outname,Some("text/plain"),&decoded,json!({"source_artifact":name,"hint":"audio modulation decoded text"})).is_ok()&&rows.len()<800{
+                                            rows.push((outname,decoded));
+                                        }
+                                    }
+                                }
                             }
                             continue
                         }

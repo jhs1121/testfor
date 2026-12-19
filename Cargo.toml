@@ -69,3 +69,6 @@ candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 byteorder = "1"
+orion-sdr = "0.0.74"
+num-complex = "0.4"
+rustfft = "6.4"

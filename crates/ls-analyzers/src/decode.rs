@@ -782,6 +782,210 @@ pub fn try_ffsk_modem(b:&[u8])->Option<Vec<u8>>{
     if transcript.len()>=32{Some(transcript)}else{None}
 }
 
+fn rtty_freq_pairs(samples:&[i16],rate:u32)->Vec<(f64,f64)>{
+    let n=samples.len().min((rate as usize*3).max(4096)).min(160_000);
+    if n<1024{return Vec::new()}
+    let seg=&samples[..n];
+    let hi=(rate as f64/2.0).min(3400.0);
+    if hi<650.0{return Vec::new()}
+    let step=10.0;
+    let count=((hi-350.0)/step) as usize;
+    let mut spectrum=Vec::with_capacity(count);
+    for i in 0..count{
+        let f=350.0+i as f64*step;
+        spectrum.push((f,goertzel_power(seg,rate,f)));
+    }
+    let mut pairs=Vec::<(f64,f64)>::new();
+    let mut push=|a:f64,b:f64,pairs:&mut Vec<(f64,f64)>|{
+        if a<300.0||b<=a+40.0||b>hi{return}
+        if !pairs.iter().any(|(x,y)|(x-a).abs()<20.0&&(y-b).abs()<20.0){pairs.push((a,b))}
+    };
+    for shift in [170.0,200.0,450.0,850.0]{
+        let mut best:Option<(f64,f64,f64)>=None;
+        for &(f,p) in &spectrum{
+            let target=f+shift;
+            let idx=((target-350.0)/step).round() as isize;
+            if idx<0||idx as usize>=spectrum.len(){continue}
+            let (f2,p2)=spectrum[idx as usize];
+            if (f2-target).abs()>step*0.75{continue}
+            let score=p.min(p2);
+            if best.map(|(s,_,_)|score>s).unwrap_or(true){best=Some((score,f,f2))}
+        }
+        if let Some((_,a,b))=best{push(a,b,&mut pairs)}
+    }
+    // Common amateur/CTF RTTY frequencies.  Polarity is tried separately, so
+    // mark/space order here is only a starting hypothesis.
+    for (a,b) in [(915.0,1085.0),(1000.0,1170.0),(1275.0,1445.0),(2125.0,2295.0)]{push(a,b,&mut pairs)}
+    pairs.truncate(6);
+    pairs
+}
+
+fn baudot_char(code:u8,figures:bool)->Option<char>{
+    if code==0||code==27||code==31{return None}
+    if code==8{return Some('\r')}
+    if code==2{return Some('\n')}
+    if code==4{return Some(' ')}
+    let letter=match code{
+        23=>'Q',19=>'W',1=>'E',10=>'R',16=>'T',21=>'Y',7=>'U',6=>'I',24=>'O',22=>'P',
+        3=>'A',5=>'S',9=>'D',13=>'F',26=>'G',20=>'H',11=>'J',15=>'K',18=>'L',17=>'Z',
+        29=>'X',14=>'C',30=>'V',25=>'B',12=>'N',28=>'M',_=>return None
+    };
+    if !figures{return Some(letter)}
+    match code{
+        23=>Some('1'),19=>Some('2'),1=>Some('3'),10=>Some('4'),16=>Some('5'),21=>Some('6'),7=>Some('7'),6=>Some('8'),24=>Some('9'),22=>Some('0'),
+        3=>Some('-'),5=>Some('\''),9=>Some('$'),13=>Some('!'),26=>Some('&'),20=>Some('#'),11=>Some('\''),15=>Some('('),18=>Some(')'),17=>Some('+'),
+        29=>Some('/'),14=>Some(':'),30=>Some('='),25=>Some('?'),12=>Some(','),28=>Some('.'),_=>Some(letter)
+    }
+}
+
+fn decode_baudot_halfbits(bits:&[u8],width:usize,inverted:bool)->(Vec<u8>,usize,usize){
+    let bit=|idx:usize|bits[idx]^(if inverted{1}else{0});
+    let mut out=Vec::new();let mut valid=0usize;let mut uncertain=0usize;let mut i=0usize;let mut figures=false;
+    while i+width<=bits.len(){
+        if bit(i)!=0{i+=1;continue}
+        let mut code=0u8;let mut unsure=false;
+        for j in 0..5{
+            let a=bit(i+2+j*2);let b=bit(i+3+j*2);
+            if a!=b{unsure=true}
+            if a+b!=0{code|=1<<j}
+        }
+        let stop_ok=(i+12..i+width).all(|x|bit(x)==1);
+        if !stop_ok{i+=1;continue}
+        if unsure{uncertain+=1}
+        valid+=1;
+        if code==27{figures=true}else if code==31{figures=false}else if let Some(ch)=baudot_char(code,figures){out.push(ch as u8)}
+        i+=width;
+    }
+    (out,valid,uncertain)
+}
+
+fn compress_halfbits(bits:&[u8])->Vec<u8>{
+    bits.chunks_exact(2).map(|p|if p[0]+p[1]==0{0}else if p[0]+p[1]==2{1}else{p[0]}).collect()
+}
+
+fn rtty_text_score(text:&[u8],valid:usize,uncertain:usize)->f64{
+    if text.len()<6||valid<6{return 0.0}
+    let printable=printable_ratio(text);
+    let alnum=text.iter().filter(|b|b.is_ascii_alphanumeric()).count() as f64;
+    let distinct=text.iter().collect::<std::collections::BTreeSet<_>>().len() as f64;
+    let upper=String::from_utf8_lossy(text).to_uppercase();
+    let mut score=printable*100.0+alnum+distinct*3.0+valid.min(500) as f64/4.0-uncertain as f64/2.0;
+    if upper.contains("FLAG")||upper.contains("CTF"){score+=100.0}
+    if upper.contains('{')&&upper.contains('}'){score+=50.0}
+    score
+}
+
+
+fn rtty_has_low_rate_fsk(samples:&[i16],rate:u32,pairs:&[(f64,f64)])->bool{
+    // Low-speed RTTY changes frequency tens of times per second.  Voice/noise
+    // decorrelates almost every 400Hz probe cell, while Bell103/FFSK is much
+    // faster and constant carriers do not transition at all.
+    for (fa,fb) in pairs.iter().take(4){
+        let bits=fsk_bits_window(samples,rate,*fa,*fb,400.0,0.0,2400);
+        if bits.len()<80{continue}
+        let changes=bits.windows(2).filter(|w|w[0]!=w[1]).count() as f64/(bits.len()-1) as f64;
+        if (0.015..=0.24).contains(&changes){return true}
+    }
+    false
+}
+
+pub fn try_wav_rtty(b:&[u8])->Option<Vec<u8>>{
+    let (rate,samples)=decode_wav_pcm(b)?;
+    if rate<6000||samples.len()<rate as usize/2{return None}
+    let pairs=rtty_freq_pairs(&samples,rate);
+    if pairs.is_empty()||!rtty_has_low_rate_fsk(&samples,rate,&pairs){return None}
+    let bauds=[45.45,50.0,75.0,100.0,110.0];
+    let mut best:Option<(f64,Vec<u8>,String)>=None;
+    for (fa,fb) in pairs{
+        for baud in bauds{
+            let half_baud=baud*2.0;
+            let sph=rate as f64/half_baud;
+            if sph<2.5{continue}
+            for pi in 0..4usize{
+                let phase=pi as f64*sph*2.0/4.0;
+                let halfbits=fsk_bits_window(&samples,rate,fa,fb,half_baud,phase,8_000);
+                if halfbits.len()<80{continue}
+                for inverted in [false,true]{
+                    let fullbits=compress_halfbits(&halfbits);
+                    let (ascii,ascii_valid)=uart_decode_bytes(&fullbits,inverted);
+                    let ascii_score=rtty_text_score(&ascii,ascii_valid,0);
+                    if ascii_score>0.0{
+                        let meta=format!("rtty-ascii {:.2}baud {:.0}/{:.0}Hz{}",baud,fa,fb,if inverted{" inverted"}else{""});
+                        if best.as_ref().map(|(s,_,_)|ascii_score>*s).unwrap_or(true){best=Some((ascii_score,ascii,meta))}
+                    }
+                    for width in [14usize,15,16]{
+                        let (text,valid,uncertain)=decode_baudot_halfbits(&halfbits,width,inverted);
+                        let score=rtty_text_score(&text,valid,uncertain)+8.0;
+                        if score>0.0{
+                            let meta=format!("rtty-baudot {:.2}baud {:.0}/{:.0}Hz stop{}{}",baud,fa,fb,width-12,if inverted{" inverted"}else{""});
+                            if best.as_ref().map(|(s,_,_)|score>*s).unwrap_or(true){best=Some((score,text,meta))}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (score,text,meta)=best?;
+    if score<70.0||text.len()<8{return None}
+    let mut out=format!("[{meta}]\n").into_bytes();
+    out.extend_from_slice(&text);
+    while matches!(out.last(),Some(0)|Some(b'\r')|Some(b'\n')){out.pop();}
+    Some(out)
+}
+
+pub fn try_wav_psk31(b:&[u8])->Option<Vec<u8>>{
+    use num_complex::Complex32 as C32;
+    use orion_sdr::{codec::psk31::Psk31Stream,sync::psk31_sync::psk31_sync};
+    let (rate,samples)=decode_wav_pcm(b)?;
+    if rate<7000||samples.len()<rate as usize{return None}
+    let cap=samples.len().min(rate as usize*30);
+    // WAV audio is real-valued.  Convert it to an analytic complex baseband
+    // representation before demodulation; this matters especially for QPSK31,
+    // where the mirrored negative-frequency image otherwise corrupts phase.
+    let mut iq:Vec<C32>=samples[..cap].iter().map(|x|C32::new(*x as f32/32768.0,0.0)).collect();
+    let n=iq.len();
+    let mut planner=rustfft::FftPlanner::<f32>::new();
+    let fft=planner.plan_fft_forward(n);
+    let ifft=planner.plan_fft_inverse(n);
+    fft.process(&mut iq);
+    for k in 0..n{
+        if 2*k<n&&k!=0{iq[k]*=2.0}else if 2*k>n{iq[k]=C32::new(0.0,0.0)}
+    }
+    ifft.process(&mut iq);
+    let inv=1.0/n as f32;
+    for x in &mut iq{*x*=inv}
+    let fs=rate as f32;
+    let max_hz=(fs/2.0-100.0).min(3000.0);
+    if max_hz<700.0{return None}
+    let nbits=(cap/(fs/31.25) as usize).saturating_add(32).min(4096);
+    let sync=psk31_sync(&iq,fs,400.0,max_hz,6,3.0,nbits,4);
+    let mut carriers:Vec<f32>=Vec::new();
+    for f in [1000.0,1500.0,2000.0]{carriers.push(f)}
+    for f in sync.iter().map(|x|x.carrier_hz){if !carriers.iter().any(|x|(*x-f).abs()<20.0){carriers.push(f)}}
+    carriers.truncate(7);
+    let mut best:Option<(f64,String,f32,&str)>=None;
+    for carrier in carriers{
+        for (qpsk,mode) in [(false,"bpsk31"),(true,"qpsk31")]{
+            let mut stream=if qpsk{Psk31Stream::new_qpsk(fs,carrier,1.0)}else{Psk31Stream::new_bpsk(fs,carrier,1.0)};
+            let mut text=stream.feed(&iq);
+            text.push_str(&stream.flush());
+            let bytes=text.as_bytes();
+            if bytes.len()<6{continue}
+            let distinct=bytes.iter().collect::<std::collections::BTreeSet<_>>().len();
+            let upper=text.to_uppercase();
+            let mut score=text.len().min(500) as f64+distinct as f64*4.0;
+            if upper.contains("FLAG")||upper.contains("CTF"){score+=100.0}
+            if upper.contains('{')&&upper.contains('}'){score+=50.0}
+            if upper.contains(" CQ ")||upper.starts_with("CQ "){score+=20.0}
+            if best.as_ref().map(|(s,_,_,_)|score>*s).unwrap_or(true){best=Some((score,text,carrier,mode))}
+        }
+    }
+    let (score,text,carrier,mode)=best?;
+    let distinct=text.as_bytes().iter().collect::<std::collections::BTreeSet<_>>().len();
+    if score<34.0||text.len()<8||distinct<4{return None}
+    Some(format!("[{mode} {carrier:.0}Hz]\n{text}").into_bytes())
+}
+
 pub fn try_image_qr(b:&[u8])->Option<Vec<u8>>{
     if !(b.starts_with(b"\x89PNG\r\n\x1a\n")||b.starts_with(b"\xff\xd8\xff")||b.starts_with(b"BM")){return None}
     let img=image::load_from_memory(b).ok()?;
@@ -1340,6 +1544,14 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             let mut c = chain.clone(); c.push("wav_morse".into());
             stack.push((dec, c, depth + 1));
         }
+        if let Some(dec) = timed!("wav_rtty",try_wav_rtty(&cur)) {
+            let mut c = chain.clone(); c.push("wav_rtty".into());
+            stack.push((dec, c, depth + 1));
+        }
+        if let Some(dec) = timed!("wav_psk31",try_wav_psk31(&cur)) {
+            let mut c = chain.clone(); c.push("wav_psk31".into());
+            stack.push((dec, c, depth + 1));
+        }
         if let Some(dec) = timed!("ffsk_modem",try_ffsk_modem(&cur)) {
             let mut c = chain.clone(); c.push("ffsk_modem".into());
             stack.push((dec, c, depth + 1));
@@ -1469,5 +1681,88 @@ mod tests{
         eprintln!("segs {:?}",segs.iter().take(12).collect::<Vec<_>>());
         eprintln!("direct {:?}",try_wav_morse(&wav));
         assert_eq!(try_wav_morse(&wav),Some(b"USERID".to_vec()));
+    }
+
+    fn baudot_encode_bits(text:&str,stop_halfcells:usize)->Vec<u8>{
+        let mut bits=Vec::new();
+        bits.extend([1,1,1,1]);
+        let mut figures=false;
+        for ch in text.chars(){
+            let want_fig=ch.is_ascii_digit()||"-'$!&#()+/:=?,.\" ".contains(ch);
+            if want_fig&&!figures{bits.extend([0,0,1,1,1,1,0,0,1,1,1,1]);bits.extend(std::iter::repeat(1).take(stop_halfcells));figures=true}
+            if !want_fig&&figures{bits.extend([0,0,1,1,1,1,1,1,1,1,1,1]);bits.extend(std::iter::repeat(1).take(stop_halfcells));figures=false}
+            let code=(0u8..32).find(|c|baudot_char(*c,want_fig)==Some(ch)).unwrap_or(4);
+            bits.extend([0,0]);
+            for j in 0..5{let b=(code>>j)&1;bits.extend([b,b])}
+            bits.extend(std::iter::repeat(1).take(stop_halfcells));
+        }
+        bits.extend([1,1,1,1]);
+        bits
+    }
+
+    fn rtty_wav(bits:&[u8],rate:u32,baud:f64,space:f64,mark:f64)->Vec<u8>{
+        let halfbaud=baud*2.0;
+        let len=(bits.len() as f64/halfbaud*rate as f64).ceil() as usize+32;
+        let mut samples=Vec::with_capacity(len);let mut phase=0f64;
+        for i in 0..len{
+            let idx=((i as f64/rate as f64)*halfbaud).floor() as usize;
+            let bit=bits.get(idx).copied().unwrap_or(1);
+            let f=if bit==1{mark}else{space};
+            phase+=2.0*std::f64::consts::PI*f/rate as f64;
+            samples.push((phase.sin()*12000.0) as i16);
+        }
+        wav16(&samples,rate)
+    }
+
+    #[test]
+    fn decodes_baudot_rtty(){
+        let bits=baudot_encode_bits("FLAG 1234",2);
+        let wav=rtty_wav(&bits,8000,45.45,915.0,1085.0);
+        let out=try_wav_rtty(&wav).expect("rtty decode");
+        let text=String::from_utf8_lossy(&out);
+        assert!(text.contains("FLAG 1234"),"{text}");
+    }
+
+    #[test]
+    fn decodes_ascii_rtty(){
+        let text=b"flag{rtty_ascii_ok}";
+        let mut bits=Vec::new();
+        bits.extend([1,1,1,1]);
+        for byte in text{
+            bits.extend([0,0]);
+            for j in 0..8{let b=(byte>>j)&1;bits.extend([b,b])}
+            bits.extend([1,1]);
+        }
+        bits.extend([1,1,1,1]);
+        let wav=rtty_wav(&bits,8000,50.0,1000.0,1170.0);
+        let out=try_wav_rtty(&wav).expect("ascii rtty decode");
+        let text=String::from_utf8_lossy(&out);
+        assert!(text.contains("flag{rtty_ascii_ok}"),"{text}");
+    }
+
+    #[test]
+    fn decodes_bpsk31(){
+        use num_complex::Complex32 as C32;
+        use orion_sdr::modulate::psk31::Bpsk31Mod;
+        let rate=48000u32;
+        let iq=Bpsk31Mod::new(rate as f32,1000.0,1.0).modulate_text(b"flag{psk31_ok}",64,32);
+        let samples:Vec<i16>=iq.iter().map(|x:&C32|(x.re*16000.0) as i16).collect();
+        let wav=wav16(&samples,rate);
+        let out=try_wav_psk31(&wav).expect("psk31 decode");
+        let text=String::from_utf8_lossy(&out);
+        assert!(text.contains("flag{psk31_ok}"),"{text}");
+    }
+
+    #[test]
+    fn decodes_qpsk31(){
+        use num_complex::Complex32 as C32;
+        use orion_sdr::modulate::psk31::Qpsk31Mod;
+        let rate=48000u32;
+        let iq=Qpsk31Mod::new(rate as f32,1500.0,1.0).modulate_text(b"flag{qpsk31_ok}",64,32);
+        let samples:Vec<i16>=iq.iter().map(|x:&C32|(x.re*16000.0) as i16).collect();
+        let wav=wav16(&samples,rate);
+        let out=try_wav_psk31(&wav).expect("qpsk31 decode");
+        let text=String::from_utf8_lossy(&out);
+        assert!(text.contains("flag{qpsk31_ok}"),"{text}");
     }
 }

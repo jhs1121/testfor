@@ -41,3 +41,6 @@ rqrr.workspace = true
 zip.workspace = true
 sevenz-rust2.workspace = true
 unrar-rs.workspace = true
+orion-sdr.workspace = true
+num-complex.workspace = true
+rustfft.workspace = true

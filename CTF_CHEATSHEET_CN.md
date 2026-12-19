@@ -21,7 +21,7 @@ target\release\lovelyspark-clone-app.exe
 | DNS/IPv6/时序隧道 | `tunnel` 模块：DNS hex/base32/base64 子域名自动解码；IPv6 FlowLabel deflate 文件/聊天重组；TCP 小包时序比特流与 56-bit VM 指令帧提取落盘 |
 | 提取文件 | `artifacts` 页/表：HTTP 对象、FTP 传输、carved 文件全部自动落盘；HTTP `206 Content-Range` 分片对象跨流自动重组 |
 | 多层编码/嵌套包 | `flags` 深解码 postpass：ZIP/TAR/gzip/zlib、base64/base85/base32/hex、quoted-printable、UTF-16LE/BE、PNG tEXt/zTXt/iTXt、JSON Base64 值、JSON index/text 排序+反转链自动递归 |
-| 图片/音频隐写 | PNG/JPEG/BMP RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；bit0/bit1 R/G/B bitplane、翻转/旋转变体自动落盘；损坏 PNG 按 scanline 结构+IHDR CRC 爆破宽高；WAV 支持频率 nibble、LSB、DTMF、Morse、Bell103/FFSK Manchester+Hamming(20,15) modem 解码，并导出频谱图 BMP；图片 QR 自动识别，真实 ACTF FFSK modem.wav→QR flag 已验证 |
+| 图片/音频隐写 | PNG/JPEG/BMP RGB LSB（row-major、MSB/LSB、32-bit length 前缀）自动取 payload；bit0/bit1 R/G/B bitplane、翻转/旋转变体自动落盘；损坏 PNG 按 scanline 结构+IHDR CRC 爆破宽高；WAV 支持频率 nibble、LSB、DTMF、Morse、RTTY Baudot/ITA2（45.45/50/75/100/110 baud、1/1.5/2 stop、正反向）、ASCII 8N1 FSK、BPSK31/QPSK31 自动载波/模式识别、Bell103/FFSK Manchester+Hamming(20,15) modem 解码，并导出频谱图 BMP；图片 QR 自动识别，真实 ACTF FFSK modem.wav→QR flag 已验证 |
 | 跨流量密码题 | `flags` 跨 artifact/UDP/DNS 关联：manifest hex key + Base64 密文 XOR、三份 Base64 shares XOR、缺失块 XOR parity 重建、Base64 key halves 校验 SHA-256 后 AES-GCM 解密 |
 | FTP 题 | `ftp` 模块：凭证、传输文件、passive 关联自动提取 |
 | TFTP 题 | `tftp_files` 模块：RRQ/WRQ 按块号重组文件自动落盘 |
