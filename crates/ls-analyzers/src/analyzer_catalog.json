@@ -603,7 +603,7 @@
   "id": "wifi",
   "name": "Wi-Fi (802.11)",
   "group": "ics_iot",
-  "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / Association/EAPOL PMKID / 探针 PNL / Deauth 攻击 / 弱口令首轮爆破与 CCMP/TKIP 解密 / hashcat 22000 证据",
+  "description": "管理帧 / 数据帧 / EAPOL 4-way handshake / Association/EAPOL PMKID / 探针 PNL / Deauth 攻击 / WPA 弱口令首轮爆破与 CCMP/TKIP 解密 / WEP PTW+Klein 已知明文密钥恢复、ICV 校验 RC4 解密 / hashcat 22000 证据",
   "default_enabled": true,
   "heavy": false
  },

@@ -4,6 +4,8 @@ use cipher::block_padding::Pkcs7;
 use ls_core::{CoreError, Result};
 use serde_json::json;
 use sha2::Digest;
+mod wep;
+pub use wep::{wep_decrypt,wep_ethernet_frame,wep_frame_info,wep_recover_key,wep_session,WepRecovery};
 
 pub fn decode_bytes(input:&str,encoding:&str)->Result<Vec<u8>>{
     match encoding.to_ascii_lowercase().as_str(){
@@ -531,7 +533,7 @@ pub fn tkip_rc4_key(frame:&[u8],tk1:&[u8])->Option<[u8;16]>{
     Some(key)
 }
 
-fn crc32_ieee(data:&[u8])->u32{
+pub(crate) fn crc32_ieee(data:&[u8])->u32{
     let mut crc:u32=0xffff_ffff;
     for &b in data{
         crc^=b as u32;
@@ -623,7 +625,7 @@ type Aes128CcmWpa = ccm::Ccm<aes::Aes128,U8,U13>;
 
 /// decrypt one 802.11 CCMP-protected data frame with the temporal key (PTK bytes 32..48).
 /// returns (decrypted_llc_payload, ethertype) — the plaintext after the 802.11 header.
-fn strip_fcs(frame:&[u8])->&[u8]{
+pub(crate) fn strip_fcs(frame:&[u8])->&[u8]{
     if frame.len()>8&&crc32_ieee(&frame[..frame.len()-4])==u32::from_le_bytes([frame[frame.len()-4],frame[frame.len()-3],frame[frame.len()-2],frame[frame.len()-1]]){
         &frame[..frame.len()-4]
     }else{frame}
