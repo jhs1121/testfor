@@ -98,5 +98,9 @@
  "leap_test.pcap": {
   "expect_module": "leap_crack",
   "expect": "nighthawk"
+ },
+ "morse_test.pcap": {
+  "expect_module": "http_objects",
+  "expect": "objects"
  }
 }
