@@ -2028,6 +2028,7 @@ impl PcapAnalyzer for DigestCrackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"digest_crack",name:"Digest 认证爆破",group:AnalyzerGroup::Threat,description:"HTTP/SIP Digest MD5 认证弱口令离线爆破",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let streams=db.list_streams(session_id)?;
+        let mut scans_done=0usize;
         let mut attempts=Vec::new();let mut cracked=Vec::new();
         if let Some(arr)=streams.as_array(){for st in arr{
             let sid=st["stream_id"].as_i64().unwrap_or(0);
@@ -2050,9 +2051,10 @@ impl PcapAnalyzer for DigestCrackAnalyzer{
                     let method=["REGISTER","INVITE","GET","POST","SUBSCRIBE","OPTIONS","PUT","DELETE","MESSAGE","ACK","BYE"].iter().filter_map(|mm|before.rfind(*mm).map(|p|(p,*mm))).max_by_key(|(p,_)|*p).map(|(_,mm)|mm.to_string()).unwrap_or_else(||"GET".to_string());
                     attempts.push(json!({"stream_id":sid,"direction":dir,"user":user,"realm":realm,"uri":uri,"method":method}));
                     if cracked.iter().any(|c:&serde_json::Value|c["user"]==json!(user)&&c["nonce"]==json!(nonce)){continue}
-                    if cracked.len()+attempts.len()>400||cracked.len()>=8{continue} // cap: noise captures with many digest nonces must not multiply the 40k scan
+                    if scans_done>=6{continue} // cap: noise captures with many digest nonces must not multiply the 40k scan
                     let mut wordlist:Vec<String>=["password","123456","admin","test","secret","1234","12345678","password123","qwerty","letmein","changeme","P@ssw0rd","Passw0rd","Password1"].iter().map(|x|x.to_string()).collect();
                     wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                    scans_done+=1;
                     // parallel crack: md5 is cheap but 40k x 3 hashes per candidate adds up
                     let found=std::sync::Mutex::new(None::<String>);
                     let nthreads=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(4).min(8);

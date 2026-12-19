@@ -10,6 +10,10 @@ fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>,
         let sid=s["stream_id"].as_i64().unwrap_or(0);let chunks=db.stream_payloads(session_id,sid)?;
         let mut dirs=[Vec::new(),Vec::new()];
         for (d,p) in chunks.iter(){if (*d as usize)<2{dirs[*d as usize].extend_from_slice(p)}}
+        // fast skip: encrypted/binary noise streams dominate big captures; if
+        // neither direction carries plaintext HTTP markers, no split is needed.
+        let has_http=|d:&[u8]|->bool{d.windows(5).any(|w|w==b"HTTP/")||d.starts_with(b"GET ")||d.starts_with(b"POST")||d.starts_with(b"PUT ")||d.starts_with(b"HEAD")||d.windows(5).any(|w|w==b" HTTP")};
+        if !has_http(&dirs[0])&&!has_http(&dirs[1]){continue}
         let text0=lossy_preview(&dirs[0],16384);let text1=lossy_preview(&dirs[1],16384);
         let server_dir=if [80,8080,8000,8081,8888].contains(&(s["port_a"].as_i64().unwrap_or(0) as u16)){0}else if [80,8080,8000,8081,8888].contains(&(s["port_b"].as_i64().unwrap_or(0) as u16)){1}else if req_re.is_match(&text0)&&!req_re.is_match(&text1){1}else{0};
         let req_dir=1-server_dir;
