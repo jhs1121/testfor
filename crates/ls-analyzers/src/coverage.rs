@@ -2245,6 +2245,60 @@ impl PcapAnalyzer for IkePskAnalyzer{
 
 
 
+
+pub struct TdsAnalyzer;
+impl PcapAnalyzer for TdsAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"tds_crack",name:"MSSQL 登录提取",group:AnalyzerGroup::Threat,description:"MSSQL TDS Login7 用户名/密码 XOR0xA5 解混淆",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let mut creds=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=1433&&pb!=1433{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            let server_dir=if pa==1433{0u8}else{1u8};
+            for (dir,data) in merge_direction_chunks(&chunks){
+                if dir==server_dir{continue}
+                // TDS login packet: type 0x10 header 8B; LOGIN7 offsets at fixed positions
+                let mut scan=0usize;
+                while scan+96<=data.len(){
+                    if data[scan]==0x10{
+                        let base=scan+8;
+                        if base+90<=data.len(){
+                            let uoff=u16::from_le_bytes([data[base+40],data[base+41]]) as usize;
+                            let ulen=u16::from_le_bytes([data[base+42],data[base+43]]) as usize;
+                            let poff=u16::from_le_bytes([data[base+44],data[base+45]]) as usize;
+                            let plen=u16::from_le_bytes([data[base+46],data[base+47]]) as usize;
+                            if uoff>0&&poff>0&&ulen<64&&plen<128{
+                                let deob=|off:usize,len:usize|->String{
+                                    let start=base+off;
+                                    if start+len*2>data.len(){return String::new()}
+                                    let raw=&data[start..start+len*2];
+                                    let mut out=String::new();
+                                    for pair in raw.chunks(2){
+                                        let sw=((pair[0]&0xf)<<4)|(pair[0]>>4);
+                                        let b=sw^0xA5;
+                                        if (32..127).contains(&b){out.push(b as char);}
+                                    }
+                                    out
+                                };
+                                let user=deob(uoff,ulen);let pass=deob(poff,plen);
+                                if !pass.is_empty()||!user.is_empty(){
+                                    creds.push(json!({"stream_id":sid,"user":user,"password":pass}));
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    scan+=1;
+                }
+            }
+        }}
+        Ok(result("tds_crack",json!({"logins":creds.len()}),json!({"logins":creds,"note":"TDS Login7 XOR0xA5 半字节交换解混淆"})))
+    }
+}
+
 pub struct RadiusCrackAnalyzer;
 impl PcapAnalyzer for RadiusCrackAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"radius_crack",name:"RADIUS 口令解密",group:AnalyzerGroup::Threat,description:"RADIUS User-Password XOR-MD5 解密(共享密钥字典爆破)",default_enabled:true,heavy:false}}
@@ -2569,7 +2623,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
