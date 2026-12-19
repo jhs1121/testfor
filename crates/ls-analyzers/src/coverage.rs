@@ -1765,6 +1765,79 @@ impl PcapAnalyzer for WebshellDecodeAnalyzer{
     }
 }
 
+// ---- Protocol field steganography (IP id / TCP seq classic CTF channels) ----
+pub struct FieldStegoAnalyzer;
+impl PcapAnalyzer for FieldStegoAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"field_stego",name:"协议字段隐写",group:AnalyzerGroup::Network,description:"IP identification / TCP 初始序列号字段携带数据的经典隐写重组",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let mut stmt=db.conn.prepare("SELECT packet_no,src,dst,protocol,tcp_seq,tcp_flags,summary_json FROM packets WHERE session_id=?1 ORDER BY packet_no LIMIT 300000").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
+        let mut ipid_flows=std::collections::BTreeMap::<(String,String),Vec<u16>>::new();
+        let mut synseqs=Vec::<u32>::new();
+        for row in rows.flatten(){
+            let (_pn,src,dst,proto,tcp_seq,tcp_flags,sumtxt)=row;
+            let sum:serde_json::Value=serde_json::from_str(&sumtxt).unwrap_or_default();
+            if let (Some(a),Some(b))=(src.clone(),dst.clone()){
+                if let Some(ipid)=sum["ip_id"].as_u64(){
+                    ipid_flows.entry((a,b)).or_default().push(ipid as u16);
+                }
+            }
+            if proto=="tcp"{
+                if let (Some(flags),Some(seq))=(tcp_flags,tcp_seq){
+                    if flags&0x02!=0&&flags&0x10==0{synseqs.push(seq as u32)}
+                }
+            }
+        }
+        let mut artifacts=Vec::<(String,Vec<u8>,String)>::new();
+        let mut evidence=Vec::<serde_json::Value>::new();
+        let mut interesting=0u64;
+        let validate=|bytes:&[u8]|->bool{
+            if bytes.len()<12{return false}
+            let printable=bytes.iter().filter(|b|b.is_ascii_graphic()||b" \r\n\t".contains(b)).count() as f64/bytes.len() as f64;
+            bytes.starts_with(b"PK\x03\x04")||bytes.starts_with(&[0x1f,0x8b])||bytes.starts_with(b"\x89PNG")||bytes.starts_with(b"%PDF")||bytes.starts_with(b"\xff\xd8\xff")||printable>0.8
+        };
+        for ((src,dst),ids) in ipid_flows.iter(){
+            if ids.len()<12{continue}
+            // normal stacks emit incrementing or zero ids; stego channels look random/ascii
+            let mut inc=0usize;let zero=ids.iter().filter(|x|**x==0).count();
+            for w in ids.windows(2){if w[1]==w[0].wrapping_add(1){inc+=1}}
+            if inc*3>=ids.len()*2||zero*2>=ids.len(){continue}
+            let variants:Vec<(&str,Vec<u8>)>=vec![
+                ("be",ids.iter().flat_map(|x|x.to_be_bytes()).collect()),
+                ("hi",ids.iter().map(|x|(x>>8)as u8).collect()),
+                ("lo",ids.iter().map(|x|*x as u8).collect()),
+            ];
+            for (tag,bytes) in variants{
+                if validate(&bytes){
+                    interesting+=1;
+                    artifacts.push((format!("field_stego_ipid_{src}_{dst}_{tag}.bin").replace([':','.'],"_"),bytes.clone(),format!("{src}→{dst}")));
+                    evidence.push(serde_json::json!({"kind":"ip_id","flow":format!("{src}→{dst}"),"variant":tag,"len":bytes.len(),"preview":String::from_utf8_lossy(&bytes[..bytes.len().min(120)]).to_string()}));
+                }
+            }
+        }
+        if synseqs.len()>=6{
+            // initial sequence numbers as 4 ascii bytes (both endiannesses) or low byte streams
+            for (tag,bytes) in [
+                ("be",synseqs.iter().flat_map(|x|x.to_be_bytes()).collect::<Vec<u8>>()),
+                ("le",synseqs.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<u8>>()),
+                ("lo",synseqs.iter().map(|x|*x as u8).collect::<Vec<u8>>()),
+                ("b3",synseqs.iter().map(|x|(x>>24)as u8).collect::<Vec<u8>>()),
+            ]{
+                if validate(&bytes){
+                    interesting+=1;
+                    artifacts.push((format!("field_stego_tcpseq_{tag}.bin"),bytes.clone(),"tcp_syn".into()));
+                    evidence.push(serde_json::json!({"kind":"tcp_initial_seq","variant":tag,"len":bytes.len(),"preview":String::from_utf8_lossy(&bytes[..bytes.len().min(120)]).to_string()}));
+                }
+            }
+        }
+        let mut saved=0u64;
+        for (name,data,srcflow) in artifacts.iter(){
+            if db.store_file_artifact(session_id,"field_stego",name,None,data,serde_json::json!({"flow":srcflow})).is_ok(){saved+=1}
+        }
+        Ok(result("field_stego",serde_json::json!({"channels":interesting,"artifacts":saved}),serde_json::json!({"evidence":evidence,"note":"正常递增/全零 IP id 自动排除；支持 hi/lo/BE 字节序与 TCP SYN 初始序列号"})))
+    }
+}
+
 pub struct GnssAnalyzer;
 fn nmea_checksum_ok(sentence:&str)->bool{
     let body=sentence.strip_prefix('$').unwrap_or(sentence);
@@ -1847,7 +1920,7 @@ impl PcapAnalyzer for GnssAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
