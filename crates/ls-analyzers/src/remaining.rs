@@ -534,14 +534,111 @@ impl PcapAnalyzer for BluetoothAnalyzer{
     }
 }
 
+#[derive(Clone,Debug)]
+struct MouseMoveEvent{buttons:u8,dx:i32,dy:i32}
+
+fn mouse_stream_interpretations(reports:&[(i64,Vec<u8>)])->Vec<(&'static str,Vec<MouseMoveEvent>)>{
+    let mut boot=Vec::new();let mut rid=Vec::new();
+    let mut boot_valid=0usize;let mut boot_total=0usize;
+    let mut rid_valid=0usize;let mut rid_total=0usize;
+    let mut first_values=std::collections::BTreeSet::new();
+    for (_pn,p) in reports{
+        if p.len()<3||p.len()>12{continue}
+        first_values.insert(p[0]);
+        boot_total+=1;if p[0]<=0x0f{boot_valid+=1}
+        if p[1]!=0||p[2]!=0||p[0]!=0{
+            boot.push(MouseMoveEvent{buttons:p[0],dx:p[1] as i8 as i32,dy:p[2] as i8 as i32});
+        }
+        if p.len()>=4{
+            rid_total+=1;if p[1]<=0x0f{rid_valid+=1}
+            if p[2]!=0||p[3]!=0||p[1]!=0{
+                rid.push(MouseMoveEvent{buttons:p[1],dx:p[2] as i8 as i32,dy:p[3] as i8 as i32});
+            }
+        }
+    }
+    let frac=|a:usize,b:usize|if b==0{0.0}else{a as f64/b as f64};
+    let boot_button=frac(boot_valid,boot_total);let rid_button=frac(rid_valid,rid_total);
+    let mut out=Vec::new();
+    let constant_id=first_values.len()==1&&first_values.iter().next().copied().unwrap_or(0)>0;
+    let constant_value=first_values.iter().next().copied().unwrap_or(0);
+    // Report id 1 is genuinely ambiguous with a boot mouse whose left button
+    // stays pressed while drawing; keep both interpretations in that case.
+    let prefer_rid=constant_id&&constant_value!=1&&rid_button>=0.9;
+    if boot.len()>=8&&boot_button>=0.75&&!prefer_rid{out.push(("boot",boot))}
+    // Report-ID layouts put a constant small report number before the button
+    // byte.  When that is ambiguous with a boot mouse, retain both candidates;
+    // the rendered artifacts are cheap and the wrong one is usually visibly noise.
+    if rid.len()>=8&&rid_button>=0.75&&(constant_id||rid_button>boot_button+0.15)&&!out.iter().any(|(_,v)|v.len()==rid.len()&&v.iter().zip(rid.iter()).all(|(a,b)|a.buttons==b.buttons&&a.dx==b.dx&&a.dy==b.dy)){
+        out.push(("report_id",rid));
+    }
+    out
+}
+
+fn mouse_line_points(x0:i64,y0:i64,x1:i64,y1:i64,out:&mut std::collections::BTreeSet<(i64,i64)>){
+    let dx=x1-x0;let dy=y1-y0;
+    let steps=dx.abs().max(dy.abs()).max(1);
+    for i in 0..=steps{
+        let x=x0+dx*i/steps;let y=y0+dy*i/steps;
+        out.insert((x,y));
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum MouseTraceMode{Pen,Continuous}
+
+fn render_mouse_trace(events:&[MouseMoveEvent],mode:MouseTraceMode,flip_y:bool)->Option<(Vec<u8>,usize,usize,usize)>{
+    if events.len()<8{return None}
+    if mode==MouseTraceMode::Pen&&!events.iter().any(|e|e.buttons&1!=0){return None}
+    if mode==MouseTraceMode::Continuous&&!events.iter().any(|e|e.buttons==0&&(e.dx!=0||e.dy!=0)){return None}
+    let mut ink=std::collections::BTreeSet::<(i64,i64)>::new();
+    let mut x=0i64;let mut y=0i64;
+    for e in events{
+        let nx=x+e.dx as i64;let ny=y+e.dy as i64;
+        let draw=match mode{
+            MouseTraceMode::Pen=>e.buttons&1!=0,
+            // Many mouse-drawing captures contain no click state at all: the
+            // continuous movement itself is the ink, while a large one-report
+            // jump is the pen being repositioned.
+            MouseTraceMode::Continuous=>e.buttons==0&&e.dx.abs()<=20&&e.dy.abs()<=20,
+        };
+        if draw{mouse_line_points(x,y,nx,ny,&mut ink)}
+        if ink.len()>1_000_000{return None}
+        x=nx;y=ny;
+    }
+    if ink.len()<24{return None}
+    let minx=ink.iter().map(|p|p.0).min()?;let maxx=ink.iter().map(|p|p.0).max()?;
+    let miny=ink.iter().map(|p|p.1).min()?;let maxy=ink.iter().map(|p|p.1).max()?;
+    let spanx=(maxx-minx).max(1);let spany=(maxy-miny).max(1);
+    if spanx<5&&spany<5{return None}
+    let margin=8.0;
+    let scale=(1900.0/(spanx.max(spany) as f64+1.0)).min(1.0);
+    let width=((spanx as f64+1.0)*scale+margin*2.0).ceil() as usize;
+    let height=((spany as f64+1.0)*scale+margin*2.0).ceil() as usize;
+    if width<16||height<12||width>2200||height>2200{return None}
+    let mut pix=vec![255u8;width*height];
+    for (px,py) in &ink{
+        let sx=((*px-minx) as f64*scale).round() as i64+margin as i64;
+        let yy=if flip_y{maxy-*py}else{*py-miny};
+        let sy=(yy as f64*scale).round() as i64+margin as i64;
+        for oy in -1..=1{for ox in -1..=1{
+            let xx=sx+ox;let yy=sy+oy;
+            if xx>=0&&yy>=0&&(xx as usize)<width&&(yy as usize)<height{pix[yy as usize*width+xx as usize]=0}
+        }}
+    }
+    let img=image::GrayImage::from_raw(width as u32,height as u32,pix)?;
+    let mut cur=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(img).write_to(&mut cur,image::ImageFormat::Png).ok()?;
+    Some((cur.into_inner(),width,height,ink.len()))
+}
+
 pub struct UsbAnalyzer{pub id:&'static str,pub name:&'static str,pub keyboard:bool}
 impl PcapAnalyzer for UsbAnalyzer{
-    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:"USB HID 键盘按键重建（边沿检测/修饰键）和鼠标移动解析",default_enabled:true,heavy:false}}
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:self.id,name:self.name,group:AnalyzerGroup::Files,description:if self.keyboard{"USB HID 键盘按键重建（边沿检测/修饰键）"}else{"USB HID 鼠标轨迹解析与画图 PNG 自动重建"},default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
         let mut stmt=db.conn.prepare("SELECT packet_no,payload,summary_json FROM packets WHERE session_id=?1 AND protocol='usb' ORDER BY packet_no").map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let rows=stmt.query_map(rusqlite::params![session_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).map_err(|e|ls_core::CoreError::Database(e.to_string()))?;
         let mut events=Vec::new();let mut text=String::new();let mut cur_modifier=0u8;
-        let mut mouse_moves=Vec::new();let mut clicks=0u64;
+        let mut mouse_moves=Vec::new();let mut clicks=0u64;let mut mouse_raw=std::collections::BTreeMap::<(i64,i64,i64),Vec<(i64,Vec<u8>)>>::new();
         let mut key_groups=std::collections::BTreeMap::<(i64,i64,i64),(std::collections::BTreeSet<u8>,String)>::new();
         let mut keyboard_devices=std::collections::BTreeSet::<(i64,i64)>::new();let mut mouse_devices=std::collections::BTreeSet::<(i64,i64)>::new();
         for r in rows{
@@ -590,13 +687,14 @@ impl PcapAnalyzer for UsbAnalyzer{
                     let _=cur_modifier;
                 }
             }else{
-                if p.len()>=3&&p.len()<=8{
+                if p.len()>=3&&p.len()<=12{
+                    let stream=mouse_raw.entry((bus,device,endpoint)).or_default();
+                    if stream.len()<50_000{stream.push((pn,p.clone()));}
                     let buttons=p[0];let x=p[1] as i8;let y=p[2] as i8;
                     if x!=0||y!=0||buttons!=0{
-                        mouse_moves.push(json!({"packet_no":pn,"buttons":buttons,"dx":x,"dy":y}));
+                        if mouse_moves.len()<2000{mouse_moves.push(json!({"packet_no":pn,"buttons":buttons,"dx":x,"dy":y}));}
                         if buttons!=0{clicks+=1}
                     }
-                    if mouse_moves.len()>2000{break}
                 }
             }
             let _=sum;
@@ -654,7 +752,25 @@ impl PcapAnalyzer for UsbAnalyzer{
             if let serde_json::Value::Object(m)=&extra{if !m.is_empty(){detail["analysis"]=extra}}
             Ok(result(self.id,json!({"key_events":detail["events"].as_array().map(|x|x.len()).unwrap_or(0),"decoded_len":detail["decoded_keys"].as_str().map(|x|x.len()).unwrap_or(0),"flags":detail["analysis"]["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),detail))
         }else{
-            Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"note":"boot protocol 鼠标报告 dx/dy/buttons"})))
+            let mut trace_images=Vec::new();let mut seen_png=std::collections::BTreeSet::new();
+            use sha2::Digest;
+            for ((bus,device,endpoint),reports) in (if self.id=="usb_mouse"{mouse_raw}else{Default::default()}){
+                for (layout,events) in mouse_stream_interpretations(&reports){
+                    for trace_mode in [MouseTraceMode::Pen,MouseTraceMode::Continuous]{
+                        for flip_y in [false,true]{
+                            let Some((png,width,height,ink))=render_mouse_trace(&events,trace_mode,flip_y)else{continue};
+                            let sha=hex::encode(sha2::Sha256::digest(&png));
+                            if !seen_png.insert(sha.clone()){continue}
+                            let mode=if trace_mode==MouseTraceMode::Pen{"pen"}else{"continuous"};
+                            let orient=if flip_y{"yflip"}else{"normal"};
+                            let name=format!("usb_mouse_trace_b{bus}_d{device}_e{endpoint:x}_{layout}_{mode}_{orient}.png");
+                            let artifact=db.store_file_artifact(session_id,"usb_mouse_trace",&name,Some("image/png"),&png,json!({"bus":bus,"device":device,"endpoint":endpoint,"layout":layout,"pen_only":trace_mode==MouseTraceMode::Pen,"flip_y":flip_y,"width":width,"height":height,"ink_points":ink,"events":events.len(),"sha256":sha})).ok().and_then(|a|a["name"].as_str().map(|s|s.to_string()));
+                            trace_images.push(json!({"bus":bus,"device":device,"endpoint":endpoint,"layout":layout,"mode":mode,"orientation":orient,"width":width,"height":height,"ink_points":ink,"events":events.len(),"artifact":artifact}));
+                        }
+                    }
+                }
+            }
+            Ok(result(self.id,json!({"mouse_events":mouse_moves.len(),"clicks":clicks,"trace_images":trace_images.len()}),json!({"events":mouse_moves.into_iter().take(500).collect::<Vec<_>>() ,"clicks":clicks,"trace_images":trace_images,"note":"boot/report-id 鼠标报告 dx/dy/buttons；左键按下轨迹和无按键连续移动轨迹都会重建为 PNG（含 y 轴翻转变体）"})))
         }
     }
 }
@@ -2204,6 +2320,23 @@ mod usb_mass_storage_tests {
         let inner=files.iter().find(|(n,_,_,_)|n=="sub/inner.bin").expect("inner.bin");
         assert_eq!(inner.1.len(),768);
         assert_eq!(inner.1[..16],(0u8..16).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn infers_mouse_layouts_and_renders_trace_image() {
+        let boot_reports=(0..40).map(|i|(i as i64,vec![1u8,4,3,0])).collect::<Vec<_>>();
+        let boot_layouts=mouse_stream_interpretations(&boot_reports);
+        assert!(boot_layouts.iter().any(|x|x.0=="boot"));
+        let boot_pos=boot_layouts.iter().position(|x|x.0=="boot").unwrap();
+        let rid_reports=(0..40).map(|i|(i as i64,vec![2u8,1,4,3])).collect::<Vec<_>>();
+        let rid_layouts=mouse_stream_interpretations(&rid_reports);
+        assert_eq!(rid_layouts.len(),1);
+        assert_eq!(rid_layouts[0].0,"report_id");
+        let (png,w,h,ink)=render_mouse_trace(&boot_layouts[boot_pos].1,MouseTraceMode::Pen,false).expect("trace png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(w>=16&&h>=12&&ink>=24);
+        let img=image::load_from_memory(&png).expect("png").to_luma8();
+        assert!(img.as_raw().iter().any(|x|*x==0));
     }
 
     #[test]

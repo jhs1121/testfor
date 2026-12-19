@@ -37,7 +37,7 @@ target\release\lovelyspark-clone-app.exe
 | 加密压缩包 | `archive_recovery`/`crack_zip`：收割 FTP PASS/HTTP 表单/文件名/注释/`pass****` 掩码候选，四位数字掩码最多 10k 自动爆破；ZIP 伪加密 bit 自动清除，RAR/7z 密码提取；残留 ZipCrypto 导出 bkcrack known-plaintext 工作流 JSON |
 | USB 键盘/大容量存储 | `usb_keyboard`：按键自动重建（shift/符号修饰正确），多设备分组并过滤鼠标/Ctrl-Alt 噪声；`usb_mass_storage`：BOT CBW/CSW 与 UAS tag/sense 配对，SCSI READ/WRITE 6/10/12/16 按 LBA 重组磁盘镜像，FAT12/16/32 + exFAT（UTF-16 长文件名、目录递归、FAT-chain/contiguous、删除项）+ ext2/3/4（MBR/GPT 分区、目录递归、symlink-follow、截断部分读取）+ NTFS（MBR/GPT 分区、目录递归、压缩/sparse/fragmented DATA、ADS 隐藏流）文件提取 + ZIP/PNG/JPEG/PDF/压缩包 carving；TFTP/HTTP/压缩包传出的磁盘镜像也会递归提取；HackTM StrangePCAP 类“磁盘镜像+键盘密码”题型可自动串联到加密 ZIP 条目和混合前缀 flag |
 | 蓝牙键盘 / btsnoop | `bluetooth` / `bluetooth_le`：HCI+L2CAP+ATT 解析，HID 报告（含紧凑 7 字节报告）自动按键重建；decoded_keys artifact 进 flags 重扫；经典蓝牙 A2DP RTP/SBC 自动解码 WAV |
-| USB 鼠标 | `render_usb_mouse` op：轨迹 SVG 重建，看图识字符 |
+| USB 鼠标 | `usb_mouse`：boot protocol 与 report-id 报告自动识别，左键按下轨迹和无按键连续移动轨迹都自动重建 PNG（含 y 轴翻转变体），artifact 页直接看图识字符；`render_usb_mouse` op 保留 SVG 手动导出 |
 | SQL 盲注 | `sqli` 模块：布尔盲注比特自动重组 flag |
 | Webshell/攻击 IP | `webshell`/`decrypt_webshell_payload`：蚁剑/冰蝎识别+解码；命中现在带 client/server IP 与端口归因，真实网鼎杯青龙 Misc-03 `c.pcap` 可定位 `hacker.php` 上传者 `39.168.5.60` |
 | SMB 加密 | `derive_smb3_keys` + `decrypt_smb2` |

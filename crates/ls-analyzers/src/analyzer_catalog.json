@@ -1075,7 +1075,7 @@
   "id": "usb_mouse",
   "name": "USB 鼠标",
   "group": "files",
-  "description": "鼠标轨迹重建",
+  "description": "鼠标 boot/report-id 轨迹解析，自动重建左键绘制和无按键连续移动 PNG",
   "default_enabled": true,
   "heavy": false
  },
