@@ -2243,6 +2243,71 @@ impl PcapAnalyzer for IkePskAnalyzer{
 
 
 
+
+pub struct Mschapv2CrackAnalyzer;
+impl PcapAnalyzer for Mschapv2CrackAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"mschapv2_crack",name:"MSCHAPv2 认证爆破",group:AnalyzerGroup::Threat,description:"MSCHAPv2/EAP-MSCHAPv2 挑战响应离线爆破(PPTP/802.1X)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        // challenge8 = sha1(peer_ch16 + auth_ch + username)[:8]; response 24B = ntlmv1-style 3DES
+        let payloads=db.payloads(session_id)?;
+        let mut challenges:Vec<Vec<u8>>=Vec::new();
+        let mut responses:Vec<(Vec<u8>,Vec<u8>,String)>=Vec::new(); // peerch, resp24, user
+        for data in payloads.iter(){
+            // scan for mschapv2 challenge: opcode1 ... value-size in {8,16}
+            for i in 0..data.len().saturating_sub(30){
+                if data[i]==1&&(data[i+4]==8||data[i+4]==16){
+                    let vs=data[i+4] as usize;
+                    if i+5+vs<=data.len(){
+                        let cand=data[i+5..i+5+vs].to_vec();
+                        if cand.iter().any(|b|*b!=0){challenges.push(cand);}
+                    }
+                }
+                // response: opcode2, ms-len u16be, value-size 49
+                if data[i]==2&&data[i+4]==49&&i+5+49<=data.len(){
+                    let val=&data[i+5..i+5+49];
+                    if val[16..24].iter().all(|b|*b==0){
+                        let peerch=val[0..16].to_vec();
+                        let resp=val[24..48].to_vec();
+                        let name_start=i+5+49;
+                        let name_end=data[name_start..].iter().position(|x|*x==0||*x<32).map(|p|name_start+p).unwrap_or((name_start+32).min(data.len()));
+                        let user=String::from_utf8_lossy(&data[name_start..name_end.min(data.len())]).trim_matches(|c:char|!c.is_ascii_graphic()).to_string();
+                        responses.push((peerch,resp,user));
+                    }
+                }
+            }
+        }
+        let mut cracked=Vec::new();
+        use sha1::{Sha1,Digest};
+        for (peerch,resp,user) in &responses{
+            for authch in &challenges{
+                for pw_src in 0..2{
+                    let _=pw_src;
+                    let mut wordlist:Vec<String>=["password","password123","admin","123456","test","nighthawk","secret","letmein"].iter().map(|x|x.to_string()).collect();
+                    wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+                    let mut hit=None;
+                    for pw in &wordlist{
+                        // challenge hash uses username without domain
+                        let uname=user.split('\\').last().unwrap_or(user.as_str());
+                        let mut h=Sha1::new();
+                        h.update(peerch);h.update(authch);h.update(uname.as_bytes());
+                        let digest=h.finalize();
+                        let ch8=&digest[..8];
+                        if ls_crypto::ntlmv1_check(pw,ch8,resp){
+                            hit=Some(pw.clone());break
+                        }
+                    }
+                    if let Some(pw)=hit{
+                        cracked.push(json!({"user":user,"password":pw}));
+                        break
+                    }
+                }
+                if cracked.iter().any(|c|true){break}
+            }
+        }
+        Ok(result("mschapv2_crack",json!({"challenges":challenges.len(),"responses":responses.len(),"cracked":cracked.len()}),json!({"cracked_passwords":cracked,"note":"MSCHAPv2 challenge8=sha1(peerch+authch+user)[:8] + NetNTLMv1 3DES 验证;覆盖 PPTP/PPP 与 EAP-MSCHAPv2 松散扫描"})))
+    }
+}
+
 pub struct VncCrackAnalyzer;
 impl VncCrackAnalyzer{
     fn vnc_key(pw:&str)->[u8;8]{
@@ -2450,7 +2515,7 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
 
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
