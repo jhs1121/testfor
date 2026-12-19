@@ -368,6 +368,72 @@ fn try_zip_entries(b:&[u8])->Option<Vec<u8>>{
     if entries>0&&!out.is_empty(){Some(out)}else{None}
 }
 
+fn try_mime_parts(b:&[u8])->Option<Vec<u8>>{
+    // MIME multipart attachments (pop3/imap/smtp .eml artifacts): decode
+    // base64/quoted-printable parts, prefer file-magic binary payloads, fall
+    // back to concatenated text parts. Pure byte processing: lossy UTF-8
+    // conversion shifts offsets and panics on mid-char slices.
+    if b.len()<64||b.len()>64*1024*1024{return None}
+    fn find_sub(h:&[u8],n:&[u8])->Option<usize>{h.windows(n.len()).position(|w|w==n)}
+    let hdr_end=find_sub(b,b"\r\n\r\n").or_else(||find_sub(b,b"\n\n"))?;
+    let head_raw=&b[..hdr_end.min(4096)];
+    let head=head_raw.to_ascii_lowercase();
+    if !head.windows(13).any(|w|w==b"content-type:")||!head.windows(10).any(|w|w==b"multipart/"){return None}
+    let bpos=head.windows(9).position(|w|w==b"boundary=")?+9;
+    let boundary_bytes=&head_raw[bpos..];
+    let blen=boundary_bytes.iter().position(|c|b";\r\n ".contains(c)).unwrap_or(boundary_bytes.len());
+    let boundary=std::str::from_utf8(&boundary_bytes[..blen]).ok()?.trim_matches('"').to_string();
+    if boundary.len()<2||boundary.len()>80{return None}
+    let marker=format!("--{boundary}").into_bytes();
+    use base64::Engine;
+    let mut binaries=Vec::<Vec<u8>>::new();
+    let mut texts=Vec::<Vec<u8>>::new();
+    // split body on marker lines
+    let mut segs=Vec::<&[u8]>::new();
+    let mut cur_start=0usize;let mut i=0usize;
+    while i+marker.len()<=b.len(){
+        if &b[i..i+marker.len()]==marker.as_slice(){
+            segs.push(&b[cur_start..i]);
+            i+=marker.len();
+            cur_start=i;
+            if b[i..].starts_with(b"--"){cur_start=b.len();break}
+        }else{i+=1}
+    }
+    if cur_start<b.len(){segs.push(&b[cur_start..])}
+    for seg in segs.into_iter().skip(1){
+        let split=find_sub(seg,b"\r\n\r\n").map(|x|(x,4)).or_else(||find_sub(seg,b"\n\n").map(|x|(x,2)));
+        let Some((hs,hlen))=split else{continue};
+        let part_headers=seg[..hs].to_ascii_lowercase();
+        let body=&seg[hs+hlen..];
+        let mut bend=body.len();
+        while bend>0&&(body[bend-1]==b'\r'||body[bend-1]==b'\n'||body[bend-1]==b'-'){bend-=1}
+        let body=&body[..bend];
+        if body.len()<8{continue}
+        let decoded=if part_headers.windows(6).any(|w|w==b"base64"){
+            let compact:Vec<u8>=body.iter().filter(|c|!c.is_ascii_whitespace()).cloned().collect();
+            base64::engine::general_purpose::STANDARD.decode(&compact).ok()
+        }else if part_headers.windows(16).any(|w|w==b"quoted-printable"){
+            try_quoted_printable(body)
+        }else{Some(body.to_vec())};
+        let Some(dec)=decoded else{continue};
+        if dec.is_empty(){continue}
+        if crate::detect_file_magic_pub(&dec).is_some(){binaries.push(dec)}
+        else{let pr=dec.iter().filter(|x|x.is_ascii_graphic()||b" \r\n\t".contains(x)).count() as f64/dec.len().max(1) as f64;if pr>0.5{texts.push(dec)}}
+    }
+    if binaries.len()==1&&texts.len()<=2{return binaries.into_iter().next()}
+    if !binaries.is_empty(){
+        let mut out=Vec::new();
+        for bin in binaries{out.extend_from_slice(&bin);out.push(0)}
+        return Some(out)
+    }
+    if texts.len()>=2{
+        let mut out=Vec::new();
+        for t in texts{if !out.is_empty(){out.push(b'\n')}out.extend_from_slice(&t)}
+        return Some(out)
+    }
+    None
+}
+
 fn try_tar_entries(b:&[u8])->Option<Vec<u8>>{
     if b.len()<1024||b.get(257..262)!=Some(b"ustar"){return None}
     let mut pos=0usize;let mut out=Vec::new();let mut entries=0usize;
@@ -1735,12 +1801,19 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             sample.extend_from_slice(&cur[cur.len().saturating_sub(200)..]);
             printable_ratio(&sample)
         };
-        let magic = crate::detect_file_magic_pub(&cur).is_some();
+        let magic_kind = crate::detect_file_magic_pub(&cur);
+        let magic = magic_kind.is_some();
+        // Archive/container nodes hold phantom flags (filename+content concatenation, compressed
+        // plaintext). Their proper extraction surfaces the real content, so don't let a raw flag
+        // match inside the container outscore the extracted payload.
+        let is_archive = magic_kind.map(|(_,k,_)| matches!(k,"zip"|"gz"|"tar"|"rar"|"7z")).unwrap_or(false);
         let fl = flag_hit(&cur);
         let utf16 = looks_utf16le(&cur);
-        let score = pr + if magic { 1.5 } else { 0.0 } + if fl.is_some() { 2.0 } else { 0.0 } + if utf16.is_some() { 0.6 } else { 0.0 };
+        let flag_bonus = if fl.is_some() { if is_archive { 0.4 } else { 2.0 } } else { 0.0 };
+        let score = pr + if magic { 1.5 } else { 0.0 } + flag_bonus + if utf16.is_some() { 0.6 } else { 0.0 };
         if !chain.is_empty() && score > 0.35 {
             let better = best.as_ref().map(|(_, _, bs)| score > *bs).unwrap_or(true);
+            if std::env::var("LS_TRACE_DECODE").is_ok(){eprintln!("score depth={} len={} chain={:?} pr={:.2} magic={} fl={:?} score={:.2} better={}",depth,cur.len(),chain,pr,magic,fl,score,better);}
             if better { best = Some((chain.clone(), cur.clone(), score)); }
         }
         if depth >= max_depth { continue }
@@ -1766,7 +1839,13 @@ pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
             let mut c = chain.clone(); c.push("quoted_printable".into());
             stack.push((dec, c, depth + 1));
         }
-        if let Some(dec) = timed!("zip",try_zip_entries(&cur)) {
+        if let Some(dec) = timed!("mime",try_mime_parts(&cur)) {
+            let mut c = chain.clone(); c.push("mime".into());
+            stack.push((dec, c, depth + 1));
+        }
+        let zr=timed!("zip",try_zip_entries(&cur));
+        if std::env::var("LS_TRACE_DECODE").is_ok(){eprintln!("ziptry depth={} len={} chain={:?} hit={}",depth,cur.len(),chain,zr.is_some());}
+        if let Some(dec) = zr {
             let mut c = chain.clone(); c.push("zip".into());
             stack.push((dec, c, depth + 1));
         }
@@ -2086,3 +2165,7 @@ mod tests{
     }
 
 }
+
+
+
+

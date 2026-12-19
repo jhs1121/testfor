@@ -27,35 +27,36 @@ fn http_requests(db:&SessionDb,session_id:&str)->Result<Vec<(i64,String,Vec<u8>,
 }
 
 fn split_http_messages(blob:&[u8],is_req:bool)->Vec<Vec<u8>>{
-    let text=String::from_utf8_lossy(blob);
+    // Operate on raw bytes throughout: lossy UTF-8 conversion shifts positions
+    // (U+FFFD is 3 bytes) and slicing it at byte offsets can panic mid-char.
     if !is_req{
         // Responses must be framed by Content-Length: keep-alive bodies do not
         // end at a line boundary, so a bare `^HTTP/` split merges messages.
         // Status-line shape avoids matching "HTTP/" inside bodies; messages are
         // adjacent, so no leading newline is required.
-        let re=regex::Regex::new(r"HTTP/\d(?:\.\d)?\s+\d{3}").unwrap();
-        let clre=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();
+        let re=regex::bytes::Regex::new(r"HTTP/\d(?:\.\d)?\s+\d{3}").unwrap();
+        let clre=regex::bytes::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();
         let mut out=Vec::new();let mut search_from=0usize;
         loop{
-            let Some(m)=re.find_at(&text,search_from) else{break};
+            let Some(m)=re.find_at(blob,search_from) else{break};
             let pos=m.start();
-            let hdr_end=text[pos..].find("\r\n\r\n").map(|x|pos+x+4);
-            let Some(he)=hdr_end else{out.push(text[pos..].as_bytes().to_vec());break};
-            let headers=&text[pos..he];
-            let clen=clre.captures(headers).and_then(|c|c.get(1)).and_then(|m|m.as_str().parse::<usize>().ok());
-            let end=clen.map(|c|(he+c).min(text.len())).unwrap_or(he);
-            out.push(text[pos..end].as_bytes().to_vec());
+            let hdr_end=blob[pos..].windows(4).position(|w|w==b"\r\n\r\n").map(|x|pos+x+4);
+            let Some(he)=hdr_end else{out.push(blob[pos..].to_vec());break};
+            let headers=&blob[pos..he];
+            let clen=clre.captures(headers).and_then(|c|c.get(1)).and_then(|m|std::str::from_utf8(m.as_bytes()).ok()).and_then(|t|t.parse::<usize>().ok());
+            let end=clen.map(|c|(he+c).min(blob.len())).unwrap_or(he);
+            out.push(blob[pos..end].to_vec());
             search_from=end;
         }
         if out.is_empty()&&!blob.is_empty(){out.push(blob.to_vec())}
         return out
     }
-    let re=regex::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+[^\s]+\s+HTTP/").unwrap();
-    let positions=re.find_iter(&text).map(|m|m.start()).collect::<Vec<_>>();
+    let re=regex::bytes::Regex::new(r"(?m)^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+[^\s]+\s+HTTP/").unwrap();
+    let positions=re.find_iter(blob).map(|m|m.start()).collect::<Vec<_>>();
     let mut out=Vec::new();
     for (i,pos) in positions.iter().enumerate(){
-        let end=positions.get(i+1).copied().unwrap_or(text.len());
-        if end>*pos{out.push(text[*pos..end].as_bytes().to_vec())}
+        let end=positions.get(i+1).copied().unwrap_or(blob.len());
+        if end>*pos{out.push(blob[*pos..end].to_vec())}
     }
     if out.is_empty()&&!blob.is_empty(){out.push(blob.to_vec())}
     out
