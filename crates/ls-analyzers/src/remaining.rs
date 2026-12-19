@@ -1379,6 +1379,103 @@ impl PcapAnalyzer for IrcDccAnalyzer{
     }
 }
 
+
+pub struct H2Analyzer;
+impl PcapAnalyzer for H2Analyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"h2",name:"HTTP/2 重组",group:AnalyzerGroup::Files,description:"HPACK+h2 帧解析,从解密 TLS/明文 h2c 流重组请求响应并提取响应体文件",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        use crate::h2::{looks_like_h2,parse_h2_direction};
+        use std::collections::BTreeMap;
+        // per tls/tcp stream: direction -> per-h2-stream headers+data
+        // key: connection tag (stream_id or artifact name)
+        struct Conn{client:BTreeMap<u32,crate::h2::H2StreamData>,server:BTreeMap<u32,crate::h2::H2StreamData>}
+        let mut conns:Vec<Conn>=Vec::new();
+        let streams=db.list_streams(session_id)?;
+        if let Some(arr)=streams.as_array(){
+            for st in arr{
+                let sid=st["stream_id"].as_i64().unwrap_or(0);
+                let chunks=db.stream_payloads(session_id,sid)?;
+                let mut dirs:Vec<Vec<u8>>=Vec::new();
+                for (_d,data) in merge_iscsi_chunks(&chunks){
+                    if looks_like_h2(&data){dirs.push(data)}
+                }
+                if dirs.len()>=2{
+                    let (a,b)=(&dirs[0],&dirs[1]);
+                    // client direction starts with preface or odd-stream HEADERS; server starts with SETTINGS
+                    let a_client=a.starts_with(b"PRI * HTTP/2.0");
+                    let b_client=b.starts_with(b"PRI * HTTP/2.0");
+                    let (c,s)=if a_client&&!b_client{(a,b)}else if b_client&&!a_client{(b,a)}else{(a,b)};
+                    conns.push(Conn{client:parse_h2_direction(c),server:parse_h2_direction(s)});
+                }else if dirs.len()==1{
+                    let d=&dirs[0];
+                    if d.starts_with(b"PRI * HTTP/2.0"){
+                        conns.push(Conn{client:parse_h2_direction(d),server:BTreeMap::new()});
+                    }else{
+                        conns.push(Conn{client:BTreeMap::new(),server:parse_h2_direction(d)});
+                    }
+                }
+            }
+        }
+        // tls plaintext artifacts (dir0/dir1 pairs)
+        if let Ok(rows)=db.list_artifacts_for_flags(session_id){
+            let mut by_stream:BTreeMap<i64,BTreeMap<i64,Vec<u8>>>=BTreeMap::new();
+            for (name,data) in rows{
+                if let Some(rest)=name.strip_prefix("tls_stream_"){
+                    if let Some(u)=rest.find("_dir"){
+                        if let Ok(sid)=rest[..u].parse::<i64>(){
+                            if let Some(dend)=rest[u+4..].find('.'){
+                                if let Ok(dir)=rest[u+4..u+4+dend].parse::<i64>(){
+                                    if looks_like_h2(&data){by_stream.entry(sid).or_default().insert(dir,data);}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (_sid,dirs) in by_stream{
+                let mut keys:Vec<i64>=dirs.keys().cloned().collect();
+                keys.sort();
+                if keys.len()>=2{
+                    let a=&dirs[&keys[0]];let b=&dirs[&keys[1]];
+                    let a_client=a.starts_with(b"PRI * HTTP/2.0");
+                    let b_client=b.starts_with(b"PRI * HTTP/2.0");
+                    let (c,s)=if a_client&&!b_client{(a,b)}else if b_client&&!a_client{(b,a)}else{(a,b)};
+                    conns.push(Conn{client:parse_h2_direction(c),server:parse_h2_direction(s)});
+                }else if keys.len()==1{
+                    let d=&dirs[&keys[0]];
+                    if d.starts_with(b"PRI * HTTP/2.0"){conns.push(Conn{client:parse_h2_direction(d),server:BTreeMap::new()});}
+                    else{conns.push(Conn{client:BTreeMap::new(),server:parse_h2_direction(d)});}
+                }
+            }
+        }
+        let mut saved=Vec::new();
+        let mut transcript=String::new();
+        for conn in &conns{
+            for (sid,sdata) in &conn.server{
+                let status=sdata.headers.iter().find(|(n,_)|n==b":status").map(|(_,v)|String::from_utf8_lossy(v).to_string());
+                // find matching request path
+                let (method,path)=conn.client.get(sid).map(|cdata|{
+                    let m=cdata.headers.iter().find(|(n,_)|n==b":method").map(|(_,v)|String::from_utf8_lossy(v).to_string());
+                    let p=cdata.headers.iter().find(|(n,_)|n==b":path").map(|(_,v)|String::from_utf8_lossy(v).to_string());
+                    (m,p)
+                }).unwrap_or((None,None));
+                transcript.push_str(&format!("h2 stream {sid} {} {} -> status {}\n",method.clone().unwrap_or_default(),path.clone().unwrap_or_default(),status.clone().unwrap_or_default()));
+                if sdata.data.len()>=8{
+                    let fname=path.as_deref().and_then(|p|p.rsplit('/').next()).filter(|f|!f.is_empty()&&f.len()<100).unwrap_or("h2_object.bin");
+                    let clean=fname.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'){c}else{'_'}).take(80).collect::<String>();
+                    let outname=format!("h2_{sid}_{clean}");
+                    let artifact=db.store_file_artifact(session_id,"h2",&outname,Some("application/octet-stream"),&sdata.data,json!({"stream":sid,"path":path,"status":status,"bytes":sdata.data.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                    saved.push(json!({"stream":sid,"method":method,"path":path,"status":status,"bytes":sdata.data.len(),"artifact":artifact}));
+                }
+            }
+        }
+        if !transcript.is_empty(){
+            let _=db.store_file_artifact(session_id,"h2","h2_transcript.txt",Some("text/plain"),transcript.as_bytes(),json!({"note":"HTTP/2 request/response header transcript"}));
+        }
+        Ok(result("h2",json!({"objects":saved.len(),"connections":conns.len()}),json!({"objects":saved})))
+    }
+}
+
 pub struct FtpDataAnalyzer;
 impl PcapAnalyzer for FtpDataAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ftp_data",name:"FTP 数据通道重组",group:AnalyzerGroup::Files,description:"FTP 控制通道 PASV/PORT/RETR/STOR 关联数据连接,按文件名重组传输文件",default_enabled:true,heavy:true}}
@@ -2720,7 +2817,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),Box::new(IrcDccAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),Box::new(SmbFileAnalyzer),Box::new(FtpDataAnalyzer),Box::new(IrcDccAnalyzer),Box::new(H2Analyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];

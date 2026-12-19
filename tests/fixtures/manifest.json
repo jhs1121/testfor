@@ -110,5 +110,9 @@
  "quic_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{quic_initial_ok}"
+ },
+ "h2_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{h2_hpack_ok}"
  }
 }
