@@ -130,5 +130,9 @@
  "nfs_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{nfs_file_ok}"
+ },
+ "snmp_test.pcap": {
+  "expect_module": "snmp_creds",
+  "expect": "s3cr3tcomm"
  }
 }

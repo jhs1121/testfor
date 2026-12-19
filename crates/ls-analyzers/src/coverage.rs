@@ -2815,9 +2815,40 @@ impl PcapAnalyzer for PppEapCredsAnalyzer{
     }
 }
 
+pub struct SnmpCommunityAnalyzer;
+impl PcapAnalyzer for SnmpCommunityAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"snmp_creds",name:"SNMP community 提取",group:AnalyzerGroup::Threat,description:"SNMPv1/v2c ASN.1 community 字符串明文提取",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let payloads=db.payloads(session_id)?;
+        let mut communities=Vec::new();
+        for data in payloads.iter(){
+            // ASN.1: 30 len 02 01 ver 04 clen community — loose scan
+            for i in 0..data.len().saturating_sub(8){
+                if data[i]!=0x30{continue}
+                if data.get(i+2)!=Some(&0x02)||data.get(i+3)!=Some(&0x01){continue}
+                let ver=data[i+4];
+                if ver>1{continue}
+                if data.get(i+5)!=Some(&0x04){continue}
+                let cl=data[i+6] as usize;
+                if cl<2||cl>64||i+7+cl>data.len(){continue}
+                let com=&data[i+7..i+7+cl];
+                if com.iter().all(|b|b.is_ascii_graphic()){
+                    communities.push(String::from_utf8_lossy(com).to_string());
+                }
+            }
+        }
+        communities.sort();communities.dedup();
+        if !communities.is_empty(){
+            let text=communities.iter().map(|c|format!("SNMP community: {c}\n")).collect::<String>();
+            let _=db.store_file_artifact(session_id,"snmp_creds","snmp_communities.txt",Some("text/plain"),text.as_bytes(),json!({"count":communities.len()}));
+        }
+        Ok(result("snmp_creds",json!({"communities":communities.len()}),json!({"communities":communities})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(PppEapCredsAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(PppEapCredsAnalyzer),Box::new(SnmpCommunityAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
