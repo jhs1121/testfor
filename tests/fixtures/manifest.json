@@ -118,5 +118,9 @@
  "smb1_test.pcap": {
   "expect_module": "flags",
   "expect": "flag{smb1_file_ok}"
+ },
+ "ppp_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{pap_creds_ok}"
  }
 }

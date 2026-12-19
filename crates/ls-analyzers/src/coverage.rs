@@ -2699,9 +2699,125 @@ impl PcapAnalyzer for PgsqlCrackAnalyzer{
     }
 }
 
+pub struct PppEapCredsAnalyzer;
+impl PcapAnalyzer for PppEapCredsAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ppp_eap_creds",name:"PPP/EAP 凭证提取",group:AnalyzerGroup::Threat,description:"PPPoE PAP 明文/CHAP MD5 爆破+EAP-GTC 明文/EAP-MD5 爆破",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let payloads=db.payloads(session_id)?;
+        let mut pap_creds=Vec::new();
+        let mut gtc_creds=Vec::new();
+        let mut chap_pairs:Vec<(u8,Vec<u8>,Vec<u8>,String)>=Vec::new(); // id,challenge,response,name
+        for data in payloads.iter(){
+            if data.len()<8{continue}
+            // PPPoE session: v1t1 code0 sid len then ppp-proto — or loose scan for \xc0\x23/\xc2\x23 ppp proto headers
+            for i in 0..data.len().saturating_sub(8){
+                let proto=if data[i]==0x11&&data[i+1]==0&&i+8<=data.len(){Some(i+6)}else if (data[i]==0xc0&&data[i+1]==0x23)||(data[i]==0xc2&&data[i+1]==0x23){Some(i)}else{None};
+                let Some(pp)=proto else{continue};
+                if pp+2>data.len(){continue}
+                let ptype=u16::from_be_bytes([data[pp],data[pp+1]]);
+                if ptype==0xc023&&pp+6<data.len(){
+                    // PAP: code id len peerlen peer passlen pass
+                    let code=data[pp+2];let idlen=data[pp+4] as usize*0;let _=idlen;
+                    if code==1{
+                        let len=u16::from_be_bytes([data[pp+4],data[pp+5]]) as usize;
+                        if len>=6&&pp+2+len<=data.len()&&len<300{
+                            let body=&data[pp+6..pp+2+len];
+                            if body.len()>=2{
+                                let ul=body[0] as usize;
+                                if ul>=1&&ul<body.len()&&body.len()>1+ul{
+                                    let pl=body[1+ul] as usize;
+                                    if pl>=1&&1+ul+1+pl<=body.len(){
+                                        let user=String::from_utf8_lossy(&body[1..1+ul]).to_string();
+                                        let pass=String::from_utf8_lossy(&body[2+ul..2+ul+pl]).to_string();
+                                        if user.chars().all(|c|c.is_ascii_graphic())&&pass.chars().all(|c|c.is_ascii_graphic()){
+                                            pap_creds.push((user,pass));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }else if ptype==0xc223&&pp+6<data.len(){
+                    // CHAP: code id len valuesize value name
+                    let code=data[pp+2];
+                    let len=u16::from_be_bytes([data[pp+4],data[pp+5]]) as usize;
+                    if len>=8&&len<300&&pp+2+len<=data.len(){
+                        let body=&data[pp+6..pp+2+len];
+                        let vs=body[0] as usize;
+                        if vs==16&&body.len()>=1+vs{
+                            let val=body[1..1+vs].to_vec();
+                            let name=String::from_utf8_lossy(&body[1+vs..]).to_string();
+                            if code==1{chap_pairs.push((data[pp+3],val.clone(),Vec::new(),name.clone()))}
+                            else if code==2{chap_pairs.push((data[pp+3],Vec::new(),val,name))}
+                        }
+                    }
+                }
+            }
+            // EAP loose scan: eapol ver(1|2) type0 len2 then eap code id len type
+            for i in 0..data.len().saturating_sub(10){
+                if (data[i]==1||data[i]==2)&&data[i+1]==0&&i+9<data.len(){
+                    let elen=u16::from_be_bytes([data[i+2],data[i+3]]) as usize;
+                    if elen<5||elen>500||i+4+elen>data.len(){continue}
+                    let eap=&data[i+4..i+4+elen];
+                    if eap.len()<5{continue}
+                    let code=eap[0];let etype=eap[4];
+                    if code==2&&etype==6{
+                        // GTC response: cleartext password
+                        let pw=String::from_utf8_lossy(&eap[5..]).to_string();
+                        if pw.len()>=2&&pw.len()<80&&pw.chars().all(|c|c.is_ascii_graphic()||c==' '){
+                            gtc_creds.push(pw);
+                        }
+                    }else if etype==4&&eap.len()>=6{
+                        let vs=eap[5] as usize;
+                        if vs==16&&eap.len()>=6+vs{
+                            let val=eap[6..6+vs].to_vec();
+                            let name=String::from_utf8_lossy(&eap[6+vs..]).to_string();
+                            if code==1{chap_pairs.push((eap[1],val,Vec::new(),name))}
+                            else if code==2{chap_pairs.push((eap[1],Vec::new(),val,name))}
+                        }
+                    }
+                }
+            }
+        }
+        // crack chap/eap-md5: md5(id + pw + challenge) == response
+        let mut cracked=Vec::new();
+        let mut challenges=Vec::new();let mut responses=Vec::new();
+        for (id,c,r,n) in &chap_pairs{
+            if c.len()==16{challenges.push((*id,c.clone(),n.clone()))}
+            if r.len()==16{responses.push((*id,r.clone(),n.clone()))}
+        }
+        for (rid,rval,rname) in &responses{
+            for (cid,cval,cname) in &challenges{
+                if rid!=cid{continue}
+                let _=(rname,cname);
+                for pw in WPA_WORDLIST.lines().take(40000){
+                    let mut inp=vec![*rid];
+                    inp.extend_from_slice(pw.as_bytes());
+                    inp.extend_from_slice(cval);
+                    if md5::compute(&inp).0==rval[..]{
+                        cracked.push((rname.clone(),pw.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+        pap_creds.sort();pap_creds.dedup();
+        gtc_creds.sort();gtc_creds.dedup();
+        cracked.sort();cracked.dedup();
+        let mut text=String::new();
+        for (u,p) in &pap_creds{text.push_str(&format!("PAP plaintext user={u} pass={p}\n"));}
+        for p in &gtc_creds{text.push_str(&format!("EAP-GTC plaintext password={p}\n"));}
+        for (u,p) in &cracked{text.push_str(&format!("CHAP/EAP-MD5 cracked user={u} pass={p}\n"));}
+        if !text.is_empty(){
+            let _=db.store_file_artifact(session_id,"ppp_eap_creds","ppp_eap_credentials.txt",Some("text/plain"),text.as_bytes(),json!({"pap":pap_creds.len(),"gtc":gtc_creds.len(),"cracked":cracked.len()}));
+        }
+        Ok(result("ppp_eap_creds",json!({"pap":pap_creds.len(),"gtc":gtc_creds.len(),"cracked":cracked.len()}),json!({"pap_credentials":pap_creds,"gtc_passwords":gtc_creds,"cracked":cracked})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(PppEapCredsAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),
