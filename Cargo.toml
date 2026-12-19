@@ -53,6 +53,7 @@ md5 = "0.7"
 md4 = "0.10"
 hmac = "0.12"
 rc4 = "0.1"
+des = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 rsa = { version = "0.9", features = ["pkcs5", "sha2"] }
 p12 = "0.6.3"

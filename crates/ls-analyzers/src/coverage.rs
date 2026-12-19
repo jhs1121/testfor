@@ -327,7 +327,7 @@ pub struct NtlmAnalyzer;
 impl PcapAnalyzer for NtlmAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"ntlm",name:"NTLM",group:AnalyzerGroup::Threat,description:"NTLMSSP 协商/挑战/认证字段、用户域名主机和响应哈希提取",default_enabled:true,heavy:false}}
     fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
-        let mut hits=Vec::new();let mut credentials=Vec::new();let mut last_challenge=String::new();let mut hashcat_lines=Vec::new();
+        let mut hits=Vec::new();let mut credentials=Vec::new();let mut last_challenge=String::new();let mut hashcat_lines=Vec::new();let mut ntlmv1_captures=Vec::<(String,String,String,String)>::new();let mut ntlmv1_cracked=Vec::new();
         for (i,p) in db.payloads(session_id)?.iter().enumerate(){
             let mut search=0usize;
             while let Some(pos)=find_subslice(&p[search..],b"NTLMSSP\0").map(|x|x+search){
@@ -343,6 +343,11 @@ impl PcapAnalyzer for NtlmAnalyzer{
                             let line=format!("{}::{}:{}:{}:{}",v["user"].as_str().unwrap_or(""),v["domain"].as_str().unwrap_or(""),last_challenge,proof,blob);
                             v["hashcat_netntlmv2"]=json!(line.clone());
                             hashcat_lines.push(line);
+                        }
+                        // NetNTLMv1: nt_response is exactly 24 bytes (DES x3 of challenge)
+                        if nt_hex.len()==48&&!last_challenge.is_empty(){
+                            v["ntlm_version"]=json!(1);
+                            ntlmv1_captures.push((v["user"].as_str().unwrap_or("").to_string(),v["domain"].as_str().unwrap_or("").to_string(),last_challenge.clone(),nt_hex.clone()));
                         }
                         credentials.push(v.clone())
                     }
@@ -376,6 +381,20 @@ impl PcapAnalyzer for NtlmAnalyzer{
         for c in cracks.iter(){
             for cred in credentials.iter_mut(){
                 if cred["user"].as_str()==c["user"].as_str(){cred["cracked_password"]=json!(c["password"])}
+            }
+        }
+        // NetNTLMv1 DES crack: response = DES(k1,c)+DES(k2,c)+DES(k3,c) from MD4 hash
+        for (user,domain,ch,resp) in &ntlmv1_captures{
+            if ntlmv1_cracked.len()>=6{break}
+            let chb=hex::decode(ch).unwrap_or_default();let respb=hex::decode(resp).unwrap_or_default();
+            if chb.len()!=8||respb.len()!=24{continue}
+            let mut wordlist:Vec<String>=["password","123456","admin","test","secret","Password1","passw0rd","qwerty","letmein","changeme","welcome"].iter().map(|x|x.to_string()).collect();
+            wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
+            for pw in &wordlist{
+                if ls_crypto::ntlmv1_check(pw,&chb,&respb){
+                    ntlmv1_cracked.push(json!({"user":user,"domain":domain,"password":pw}));
+                    break
+                }
             }
         }
         // Full chain: cracked NetNTLMv2 -> NTLMv2 session key -> SMB3 transform decryption.
@@ -449,7 +468,7 @@ impl PcapAnalyzer for NtlmAnalyzer{
                 }
             }
         }
-        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len(),"hashcat_lines":hashcat_lines.len(),"cracked":cracks.len(),"smb3_decrypted":smb3_decrypted,"smb3_files":smb3_files.len()}),json!({"messages":hits,"credentials":credentials,"hashcat_netntlmv2":hashcat_lines,"hashcat_mode":5600,"cracked_passwords":cracks,"smb3_decrypted_packets":smb3_decrypted,"smb3_failed":smb3_failed,"smb3_files":smb3_files,"smb3_messages":smb3_msgs,"note":"NetNTLMv2 弱口令自动爆破；成功密码可用于 SMB3 会话密钥推导，完整爆破用 hashcat 5600"})))
+        Ok(result("ntlm",json!({"messages":hits.len(),"auth_messages":credentials.len(),"hashcat_lines":hashcat_lines.len(),"cracked":cracks.len(),"smb3_decrypted":smb3_decrypted,"smb3_files":smb3_files.len()}),json!({"messages":hits,"credentials":credentials,"hashcat_netntlmv2":hashcat_lines,"hashcat_mode":5600,"cracked_passwords":cracks,"smb3_decrypted_packets":smb3_decrypted,"smb3_failed":smb3_failed,"smb3_files":smb3_files,"smb3_messages":smb3_msgs,"ntlmv1_cracked":ntlmv1_cracked,"note":"NetNTLMv2 弱口令自动爆破；成功密码可用于 SMB3 会话密钥推导，完整爆破用 hashcat 5600"})))
     }
 }
 

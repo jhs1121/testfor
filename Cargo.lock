@@ -4031,6 +4031,7 @@ dependencies = [
  "cbc 0.1.2",
  "ccm 0.5.0",
  "cipher 0.4.4",
+ "des",
  "hex",
  "hmac 0.12.1",
  "ls-core",

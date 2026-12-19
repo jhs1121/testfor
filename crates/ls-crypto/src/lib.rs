@@ -757,3 +757,35 @@ mod zigbee_tests{
         assert_eq!(out,hex::decode("0800130000000000004d2c072000ffffda1c000e").unwrap());
     }
 }
+
+// DES key expansion: 7-byte key material -> 8-byte DES key with parity bits
+pub fn des_expand_key(k7:&[u8])->[u8;8]{
+    let mut k=[0u8;8];
+    k[0]=k7[0]&0xfe;
+    k[1]=((k7[0]<<7)|(k7[1]>>1))&0xfe;
+    k[2]=((k7[1]<<6)|(k7[2]>>2))&0xfe;
+    k[3]=((k7[2]<<5)|(k7[3]>>3))&0xfe;
+    k[4]=((k7[3]<<4)|(k7[4]>>4))&0xfe;
+    k[5]=((k7[4]<<3)|(k7[5]>>5))&0xfe;
+    k[6]=((k7[5]<<2)|(k7[6]>>6))&0xfe;
+    k[7]=(k7[6]<<1)&0xfe;
+    for b in k.iter_mut(){let mut x=*b;let mut p=1u8;for _ in 1..8{p^=x&1;x>>=1}*b|=p}
+    k
+}
+// NetNTLMv1 verify: nt_response(24) = concat(DES(ki,challenge)) for 3 keys from MD4(utf16le(pw))
+pub fn ntlmv1_check(password:&str,challenge:&[u8],response:&[u8])->bool{
+    use des::{Des, cipher::{KeyInit,BlockEncrypt}};
+    use des::cipher::generic_array::GenericArray;
+    if challenge.len()!=8||response.len()<24{return false}
+    let mut nth=ntlm_hash(password);
+    nth.resize(21,0);
+    let ch=GenericArray::clone_from_slice(&challenge[..8]);
+    for i in 0..3{
+        let dk=des_expand_key(&nth[i*7..i*7+7]);
+        let cipher=Des::new(&GenericArray::clone_from_slice(&dk));
+        let mut block=ch;
+        cipher.encrypt_block(&mut block);
+        if block[..]!=response[i*8..i*8+8]{return false}
+    }
+    true
+}
