@@ -2050,20 +2050,38 @@ impl PcapAnalyzer for DigestCrackAnalyzer{
                     let method=["REGISTER","INVITE","GET","POST","SUBSCRIBE","OPTIONS","PUT","DELETE","MESSAGE","ACK","BYE"].iter().filter_map(|mm|before.rfind(*mm).map(|p|(p,*mm))).max_by_key(|(p,_)|*p).map(|(_,mm)|mm.to_string()).unwrap_or_else(||"GET".to_string());
                     attempts.push(json!({"stream_id":sid,"direction":dir,"user":user,"realm":realm,"uri":uri,"method":method}));
                     if cracked.iter().any(|c:&serde_json::Value|c["user"]==json!(user)&&c["nonce"]==json!(nonce)){continue}
+                    if cracked.len()+attempts.len()>400||cracked.len()>=8{continue} // cap: noise captures with many digest nonces must not multiply the 40k scan
                     let mut wordlist:Vec<String>=["password","123456","admin","test","secret","1234","12345678","password123","qwerty","letmein","changeme","P@ssw0rd","Passw0rd","Password1"].iter().map(|x|x.to_string()).collect();
                     wordlist.extend(WPA_WORDLIST.lines().take(40000).map(|x|x.to_string()));
-                    for pw in &wordlist{
-                        let ha1=hex::encode(md5::compute(format!("{user}:{realm}:{pw}").as_bytes()).0);
-                        let ha2=hex::encode(md5::compute(format!("{method}:{uri}").as_bytes()).0);
-                        let calc=if !qop.is_empty(){
-                            hex::encode(md5::compute(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}").as_bytes()).0)
-                        }else{
-                            hex::encode(md5::compute(format!("{ha1}:{nonce}:{ha2}").as_bytes()).0)
-                        };
-                        if calc==response{
-                            cracked.push(json!({"stream_id":sid,"user":user,"password":pw,"realm":realm,"method":method,"uri":uri,"nonce":nonce}));
-                            break
+                    // parallel crack: md5 is cheap but 40k x 3 hashes per candidate adds up
+                    let found=std::sync::Mutex::new(None::<String>);
+                    let nthreads=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(4).min(8);
+                    let method_r=&method;let uri_r=&uri;let nonce_r=&nonce;let nc_r=&nc;let cnonce_r=&cnonce;let qop_r=&qop;let user_r=&user;let realm_r=&realm;let response_r=&response;
+                    std::thread::scope(|scope|{
+                        let chunk=(wordlist.len()+nthreads-1)/nthreads;
+                        let mut handles=Vec::new();
+                        for part in wordlist.chunks(chunk.max(1)){
+                            let found=&found;
+                            handles.push(scope.spawn(move||{
+                                for pw in part{
+                                    if found.lock().unwrap().is_some(){return}
+                                    let ha1=hex::encode(md5::compute(format!("{user_r}:{realm_r}:{pw}").as_bytes()).0);
+                                    let ha2=hex::encode(md5::compute(format!("{method_r}:{uri_r}").as_bytes()).0);
+                                    let calc=if !qop_r.is_empty(){
+                                        hex::encode(md5::compute(format!("{ha1}:{nonce_r}:{nc_r}:{cnonce_r}:{qop_r}:{ha2}").as_bytes()).0)
+                                    }else{
+                                        hex::encode(md5::compute(format!("{ha1}:{nonce_r}:{ha2}").as_bytes()).0)
+                                    };
+                                    if calc==*response_r{
+                                        *found.lock().unwrap()=Some(pw.clone());return
+                                    }
+                                }
+                            }));
                         }
+                        for h in handles{let _=h.join();}
+                    });
+                    if let Some(pw)=found.into_inner().unwrap(){
+                        cracked.push(json!({"stream_id":sid,"user":user,"password":pw,"realm":realm,"method":method,"uri":uri,"nonce":nonce}));
                     }
                 }
             }

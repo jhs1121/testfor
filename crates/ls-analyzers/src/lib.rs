@@ -258,7 +258,20 @@ pub fn run_analyzers_with_options(db: &SessionDb, session_id: &str, include_manu
                             }
                         }
                         let decode_start=std::time::Instant::now();
-                        let decoded_chain=if name.starts_with("usb_mouse_trace")||name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track")||name.starts_with("gnss_track")||name.starts_with("vnc_screen"){None}else{crate::decode::decode_chain(&data,4)};
+                        // content-hash dedupe: identical artifact bytes (carved dupes across
+                        // retransmitted streams) must not pay the recursive chain twice.
+                        thread_local!{static SEEN_DECODE:std::cell::RefCell<std::collections::HashSet<u64>>=std::cell::RefCell::new(std::collections::HashSet::new())}
+                        let content_key={
+                            use sha2::Digest as _;
+                            let mut h=sha2::Sha256::new();
+                            h.update((data.len() as u64).to_be_bytes());
+                            h.update(&data[..data.len().min(4096)]);
+                            if data.len()>8192{h.update(&data[data.len()/2..data.len()/2+2048.min(data.len()-data.len()/2)])}
+                            let d=h.finalize();
+                            u64::from_be_bytes(d[..8].try_into().unwrap())
+                        };
+                        let already=SEEN_DECODE.with(|c|!c.borrow_mut().insert(content_key));
+                        let decoded_chain=if already||name.starts_with("usb_mouse_trace")||name.starts_with("mavlink_track")||name.starts_with("mavlink_mission_track")||name.starts_with("gnss_track")||name.starts_with("vnc_screen"){None}else{crate::decode::decode_chain(&data,4)};
                         let decode_ms=decode_start.elapsed().as_millis();
                         if decode_ms>20{eprintln!("postpass artifact {name} {} bytes decode_chain {decode_ms}ms",data.len())}
                         if let Some(dd)=decoded_chain{
@@ -2453,8 +2466,9 @@ impl PcapAnalyzer for FlagsAnalyzer {
             inner.contains(';')||inner.contains("px")||inner.contains("padding")||inner.contains("width")||inner.contains("margin")||inner.contains("color:")||inner.contains("background")
         };
         for payload in payloads.iter() {
-            for m in re.find_iter(payload) {
-                let value = String::from_utf8_lossy(m.as_bytes()).to_string();
+            for (fs,fe) in crate::decode::scan_flag_like(payload){
+                let m_bytes=&payload[fs..fe];
+                let value = String::from_utf8_lossy(m_bytes).to_string();
                 if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                 if seen.insert(value.clone()) { flags.push(json!({"value":value,"encoding":"plain"})); }
             }
@@ -2518,8 +2532,8 @@ impl PcapAnalyzer for FlagsAnalyzer {
                 for (d,pdata) in chunks.iter(){if (*d as usize)<2{dirs[*d as usize].extend_from_slice(pdata)}}
                 for dir in dirs.iter(){
                     if dir.len()>32*1024*1024{continue}
-                    for m in re.find_iter(dir){
-                        let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                    for (fs,fe) in crate::decode::scan_flag_like(dir){
+                        let value=String::from_utf8_lossy(&dir[fs..fe]).to_string();
                         if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                         if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":"plain-stream"}))}
                     }
@@ -2530,8 +2544,8 @@ impl PcapAnalyzer for FlagsAnalyzer {
                             if let Some(b64)=dd.get("data_b64").and_then(|v|v.as_str()){
                                 use base64::Engine;
                                 if let Ok(dec)=base64::engine::general_purpose::STANDARD.decode(b64){
-                                    for m in re.find_iter(&dec){
-                                        let value=String::from_utf8_lossy(m.as_bytes()).to_string();
+                                    for (fs,fe) in crate::decode::scan_flag_like(&dec){
+                                        let value=String::from_utf8_lossy(&dec[fs..fe]).to_string();
                                         if css_check(&value)||!crate::decode::plausible_flag_candidate(&value){continue}
                                         let enc=dd.get("chain").and_then(|c|c.as_array()).map(|a|a.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(">")).unwrap_or_default();
                                         if seen.insert(value.clone()){flags.push(json!({"value":value,"encoding":format!("stream-chain:{enc}")}))}

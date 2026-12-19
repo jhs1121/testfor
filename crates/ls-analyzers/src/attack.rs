@@ -250,7 +250,16 @@ impl PcapAnalyzer for SqliAnalyzer{
         let blind_re=regex::Regex::new(r"(?i)ascii\(substr\((.*),\s*(\d+)\s*,\s*1\s*\)\)\s*>\s*(\d+)").unwrap();
         let len_re=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();let space_re=regex::Regex::new(r"\s+").unwrap();
         let mut hits=Vec::new();let mut observations=Vec::new();let mut error_frags=Vec::<String>::new();
-        for (sid,text,resp,client,client_port,server,server_port) in http_transactions(db,session_id)?{
+        let sqli_txs=http_transactions(db,session_id)?;
+        for (sid,text,resp,client,client_port,server,server_port) in sqli_txs{
+            // fast prefilter: noise captures are full of benign HTTP; only
+            // requests carrying injection-ish tokens justify scanning the
+            // response body (which dominates runtime on big captures).
+            {
+                let probe=&text[..text.len().min(4096)].to_ascii_lowercase();
+                let suspicious=["select","union","sleep(","benchmark","substr(","ascii(","updatexml","extractvalue","information_schema","concat(","or%201","and%201","or 1=1","and 1=1","%27","%22"].iter().any(|n|probe.contains(n));
+                if !suspicious{continue}
+            }
             for m in re.find_iter(&text).take(10){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}
             let first=text.split("\r\n").next().unwrap_or("");let parts=first.split_whitespace().collect::<Vec<_>>();if parts.len()<2{continue}
             let url=url_decode(parts[1]);
@@ -296,7 +305,7 @@ impl PcapAnalyzer for SqliAnalyzer{
                         let parts=first.split_whitespace().collect::<Vec<_>>();
                         let url=if parts.len()>=2{url_decode(parts[1])}else{String::new()};
                         let mut j=i+1;let mut resp_ts=None;
-                        while j<pkts.len(){if !pkts[j].1{resp_ts=Some(pkts[j].0);j+=1}else{break}}
+                        while j<pkts.len()&&j<i+64{if !pkts[j].1{resp_ts=Some(pkts[j].0);j+=1}else{break}}
                         if let Some(rt)=resp_ts{
                             let delay_ms=((rt-*ts)/1_000_000).max(0) as u64;
                             let has_sleep=url.to_ascii_lowercase().contains("sleep(")||url.to_ascii_lowercase().contains("benchmark(");

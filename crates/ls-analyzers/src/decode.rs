@@ -2057,6 +2057,32 @@ fn flag_hit(b: &[u8]) -> Option<String> {
 }
 
 /// Recursively decode a blob, returning the best chain: list of layer names, final plaintext, score.
+
+// memchr-driven flag scanner: the full regex costs ~1 byte/us on binary noise
+// because every alphanumeric byte starts a match attempt; anchoring on `{`
+// first makes scanning effectively linear at memchr speed.
+pub fn scan_flag_like(data:&[u8])->Vec<(usize,usize)>{
+    let mut out=Vec::new();
+    for (i,&c) in data.iter().enumerate(){
+        if c!=b'{'{continue}
+        // backwards: prefix 2..33 chars [A-Za-z0-9_], first char alphanumeric
+        let mut ps=i;
+        while ps>0&&i-ps<=32&&(data[ps-1].is_ascii_alphanumeric()||data[ps-1]==b'_'){ps-=1}
+        let plen=i-ps;
+        if plen<2||!data[ps].is_ascii_alphanumeric(){continue}
+        // forward: printable 4..=256 chars until }
+        let mut j=i+1;let mut ok=false;
+        while j<data.len()&&j-i<=257{
+            let b=data[j];
+            if b==b'}'{ok=(j-i-1)>=4;break}
+            if !(0x20..=0x7e).contains(&b){break}
+            j+=1;
+        }
+        if ok{out.push((ps,j+1))}
+    }
+    out
+}
+
 pub fn decode_chain(input: &[u8], max_depth: usize) -> Option<Value> {
     let trace=std::env::var("LS_TRACE_DECODE").is_ok();
     let total_start=std::time::Instant::now();
