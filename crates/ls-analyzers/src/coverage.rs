@@ -2846,9 +2846,86 @@ impl PcapAnalyzer for SnmpCommunityAnalyzer{
     }
 }
 
+pub struct X11KeysAnalyzer;
+impl PcapAnalyzer for X11KeysAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"x11_keys",name:"X11 击键重建",group:AnalyzerGroup::Threat,description:"X11 KeyPress 事件流重建键盘输入(evdev/us 键码表)",default_enabled:true,heavy:false}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        fn keymap()->std::collections::BTreeMap<u8,(char,char)>{
+            let mut m=std::collections::BTreeMap::new();
+            let rows:[(&[u8],&str,&str);4]=[
+                (&[10,11,12,13,14,15,16,17,18,19],"1234567890","!@#$%^&*()"),
+                (&[24,25,26,27,28,29,30,31,32,33],"qwertyuiop","QWERTYUIOP"),
+                (&[38,39,40,41,42,43,44,45,46],"asdfghjkl","ASDFGHJKL"),
+                (&[52,53,54,55,56,57,58],"zxcvbnm","ZXCVBNM"),
+            ];
+            for (codes,lo,hi) in rows{
+                for (i,c) in codes.iter().enumerate(){
+                    m.insert(*c,(lo.as_bytes()[i] as char,hi.as_bytes()[i] as char));
+                }
+            }
+            m.insert(20,('-','_'));m.insert(21,('=','+'));m.insert(34,('[','{'));m.insert(35,(']','}'));
+            m.insert(47,(';',':'));m.insert(48,('\'','"'));m.insert(49,('`','~'));m.insert(51,('\\','|'));
+            m.insert(59,(',','<'));m.insert(60,('.','>'));m.insert(61,('/','?'));
+            m.insert(65,(' ',' '));
+            m
+        }
+        let streams=db.list_streams(session_id)?;
+        let mut results=Vec::new();
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            for (_dir,data) in merge_direction_chunks(&chunks){
+                // scan for coherent runs of X11 KeyPress/KeyRelease events (32-byte records)
+                let km=keymap();
+                for start in 0..data.len().saturating_sub(96){
+                    if data[start]&0x7f!=2&&data[start]&0x7f!=3{continue}
+                    let kc=data[start+1];
+                    if !(8..=248).contains(&kc){continue}
+                    // walk stride 32
+                    let mut pos=start;let mut text=String::new();let mut events=0usize;
+                    while pos+32<=data.len(){
+                        let t=data[pos]&0x7f;
+                        if t!=2&&t!=3{break}
+                        let code=data[pos+1];
+                        let state=u16::from_le_bytes([data[pos+28],data[pos+29]]);
+                        if data[pos+30]>1{break}
+                        let samescreen=data[pos+31];
+                        if samescreen>1{break}
+                        events+=1;
+                        if t==2{
+                            let shift=state&1!=0;
+                            if matches!(code,37|50|62|64|105|108|133|134|66|67|77|116){
+                                // modifier/lock keys: no text output
+                            }else if let Some((lo,hi))=km.get(&code){
+                                text.push(if shift{*hi}else{*lo});
+                            }else if code==36{text.push('\n')}
+                            else if code==22{text.push_str("[BS]")}
+                            else{text.push('?')}
+                        }
+                        pos+=32;
+                    }
+                    if events>=8{
+                        let printable=text.chars().filter(|c|!c.is_control()||*c=='\n').count();
+                        if printable>=5&&!results.iter().any(|(s2,_):&(i64,String)|*s2==sid){
+                            results.push((sid,text.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }}
+        let mut outtext=String::new();
+        for (sid,t) in &results{outtext.push_str(&format!("stream {sid}: {t}\n"));}
+        if !outtext.is_empty(){
+            let _=db.store_file_artifact(session_id,"x11_keys","x11_keystrokes.txt",Some("text/plain"),outtext.as_bytes(),json!({"streams":results.len()}));
+        }
+        Ok(result("x11_keys",json!({"streams":results.len()}),json!({"keystrokes":results.iter().map(|(s,t)|json!({"stream":s,"text":t})).collect::<Vec<_>>()})))
+    }
+}
+
 pub fn coverage_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
     let mut out:Vec<Box<dyn PcapAnalyzer>>=vec![
-        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(PppEapCredsAnalyzer),Box::new(SnmpCommunityAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
+        Box::new(MySqlAnalyzer),Box::new(DigestCrackAnalyzer),Box::new(IkePskAnalyzer),Box::new(PgsqlCrackAnalyzer),Box::new(MysqlCrackAnalyzer),Box::new(VncCrackAnalyzer),Box::new(Mschapv2CrackAnalyzer),Box::new(LeapCrackAnalyzer),Box::new(PppEapCredsAnalyzer),Box::new(SnmpCommunityAnalyzer),Box::new(X11KeysAnalyzer),Box::new(QuicInitialAnalyzer),Box::new(RadiusCrackAnalyzer),Box::new(TdsAnalyzer),Box::new(KerberosAnalyzer),Box::new(WiFiAnalyzer),Box::new(crate::can::CanAnalyzer),Box::new(crate::zigbee::ZigbeeAnalyzer),Box::new(ModbusAnalyzer),Box::new(S7Analyzer),Box::new(Iec104Analyzer),Box::new(MqttAnalyzer),Box::new(MavlinkAnalyzer),Box::new(GnssAnalyzer),Box::new(FieldStegoAnalyzer),Box::new(WebshellDecodeAnalyzer),Box::new(AssetProfileAnalyzer),Box::new(CaptureCorrelationAnalyzer),Box::new(CookieAnalyzer),Box::new(XorPayloadAnalyzer),Box::new(EntropyAnalyzer),Box::new(SmbAnalyzer),Box::new(NtlmAnalyzer),Box::new(UdpExfilAnalyzer),Box::new(FakeTlsAnalyzer),Box::new(C2Analyzer),Box::new(AttackTimelineAnalyzer),
         Box::new(RegexBytesAnalyzer{id:"proxy_tunnels",name:"代理隧道",group:AnalyzerGroup::Threat,pattern:r"(?i)(CONNECT\s+\S+:\d+\s+HTTP|\x05\x01\x00|socks5|hans|iodine|dnscat)",desc:"HTTP CONNECT、SOCKS 和常见隧道工具特征"}),
         Box::new(RegexBytesAnalyzer{id:"cs_beacon",name:"Cobalt Strike Beacon",group:AnalyzerGroup::Threat,pattern:r"(?i)(/jquery-3\.3\.1\.min\.js|/pixel\b|/__utm\.gif|Mzzl|User-Agent:\s*Mozilla/5\.0[^\r\n]*Chrome/[^\r\n]*Safari/)",desc:"Cobalt Strike 默认 URI、Malleable C2 常见指纹和编码元数据线索"}),
         Box::new(RegexBytesAnalyzer{id:"clickfix",name:"ClickFix",group:AnalyzerGroup::Attack,pattern:r"(?i)(powershell[^\r\n]{0,200}(?:iex|invoke-expression|downloadstring)|mshta[^\r\n]{0,200}http|curl[^\r\n]{0,200}\|\s*(?:sh|bash))",desc:"诱导复制粘贴执行的 PowerShell/mshta/curl 管道特征"}),

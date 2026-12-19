@@ -134,5 +134,9 @@
  "snmp_test.pcap": {
   "expect_module": "snmp_creds",
   "expect": "s3cr3tcomm"
+ },
+ "x11_test.pcap": {
+  "expect_module": "flags",
+  "expect": "flag{synth_x11_ok}"
  }
 }
