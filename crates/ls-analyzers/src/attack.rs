@@ -248,13 +248,21 @@ impl PcapAnalyzer for SqliAnalyzer{
         let re=regex::Regex::new(r"(?i)(union\s+(?:all\s+)?select|or\s+1=1|and\s+1=1|information_schema|concat\s*\(|updatexml\s*\(|extractvalue\s*\(|sleep\s*\(|benchmark\s*\(|substr\()").unwrap();
         let blind_re=regex::Regex::new(r"(?i)ascii\(substr\((.*),\s*(\d+)\s*,\s*1\s*\)\)\s*>\s*(\d+)").unwrap();
         let len_re=regex::Regex::new(r"(?i)content-length:\s*(\d+)").unwrap();let space_re=regex::Regex::new(r"\s+").unwrap();
-        let mut hits=Vec::new();let mut observations=Vec::new();
+        let mut hits=Vec::new();let mut observations=Vec::new();let mut error_frags=Vec::<String>::new();
         for (sid,text,resp,client,client_port,server,server_port) in http_transactions(db,session_id)?{
             for m in re.find_iter(&text).take(10){hits.push(json!({"stream_id":sid,"client":client,"client_port":client_port,"server":server,"server_port":server_port,"match":m.as_str(),"context":context(&text,m.start())}))}
             let first=text.split("\r\n").next().unwrap_or("");let parts=first.split_whitespace().collect::<Vec<_>>();if parts.len()<2{continue}
             let url=url_decode(parts[1]);
             let resp_text=String::from_utf8_lossy(&resp).to_string();
             let content_len=len_re.captures(&resp_text).and_then(|c|c.get(1)).and_then(|m|m.as_str().parse::<u64>().ok()).unwrap_or(resp.len() as u64);
+            // Error-based injection: the database error message itself carries
+            // the extracted fragment (XPATH syntax error / duplicate entry).
+            for ere in [regex::Regex::new(r"(?i)XPATH syntax error: '\s*'?~?([^'\n]{1,200}?)\s*'").unwrap(),regex::Regex::new(r"(?i)Duplicate entry '\s*([^'\n]{1,200}?)\s*' for key").unwrap()]{
+                for m in ere.captures_iter(&resp_text){
+                    let frag=m[1].trim_matches('~').to_string();
+                    if frag.len()>=2&&!error_frags.contains(&frag){error_frags.push(frag)}
+                }
+            }
             if let Some(c)=blind_re.captures(&url){
                 let expr=space_re.replace_all(c[1].trim()," ").to_string();let pos=c[2].parse::<u32>().unwrap_or(0);let threshold=c[3].parse::<u32>().unwrap_or(0);
                 observations.push((sid,expr,pos,threshold,content_len));
@@ -338,8 +346,15 @@ impl PcapAnalyzer for SqliAnalyzer{
                 }
             }
         }
-        if let Some(obj)=blind.as_object_mut(){obj.remove("lengths");}
-        Ok(result("sqli",json!({"hits":hits.len(),"blind_positions":blind["extractions"].as_array().map(|x|x.iter().map(|e|e["positions"].as_array().map(|p|p.len()).unwrap_or(0)).sum::<usize>()).unwrap_or(0),"recovered_flags":blind["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),json!({"hits":hits,"blind_injection":blind})))
+        if !error_frags.is_empty(){
+            let joined=error_frags.join("");
+            db.store_file_artifact(session_id,"error_sqli","error_sqli_fragments.txt",Some("text/plain"),joined.as_bytes(),json!({"fragments":error_frags.len()})).ok();
+        }
+        if let Some(obj)=blind.as_object_mut(){
+            obj.remove("lengths");
+            if !error_frags.is_empty(){obj.insert("error_based".into(),json!({"fragments":error_frags,"joined":error_frags.join("")}));}
+        }
+        Ok(result("sqli",json!({"hits":hits.len(),"error_fragments":error_frags.len(),"blind_positions":blind["extractions"].as_array().map(|x|x.iter().map(|e|e["positions"].as_array().map(|p|p.len()).unwrap_or(0)).sum::<usize>()).unwrap_or(0),"recovered_flags":blind["flags"].as_array().map(|x|x.len()).unwrap_or(0)}),json!({"hits":hits,"blind_injection":blind})))
     }
 }
 
