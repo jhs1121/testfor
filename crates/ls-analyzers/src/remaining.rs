@@ -1331,6 +1331,96 @@ fn preexpand_container_artifact(db:&SessionDb,session_id:&str,rows:&mut Vec<(Str
     }
 }
 
+
+pub struct IscsiAnalyzer;
+impl PcapAnalyzer for IscsiAnalyzer{
+    fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"iscsi",name:"iSCSI 磁盘重组",group:AnalyzerGroup::Files,description:"iSCSI SCSI 命令/数据 PDU 配对,按 LBA 稀疏重组磁盘并提取文件系统",default_enabled:true,heavy:true}}
+    fn analyze(&self,db:&SessionDb,session_id:&str)->Result<ModuleResult>{
+        let streams=db.list_streams(session_id)?;
+        let mut operations=Vec::new();let mut images=Vec::new();let mut fat_count=0usize;
+        if let Some(arr)=streams.as_array(){for st in arr{
+            let pa=st["port_a"].as_i64().unwrap_or(0);let pb=st["port_b"].as_i64().unwrap_or(0);
+            if pa!=3260&&pb!=3260{continue}
+            let sid=st["stream_id"].as_i64().unwrap_or(0);
+            let chunks=db.stream_payloads(session_id,sid)?;
+            #[derive(Default)]
+            struct Cmd{op:String,lba:u64,blocks:u64,data:Vec<u8>}
+            let mut cmds:std::collections::BTreeMap<u32,Cmd>=std::collections::BTreeMap::new();
+            let mut dataouts:std::collections::BTreeMap<u32,Vec<u8>>=std::collections::BTreeMap::new();
+            let mut datains:std::collections::BTreeMap<u32,Vec<u8>>=std::collections::BTreeMap::new();
+            for (_dir,data) in merge_iscsi_chunks(&chunks){
+                let mut pos=0usize;
+                while pos+48<=data.len(){
+                    let dslen=((data[pos+5]as usize)<<16)|((data[pos+6]as usize)<<8)|data[pos+7]as usize;
+                    if dslen>16*1024*1024{break}
+                    let total=48+((dslen+3)/4)*4;
+                    if pos+total>data.len(){break}
+                    let opcode=data[pos]&0x3f;
+                    let itt=u32::from_be_bytes([data[pos+16],data[pos+17],data[pos+18],data[pos+19]]);
+                    let segstart=pos+48;
+                    let segend=(pos+48+dslen).min(data.len());
+                    let seg=&data[segstart..segend];
+                    match opcode{
+                        0x01=>{
+                            let mut cdb=[0u8;16];cdb.copy_from_slice(&data[pos+32..pos+48]);
+                            if let Some((op,lba,blocks))=scsi_rw_info(&cdb){
+                                let mut c=Cmd{op:op.to_string(),lba,blocks,data:Vec::new()};
+                                if op.starts_with("write")&&!seg.is_empty(){c.data.extend_from_slice(seg);}
+                                cmds.insert(itt,c);
+                            }
+                        }
+                        0x05=>{dataouts.entry(itt).or_default().extend_from_slice(seg);}
+                        0x25=>{datains.entry(itt).or_default().extend_from_slice(seg);}
+                        _=>{}
+                    }
+                    pos+=total;
+                }
+            }
+            let mut regions:Vec<(u64,Vec<u8>,String)>=Vec::new();
+            for (itt,cmd) in &cmds{
+                let mut payload=cmd.data.clone();
+                if cmd.op.starts_with("write"){
+                    if let Some(d)=dataouts.get(itt){payload.extend_from_slice(d);}
+                }else if let Some(d)=datains.get(itt){
+                    payload.extend_from_slice(d);
+                }
+                if payload.is_empty(){continue}
+                let bs=infer_usb_block_size(cmd.blocks,0,payload.len());
+                let take=payload.len().min((cmd.blocks*bs) as usize).min(64*1024*1024);
+                if take==0{continue}
+                regions.push((cmd.lba*bs,payload[..take].to_vec(),cmd.op.clone()));
+                operations.push(json!({"stream_id":sid,"itt":itt,"operation":cmd.op,"lba":cmd.lba,"blocks":cmd.blocks,"block_size":bs,"captured_bytes":payload.len()}));
+            }
+            if !regions.is_empty(){
+                let max_end=regions.iter().map(|(o,d,_)|o+d.len()as u64).max().unwrap_or(0);
+                if max_end>0&&max_end<=128*1024*1024{
+                    let mut img=vec![0u8;max_end as usize];
+                    for (off,data,_) in &regions{
+                        let st2=*off as usize;
+                        if st2<img.len(){let end=(st2+data.len()).min(img.len());img[st2..end].copy_from_slice(&data[..end-st2]);}
+                    }
+                    if img.iter().any(|b|*b!=0){
+                        let imgname=format!("iscsi_stream{sid}.img");
+                        let artifact=db.store_file_artifact(session_id,"iscsi_image",&imgname,Some("application/octet-stream"),&img,json!({"stream_id":sid,"regions":regions.len(),"bytes":img.len()})).ok().and_then(|a|a["name"].as_str().map(|x|x.to_string()));
+                        let (ff,_notes)=extract_fat_files(&img);
+                        fat_count+=ff.len();
+                        images.push(json!({"stream_id":sid,"bytes":img.len(),"regions":regions.len(),"artifact":artifact,"fat_files":ff.len()}));
+                    }
+                }
+            }
+        }}
+        Ok(result("iscsi",json!({"operations":operations.len(),"images":images.len(),"fat_files":fat_count}),json!({"operations":operations.into_iter().take(300).collect::<Vec<_>>() ,"images":images,"note":"iSCSI opcode 0x01/0x05/0x25 ITT 配对;磁盘镜像进 artifact 深扫"})))
+    }
+}
+fn merge_iscsi_chunks(chunks:&[(u8,Vec<u8>)])->Vec<(u8,Vec<u8>)>{
+    let mut out=Vec::<(u8,Vec<u8>)>::new();
+    for (d,p) in chunks{
+        if let Some(last)=out.last_mut(){if last.0==*d{last.1.extend_from_slice(p);continue}}
+        out.push((*d,p.clone()))
+    }
+    out
+}
+
 pub struct ArchiveRecoveryAnalyzer;
 impl PcapAnalyzer for ArchiveRecoveryAnalyzer{
     fn meta(&self)->AnalyzerMeta{AnalyzerMeta{id:"archive_recovery",name:"压缩包恢复",group:AnalyzerGroup::Files,description:"ZIP/伪加密识别、流量密码线索爆破、条目提取；RAR/7z 输出结构化线索",default_enabled:true,heavy:true}}
@@ -2447,7 +2537,7 @@ pub fn remaining_analyzers()->Vec<Box<dyn PcapAnalyzer>>{
         Box::new(ProtocolCountAnalyzer{id:"lldp",name:"LLDP",group:AnalyzerGroup::Network,protocols:&["lldp","ethertype_0x88cc"],payload_needle:&[0x02,0x07],desc:"LLDP 邻居发现 TLV 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"ospf",name:"OSPF 路由协议",group:AnalyzerGroup::Network,protocols:&["ip_proto_89"],payload_needle:&[],desc:"OSPF IP 协议号 89 统计"}),
         Box::new(ProtocolCountAnalyzer{id:"cdp",name:"CDP 思科发现协议",group:AnalyzerGroup::Network,protocols:&[],payload_needle:&[0xaa,0xaa,0x03,0x00,0x00,0x0c,0x20,0x00],desc:"CDP SNAP 帧统计"}),
-        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),
+        Box::new(TunnelAnalyzer),Box::new(ArchiveRecoveryAnalyzer),Box::new(IscsiAnalyzer),
         Box::new(ProtocolCountAnalyzer{id:"video_streams",name:"视频流",group:AnalyzerGroup::Webapp,protocols:&[],payload_needle:&[0x47],desc:"MPEG-TS/H.264 视频流启发式检测"}),
         Box::new(ProtocolCountAnalyzer{id:"sim_card",name:"SIM / UICC",group:AnalyzerGroup::IcsIot,protocols:&[],payload_needle:&[0xa0,0xa4],desc:"SIM APDU 选择指令启发式检测"}),
     ];
